@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aegis-config
+  namespace: aegis
+data:
+  AEGIS_LISTEN_ADDR: "0.0.0.0:8080"
+  AEGIS_CONSOLE_DIR: "/app/console/dist"
+  AEGIS_RUNS_DIR: "/data/runs"
+  AEGIS_MIGRATIONS_PATH: "/app/migrations/0001_init.sql"
+  AEGIS_OUT_ROOT: "/data/runs"
+  PYTHONUNBUFFERED: "1"
+  PYTHONDONTWRITEBYTECODE: "1"

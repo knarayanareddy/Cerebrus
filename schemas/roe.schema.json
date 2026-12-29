@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/knarayanareddy/Cerebrus/schemas/roe.schema.json",
+  "title": "AEGIS Rules of Engagement (RoE)",
+  "type": "object",
+  "required": ["schema_version", "engagement_id", "revision", "status", "assets", "window", "permissions", "data_policy", "approval"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"type": "string", "const": "1.0"},
+    "engagement_id": {"type": "string", "minLength": 1},
+    "tenant_id": {"type": "string", "minLength": 1},
+    "revision": {"type": "integer", "minimum": 1},
+    "status": {"type": "string", "enum": ["DRAFT", "APPROVED", "REVOKED"]},
+    "assets": {
+      "type": "object",
+      "required": ["include", "exclude"],
+      "additionalProperties": false,
+      "properties": {
+        "include": {"type": "array", "items": {"type": "string", "minLength": 1}, "maxItems": 1000},
+        "exclude": {"type": "array", "items": {"type": "string", "minLength": 1}, "maxItems": 1000}
+      }
+    },
+    "window": {
+      "type": "object",
+      "required": ["starts_at", "ends_at"],
+      "additionalProperties": false,
+      "properties": {
+        "starts_at": {"type": "string", "format": "date-time"},
+        "ends_at": {"type": "string", "format": "date-time"}
+      }
+    },
+    "permissions": {
+      "type": "object",
+      "required": ["maximum_risk", "allowed_tools", "max_requests_per_host_per_minute", "max_task_tokens", "max_wall_minutes"],
+      "additionalProperties": false,
+      "properties": {
+        "maximum_risk": {"type": "string", "enum": ["R0", "R1", "R2", "R3", "R4"]},
+        "allowed_tools": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+        "max_requests_per_host_per_minute": {"type": "integer", "minimum": 1},
+        "max_requests_per_run": {"type": "integer", "minimum": 1},
+        "max_task_tokens": {"type": "integer", "minimum": 1},
+        "max_wall_minutes": {"type": "integer", "minimum": 1},
+        "max_cost_usd": {"type": "number", "minimum": 0}
+      }
+    },
+    "data_policy": {
+      "type": "object",
+      "required": ["synthetic_data_only", "raw_evidence_retention_days", "external_model_content"],
+      "additionalProperties": false,
+      "properties": {
+        "synthetic_data_only": {"type": "boolean"},
+        "raw_evidence_retention_days": {"type": "integer", "minimum": 0},
+        "external_model_content": {"type": "string", "enum": ["redacted", "none", "raw"]}
+      }
+    },
+    "approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "approved_by": {"type": ["string", "null"]},
+        "approved_at": {"type": ["string", "null"]},
+        "signature": {"type": ["string", "null"], "pattern": "^hmac-sha256:[0-9a-f]{64}$"},
+        "revoked_by": {"type": ["string", "null"]},
+        "revoked_at": {"type": ["string", "null"]}
+      }
+    }
+  }
+}

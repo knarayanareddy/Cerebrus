@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "name": "aegis-baseline-method",
+  "version": "1.0.0",
+  "description": "Documentation-only example pack for triage and baseline review.",
+  "publisher": "aegis-example",
+  "publisher_public_key": "0000000000000000000000000000000000000000000000000000000000000000",
+  "compatibility": {
+    "aegis_min_version": "0.1.0",
+    "allowed_tools": [
+      "source.list",
+      "source.read",
+      "code.scan",
+      "http.observe"
+    ]
+  },
+  "files": {
+    "methodology.md": "88815f69c06b43b863004d368024a8ba90f279844db4179b4575f7343f3f5f80",
+    "patterns/headers.json": "7819d25c5bca84ca0fddb9a0bd90f519929da035a891acbc2ae06f57e33dd330",
+    "fixtures/README.md": "57a4b5dd343ec07d7619405ffd321340f1dd27db86b46000414d0b86a20234de"
+  },
+  "entrypoints": [
+    "methodology.md"
+  ],
+  "regression_fixtures": []
+}

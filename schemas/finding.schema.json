@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/knarayanareddy/Cerebrus/schemas/finding.schema.json",
+  "title": "AEGIS finding",
+  "type": "object",
+  "required": [
+    "finding_id", "tenant_id", "engagement_id", "title", "severity", "status",
+    "vulnerability_class", "asset", "description", "evidence_refs", "proof_level",
+    "created_by", "created_at", "updated_at", "schema_version"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "finding_id": {"type": "string", "minLength": 1},
+    "tenant_id": {"type": "string"},
+    "engagement_id": {"type": "string"},
+    "title": {"type": "string"},
+    "severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"]},
+    "status": {
+      "type": "string",
+      "enum": ["DRAFT", "TRIAGE", "VALIDATED", "FIX_READY", "RETEST_REQUIRED", "FIXED", "FALSE_POSITIVE", "ACCEPTED_RISK", "CANNOT_CONFIRM"]
+    },
+    "vulnerability_class": {"type": "string"},
+    "asset": {"type": "string"},
+    "description": {"type": "string"},
+    "evidence_refs": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+    "proof_level": {"type": "string", "enum": ["OBSERVED", "CORROBORATED", "REPRODUCED", "IMPACT_DEMONSTRATED"]},
+    "created_by": {"type": "string"},
+    "created_at": {"type": "string", "format": "date-time"},
+    "updated_at": {"type": "string", "format": "date-time"},
+    "location": {"type": "object"},
+    "remediation": {"type": "string"},
+    "dedup_key": {"type": "string"},
+    "discovered_run_id": {"type": ["string", "null"]},
+    "validated_run_id": {"type": ["string", "null"]},
+    "validated_by": {"type": ["string", "null"]},
+    "retest_run_id": {"type": ["string", "null"]},
+    "verification_evidence_refs": {"type": "array", "items": {"type": "string"}},
+    "discovery_environment_digest": {"type": ["string", "null"]},
+    "retest_environment_digest": {"type": ["string", "null"]},
+    "history": {"type": "array", "items": {"type": "object"}},
+    "schema_version": {"type": "string", "const": "1.0"}
+  }
+}

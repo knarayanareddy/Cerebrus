@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "engagement_id": "eng_lab_example",
+  "tenant_id": "default",
+  "revision": 1,
+  "status": "DRAFT",
+  "assets": {
+    "include": [
+      "repo:local/vulnlab",
+      "127.0.0.1"
+    ],
+    "exclude": []
+  },
+  "window": {
+    "starts_at": "2026-12-29T00:00:00.000Z",
+    "ends_at": "2027-12-29T00:00:00.000Z"
+  },
+  "permissions": {
+    "maximum_risk": "R1",
+    "allowed_tools": [
+      "source.list",
+      "source.read",
+      "code.scan",
+      "http.observe"
+    ],
+    "max_requests_per_host_per_minute": 30,
+    "max_requests_per_run": 200,
+    "max_task_tokens": 250000,
+    "max_wall_minutes": 45,
+    "max_cost_usd": 5.0
+  },
+  "data_policy": {
+    "synthetic_data_only": true,
+    "raw_evidence_retention_days": 30,
+    "external_model_content": "redacted"
+  },
+  "approval": {
+    "approved_by": null,
+    "approved_at": null,
+    "signature": null,
+    "revoked_by": null,
+    "revoked_at": null
+  }
+}

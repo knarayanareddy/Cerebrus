@@ -1,0 +1,315 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/knarayanareddy/Cerebrus/schemas/run-manifest.schema.json",
+  "title": "AEGIS run manifest",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "run_id",
+    "engagement_id",
+    "tenant_id",
+    "roe_revision",
+    "roe_hash",
+    "status",
+    "exit_code",
+    "started_at",
+    "finished_at",
+    "versions",
+    "parameters",
+    "tools",
+    "budgets",
+    "counts",
+    "carried_over",
+    "expected_coverage",
+    "coverage",
+    "coverage_unaccounted",
+    "incomplete_reasons",
+    "denied_actions",
+    "pending_approvals",
+    "limitations"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "engagement_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "tenant_id": {
+      "type": "string"
+    },
+    "roe_revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "roe_hash": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "PENDING",
+        "RUNNING",
+        "PAUSED",
+        "COMPLETED",
+        "CANCELLED",
+        "FAILED",
+        "DENIED"
+      ]
+    },
+    "exit_code": {
+      "type": "integer",
+      "enum": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ]
+    },
+    "started_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "finished_at": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time"
+    },
+    "versions": {
+      "type": "object",
+      "required": [
+        "aegis",
+        "python"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "aegis": {
+          "type": "string"
+        },
+        "python": {
+          "type": "string"
+        }
+      }
+    },
+    "parameters": {
+      "type": "object",
+      "required": [
+        "source_asset",
+        "target_url",
+        "fail_on"
+      ],
+      "properties": {
+        "source_asset": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fail_on": {
+          "type": "string",
+          "enum": [
+            "critical",
+            "high",
+            "medium",
+            "low",
+            "info"
+          ]
+        }
+      }
+    },
+    "tools": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "version",
+          "risk_tier"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "risk_tier": {
+            "type": "string",
+            "enum": [
+              "R0",
+              "R1",
+              "R2",
+              "R3",
+              "R4"
+            ]
+          }
+        }
+      }
+    },
+    "budgets": {
+      "type": "object"
+    },
+    "counts": {
+      "type": "object"
+    },
+    "carried_over": {
+      "type": "array",
+      "description": "Findings from earlier runs of this engagement; not counted in this run.",
+      "items": {
+        "type": "object",
+        "required": [
+          "finding_id",
+          "status"
+        ],
+        "properties": {
+          "finding_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "proof_level": {
+            "type": "string"
+          },
+          "asset": {
+            "type": "string"
+          },
+          "discovered_run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "validated_run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "error": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "expected_coverage": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "coverage": {
+      "type": "object"
+    },
+    "coverage_unaccounted": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "asset",
+          "direction"
+        ],
+        "properties": {
+          "asset": {
+            "type": "string"
+          },
+          "direction": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "incomplete_reasons": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "denied_actions": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "pending_approvals": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "limitations": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1
+    },
+    "baseline": {
+      "type": "object",
+      "description": "Baseline suppression summary (dedup-key matching only).",
+      "properties": {
+        "suppressed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "suppressed_dedup_keys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "suppressed_finding_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "applied": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "encryption": {
+      "type": "string",
+      "enum": [
+        "none",
+        "chacha20-poly1305"
+      ]
+    }
+  }
+}
