@@ -12,6 +12,7 @@ from aegis.egress import EgressGuard
 from aegis.evidence import EvidenceStore
 from aegis.models import RoE
 from aegis.roe import approve_roe, generate_key
+from aegis.sandbox import probe_sandbox
 from aegis.scope import ScopeMatcher
 from aegis.store import Store
 from aegis.tools import ToolContext, ToolError, default_registry
@@ -20,6 +21,7 @@ from aegis.tools_active import LAB_APP_SHA256
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LAB_ROOT = (REPO_ROOT / "labs" / "vulnerable_app").resolve()
 LAB_SECRET = "sk-lab-not-a-real-key-0123456789"
+UNSHARE_OK = probe_sandbox().get("backend") == "unshare"
 
 
 class ProofLabDemoToolTest(unittest.TestCase):
@@ -66,6 +68,7 @@ class ProofLabDemoToolTest(unittest.TestCase):
         params.update(overrides)
         return params
 
+    @unittest.skipUnless(UNSHARE_OK, "unshare sandbox unavailable in this environment")
     def test_xss_proof_demonstrates_impact_with_canary(self) -> None:
         result = self.registry.execute(
             "proof.lab_demo",
@@ -83,6 +86,7 @@ class ProofLabDemoToolTest(unittest.TestCase):
         self.assertLessEqual(result["requests_made"], 4)
         self.assertIn("canary_tag_reflected_unescaped", result["observations"])
 
+    @unittest.skipUnless(UNSHARE_OK, "unshare sandbox unavailable in this environment")
     def test_secret_proof_never_returns_secret_value(self) -> None:
         result = self.registry.execute(
             "proof.lab_demo",
@@ -98,6 +102,7 @@ class ProofLabDemoToolTest(unittest.TestCase):
         self.assertNotIn(LAB_SECRET, serialized)
         self.assertNotIn("sk-lab", serialized)
 
+    @unittest.skipUnless(UNSHARE_OK, "unshare sandbox unavailable in this environment")
     def test_sql_proof_demonstrates_injection(self) -> None:
         result = self.registry.execute(
             "proof.lab_demo",

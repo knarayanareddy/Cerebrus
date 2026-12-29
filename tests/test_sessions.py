@@ -15,7 +15,7 @@ from aegis.evidence import EvidenceStore
 from aegis.models import Action, BudgetState, PolicyRequest, RoE
 from aegis.policy import evaluate_action
 from aegis.roe import approve_roe, generate_key
-from aegis.sandbox import SandboxResult, SandboxUnavailable
+from aegis.sandbox import SandboxResult, SandboxUnavailable, probe_sandbox
 from aegis.scope import ScopeMatcher
 from aegis.sessions import SessionManager
 from aegis.store import Store
@@ -23,6 +23,7 @@ from aegis.tools import ToolContext, ToolError, default_registry
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LAB_ROOT = (REPO_ROOT / "labs" / "vulnerable_app").resolve()
+UNSHARE_OK = probe_sandbox().get("backend") == "unshare"
 ALL_TOOLS = [
     "source.list", "source.read", "code.scan", "http.observe",
     "http.active_probe", "terminal.session", "python.session", "browser.session", "proof.lab_demo",
@@ -188,6 +189,7 @@ class SandboxedToolTest(unittest.TestCase):
         self.store.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    @unittest.skipUnless(UNSHARE_OK, "unshare sandbox unavailable in this environment")
     def test_terminal_session_runs_in_sandbox_and_redacts(self) -> None:
         result = self.registry.execute(
             "terminal.session",
@@ -215,6 +217,7 @@ class SandboxedToolTest(unittest.TestCase):
         self.assertNotIn("sk-supersecretvalue123456", raw)
         self.assertIn("\"session_type\": \"terminal\"", raw)
 
+    @unittest.skipUnless(UNSHARE_OK, "unshare sandbox unavailable in this environment")
     def test_terminal_session_continuation_and_cancel(self) -> None:
         first = self.registry.execute("terminal.session", self.ctx, {"asset": "repo:local/vulnlab", "command": "echo first"})
         sid = first["session_id"]
@@ -232,6 +235,7 @@ class SandboxedToolTest(unittest.TestCase):
             self.registry.execute("terminal.session", self.ctx, {"asset": "repo:local/vulnlab", "command": "echo third", "session_id": sid})
         self.assertEqual(ctx.exception.code, "SESSION_CANCELLED")
 
+    @unittest.skipUnless(UNSHARE_OK, "unshare sandbox unavailable in this environment")
     def test_python_session_runs_isolated(self) -> None:
         result = self.registry.execute(
             "python.session",

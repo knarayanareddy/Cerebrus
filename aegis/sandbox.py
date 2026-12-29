@@ -472,6 +472,9 @@ def _run_unshare_sandbox(
             if "exceeds sandbox copy limit" in detail:
                 raise SandboxError("SANDBOX_SOURCE_TOO_LARGE", detail)
             raise SandboxUnavailable("SANDBOX_UNAVAILABLE", "sandbox setup failed: " + detail[:200])
+        if proc.returncode not in (0, None) and not out and err.lstrip().startswith("unshare:"):
+            detail = err.strip().splitlines()[-1][:200] if err.strip() else "unshare failed"
+            raise SandboxUnavailable("SANDBOX_UNAVAILABLE", "unshare failed to start: " + detail)
         if proc.returncode not in (0, None) and not out and not err and not timed_out:
             raise SandboxUnavailable("SANDBOX_UNAVAILABLE", "unshare failed to start")
         if timed_out and not err and not out and proc.returncode in (1, 126, 127):

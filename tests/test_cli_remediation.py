@@ -14,11 +14,13 @@ from aegis.crypto import generate_signing_key, save_signing_key
 from aegis.evidence import EvidenceStore
 from aegis.findings import FindingService
 from aegis.models import FindingStatus, ProofLevel
+from aegis.sandbox import probe_sandbox
 from aegis.store import Store
 from tests.test_runner import SOURCE_ASSET, SOURCE_ROOT, make_roe
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LAB_SECRET = "sk-lab-not-a-real-key-0123456789"
+UNSHARE_OK = probe_sandbox().get("backend") == "unshare"
 
 
 def cli(*args: str, timeout: int = 180) -> subprocess.CompletedProcess:
@@ -32,6 +34,7 @@ def cli(*args: str, timeout: int = 180) -> subprocess.CompletedProcess:
 
 
 class CliRemediationTests(unittest.TestCase):
+    @unittest.skipUnless(UNSHARE_OK, "unshare sandbox unavailable in this environment")
     def test_full_closed_loop_through_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

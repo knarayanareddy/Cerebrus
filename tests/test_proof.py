@@ -14,12 +14,14 @@ from aegis.findings import FindingService, TransitionError
 from aegis.models import RoE
 from aegis.proof import ProofError, ProofRunner
 from aegis.roe import approve_roe, generate_key
+from aegis.sandbox import probe_sandbox
 from aegis.store import Store
 from aegis.tools import default_registry
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LAB_ROOT = (REPO_ROOT / "labs" / "vulnerable_app").resolve()
 LAB_SECRET = "sk-lab-not-a-real-key-0123456789"
+UNSHARE_OK = probe_sandbox().get("backend") == "unshare"
 
 
 class ProofTestCase(unittest.TestCase):
@@ -323,6 +325,7 @@ class RecordProofTest(ProofTestCase):
 
 
 class ProofRunnerTest(ProofTestCase):
+    @unittest.skipUnless(UNSHARE_OK, "unshare sandbox unavailable in this environment")
     def test_pending_until_both_strong_approvals_exist_then_proved(self) -> None:
         finding_id = self._validated_finding()
         runner = self._runner()
