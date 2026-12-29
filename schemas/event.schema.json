@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/knarayanareddy/Cerebrus/schemas/event.schema.json",
+  "title": "AEGIS append-only run event",
+  "type": "object",
+  "required": [
+    "event_id",
+    "engagement_id",
+    "type",
+    "schema_version",
+    "occurred_at",
+    "actor",
+    "trace_id",
+    "payload"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "engagement_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "tenant_id": {
+      "type": "string"
+    },
+    "objective_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "intent_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "action_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "type": {
+      "type": "string",
+      "enum": [
+        "run.created",
+        "run.completed",
+        "run.paused",
+        "run.cancelled",
+        "run.failed",
+        "objective.started",
+        "objective.completed",
+        "objective.blocked",
+        "action.decision.recorded",
+        "action.executed",
+        "action.failed",
+        "approval.created",
+        "approval.consumed",
+        "finding.created",
+        "finding.transitioned",
+        "finding.rediscovered",
+        "supervisor.intervention",
+        "run.started",
+        "finding.proof_upgraded",
+        "remediation.created",
+        "remediation.verified",
+        "remediation.rejected",
+        "pr.draft_created",
+        "retest.started",
+        "retest.completed",
+        "memory.created",
+        "memory.retrieved",
+        "model.called",
+        "model.failed",
+        "sandbox.created",
+        "sandbox.destroyed",
+        "skill.loaded",
+        "auth.login",
+        "auth.failed",
+        "watch.tick",
+        "outbox.published",
+        "job.queued",
+        "job.completed",
+        "job.failed"
+      ]
+    },
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "actor": {
+      "type": "object",
+      "required": [
+        "kind",
+        "id"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        }
+      }
+    },
+    "trace_id": {
+      "type": "string"
+    },
+    "payload": {
+      "type": "object"
+    }
+  }
+}

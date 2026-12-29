@@ -1,0 +1,41 @@
+# pinned-sources.lock
+# AEGIS / Cerebrus v1.0 — upstream sources reviewed
+# Reviewed on: 2026-12-28
+# Route: clean-room; patterns and public documentation only. No code imported.
+# IMPORTANT: commit SHAs were NOT resolved while writing v0.1/v1.0. Resolve and replace
+# every UNPINNED entry before any code, prompt, or skill text is copied.
+
+[[source]]
+name = "Decepticon"
+url = "https://github.com/BitterSecurity/Decepticon"
+license = "Apache-2.0"
+commit = "UNPINNED — must resolve before any code import"
+reviewed = ["README", "docs/architecture.md", "docs/agents.md", "docs/models.md", "docs/setup-guide.md"]
+use = "patterns only: OPPLAN, fresh-context specialists, tiered model routing, persistent terminals (deferred)"
+
+[[source]]
+name = "PentAGI"
+url = "https://github.com/vxcontrol/pentagi"
+license = "MIT + separate EULA (EULA.md reviewed and not relied on)"
+commit = "UNPINNED — must resolve before any code import"
+reviewed = ["README.md", "backend/docs/flow_execution.md", "backend/docs/docker.md", "EULA.md"]
+use = "patterns only: durable workers, mentor/reflector supervision, provider abstraction, observability"
+
+[[source]]
+name = "ARTEX"
+url = "https://github.com/BaaRai/ARTEX"
+license = "AGPL-3.0"
+commit = "UNPINNED — must resolve before any code import"
+reviewed = ["README.md", "docs/ARCHITECTURE.md", "docs/SANDBOX.md"]
+use = "clean-room semantics only: admission gate, scoped egress, evidence bundles, finding lifecycle, coverage ledger. No AGPL code copied."
+
+[[source]]
+name = "Strix"
+url = "https://github.com/usestrix/strix"
+license = "Apache-2.0"
+commit = "UNPINNED — must resolve before any code import"
+reviewed = ["README.md", "AGENTS.md", "docs/llm-providers/overview.mdx", "docs/llm-providers/local.mdx"]
+use = "patterns only: CLI developer loop, SARIF/JSON outputs, headless exit codes, loopback viewer, agent-tree UX (deferred)"
+
+# Rule: any new upstream file that is read or copied must be added here with a
+# resolved commit SHA, its licence, and the date it was reviewed.

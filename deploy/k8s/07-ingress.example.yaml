@@ -1,0 +1,29 @@
+# Optional example Ingress. Replace the host and TLS secret before use.
+# Terminate TLS at the ingress controller and do not set AEGIS_INSECURE_HTTP
+# unless the hop from the proxy to the control plane is a trusted network.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: aegis-controlplane
+  namespace: aegis
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - aegis.example.invalid
+      secretName: aegis-tls
+  rules:
+    - host: aegis.example.invalid
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: aegis-controlplane
+                port:
+                  name: http

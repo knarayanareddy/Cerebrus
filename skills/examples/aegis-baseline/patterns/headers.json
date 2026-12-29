@@ -1,0 +1,24 @@
+{
+  "schema_version": "1.0",
+  "kind": "expected-security-headers",
+  "note": "Documentation data only. The scanner does not load patterns from skill packs.",
+  "headers": [
+    {
+      "name": "content-security-policy",
+      "rule_id": "AEGIS-HDR-001"
+    },
+    {
+      "name": "x-content-type-options",
+      "rule_id": "AEGIS-HDR-002"
+    },
+    {
+      "name": "x-frame-options",
+      "rule_id": "AEGIS-HDR-003"
+    },
+    {
+      "name": "strict-transport-security",
+      "rule_id": "AEGIS-HDR-004",
+      "applies_to": "https"
+    }
+  ]
+}

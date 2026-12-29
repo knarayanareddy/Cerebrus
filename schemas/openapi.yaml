@@ -1,0 +1,681 @@
+openapi: 3.1.0
+info:
+  title: AEGIS Control Plane API
+  version: 1.0.0
+  description: |
+    REST, SSE, and read-only GraphQL API for Cerebrus — AEGIS v1.0.
+    Authorized use only: test systems you own or have explicit written permission to assess.
+    Authentication uses an opaque bearer session token from /api/v1/auth/login or an
+    API token (`aegis_...`) with scoped roles. The control plane never holds the
+    operator signing key: approvals, scans, remediation, and retests are queued as
+    jobs and executed by the Python worker.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local development listener
+tags:
+  - name: health
+  - name: auth
+  - name: engagements
+  - name: runs
+  - name: findings
+  - name: remediation
+  - name: approvals
+  - name: events
+  - name: graphql
+paths:
+  /healthz:
+    get:
+      tags: [health]
+      summary: Liveness probe
+      security: []
+      responses:
+        "200":
+          description: Service is alive
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Health"}
+  /readyz:
+    get:
+      tags: [health]
+      summary: Readiness probe (checks the database)
+      security: []
+      responses:
+        "200":
+          description: Ready
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Health"}
+        "503":
+          description: Database unavailable
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+  /metrics:
+    get:
+      tags: [health]
+      summary: Prometheus metrics
+      security: []
+      responses:
+        "200":
+          description: Prometheus text exposition format
+          content:
+            text/plain:
+              schema: {type: string}
+  /api/v1/auth/login:
+    post:
+      tags: [auth]
+      summary: Log in with a username and password
+      security: []
+      description: Rate limited to 5 attempts per minute per username and client IP.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/LoginRequest"}
+      responses:
+        "200":
+          description: Session token (valid 12 hours)
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/LoginResponse"}
+        "400": {description: Invalid input, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
+        "401": {description: Invalid credentials, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
+        "429": {description: Too many attempts, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
+  /api/v1/auth/logout:
+    post:
+      tags: [auth]
+      summary: Revoke the current session token
+      security: [{bearerAuth: []}]
+      responses:
+        "200": {description: Logged out, content: {application/json: {schema: {type: object, properties: {ok: {type: boolean}}}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/v1/me:
+    get:
+      tags: [auth]
+      summary: Current principal
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Current user and effective role
+          content:
+            application/json:
+              schema: {type: object, properties: {user_id: {type: string}, username: {type: string}, role: {type: string, enum: [viewer, operator, approver, admin]}, tenant_id: {type: string}, auth: {type: string, enum: [session, api_token]}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/v1/users:
+    get:
+      tags: [auth]
+      summary: List users (admin)
+      security: [{bearerAuth: []}]
+      responses:
+        "200": {description: Users, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {$ref: "#/components/schemas/User"}}, total: {type: integer}}}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+    post:
+      tags: [auth]
+      summary: Create a user (admin)
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [username, password, role], additionalProperties: false, properties: {username: {type: string, pattern: "^[A-Za-z0-9_.-]{3,64}$"}, password: {type: string, minLength: 12}, role: {type: string, enum: [viewer, operator, approver, admin]}}}
+      responses:
+        "201": {description: Created user, content: {application/json: {schema: {$ref: "#/components/schemas/User"}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "409": {description: Username already exists, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
+  /api/v1/tokens:
+    get:
+      tags: [auth]
+      summary: List API tokens (never returns raw token values)
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: user_id, in: query, schema: {type: string}, description: Admin only; list another user's tokens}
+      responses:
+        "200": {description: Tokens, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {$ref: "#/components/schemas/APIToken"}}, total: {type: integer}}}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+    post:
+      tags: [auth]
+      summary: Create a scoped API token (returned once)
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [name], additionalProperties: false, properties: {name: {type: string, maxLength: 80}, scopes: {type: array, items: {type: string}, description: "Optional subset: viewer|operator|approver|admin and tenant:<id>; a scope may not exceed the owning user's role"}, expires_in_days: {type: integer, minimum: 1, maximum: 365, default: 30}, user_id: {type: string, description: Admin only}}}
+      responses:
+        "201": {description: Created token with raw value, content: {application/json: {schema: {$ref: "#/components/schemas/APITokenWithSecret"}}}}
+        "400": {description: Invalid input or scope, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+  /api/v1/tokens/{id}:
+    delete:
+      tags: [auth]
+      summary: Revoke an API token
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, pattern: "^tok_[0-9a-f]{16}$"}}
+      responses:
+        "200": {description: Revoked, content: {application/json: {schema: {type: object, properties: {ok: {type: boolean}, token_id: {type: string}}}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /api/v1/engagements:
+    get:
+      tags: [engagements]
+      summary: List engagements
+      security: [{bearerAuth: []}]
+      responses:
+        "200": {description: Engagements, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {type: object}}, total: {type: integer}}}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/v1/engagements/{id}:
+    get:
+      tags: [engagements]
+      summary: Engagement detail with runs, finding counts, and remediations
+      security: [{bearerAuth: []}]
+      parameters: [{$ref: "#/components/parameters/EngagementId"}]
+      responses:
+        "200":
+          description: Engagement detail
+          content:
+            application/json:
+              schema: {type: object, properties: {engagement: {type: object}, runs: {type: array, items: {type: object}}, findings: {type: object, properties: {total: {type: integer}, by_status: {type: object, additionalProperties: {type: integer}}}}, remediations: {type: array, items: {type: object}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /api/v1/engagements/{id}/graph:
+    get:
+      tags: [engagements]
+      summary: Agent-tree / exploration graph (deterministic nodes and edges)
+      security: [{bearerAuth: []}]
+      parameters: [{$ref: "#/components/parameters/EngagementId"}]
+      responses:
+        "200": {description: Graph, content: {application/json: {schema: {$ref: "#/components/schemas/Graph"}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /api/v1/engagements/{id}/coverage:
+    get:
+      tags: [engagements]
+      summary: Coverage ledger
+      security: [{bearerAuth: []}]
+      parameters: [{$ref: "#/components/parameters/EngagementId"}]
+      responses:
+        "200": {description: Coverage records, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {type: object}}, total: {type: integer}}}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /api/v1/runs:
+    get:
+      tags: [runs]
+      summary: List runs
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: engagement_id, in: query, schema: {type: string}}
+        - {name: limit, in: query, schema: {type: integer, default: 50, maximum: 200}}
+        - {name: offset, in: query, schema: {type: integer, default: 0}}
+      responses:
+        "200": {description: Runs page, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {type: object}}, total: {type: integer}, limit: {type: integer}, offset: {type: integer}}}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+    post:
+      tags: [runs]
+      summary: Enqueue a scan run (operator or admin)
+      security: [{bearerAuth: []}]
+      description: Requires the operator role. The RoE must be a signed, approved RoE document; the worker verifies it and enforces policy before any tool runs. The run output directory is always `<AEGIS_RUNS_DIR>/<run_id>` on the worker host.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/RunCreateRequest"}
+      responses:
+        "202": {description: Run job queued, content: {application/json: {schema: {$ref: "#/components/schemas/RunAccepted"}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "409": {description: Run id already exists, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
+  /api/v1/runs/{id}:
+    get:
+      tags: [runs]
+      summary: Run detail
+      security: [{bearerAuth: []}]
+      parameters: [{$ref: "#/components/parameters/RunId"}]
+      responses:
+        "200": {description: Run record, content: {application/json: {schema: {type: object, properties: {run: {type: object}}}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /api/v1/runs/{id}/{action}:
+    post:
+      tags: [runs]
+      summary: Pause, resume, or cancel a run (operator or admin)
+      security: [{bearerAuth: []}]
+      description: |
+        `pause` and `cancel` write `<AEGIS_RUNS_DIR>/<run_id>/.control.json` with
+        `{"state": "pause"|"cancel", "run_id", "requested_at", "requested_by"}`; the
+        worker's file-backed RunControl reads it at its next checkpoint. `resume`
+        writes state `run` and enqueues a `resume` job from the stored payload.
+        Pause and cancel are cooperative and may take effect at the next checkpoint.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+        - {name: action, in: path, required: true, schema: {type: string, enum: [pause, resume, cancel]}}
+      responses:
+        "202": {description: Control request accepted, content: {application/json: {schema: {$ref: "#/components/schemas/RunControlAccepted"}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {description: Run already finished or resume payload unavailable, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
+  /api/v1/jobs/{id}:
+    get:
+      tags: [jobs]
+      summary: Job status (viewer, operator, approver, or admin)
+      security: [{bearerAuth: []}]
+      description: Returns the job status, attempts, worker, timestamps, last error, and lease expiry. Jobs are tenant-filtered; a job with an empty tenant is visible only to admins.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, pattern: "^job_[A-Za-z0-9_-]{4,80}$"}}
+      responses:
+        "200": {description: Job, content: {application/json: {schema: {type: object, properties: {job: {$ref: "#/components/schemas/Job"}}}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /api/v1/jobs/{id}/retry:
+    post:
+      tags: [jobs]
+      summary: Requeue a FAILED job (operator or admin)
+      security: [{bearerAuth: []}]
+      description: Only a FAILED job can be retried. Resets status to QUEUED, attempts to 0, and clears worker, timestamps, lease, and error. The retry runs as a new attempt at the worker's discretion.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, pattern: "^job_[A-Za-z0-9_-]{4,80}$"}}
+      responses:
+        "202": {description: Job requeued, content: {application/json: {schema: {type: object, properties: {job_id: {type: string}, status: {type: string, enum: [QUEUED]}, job: {$ref: "#/components/schemas/Job"}}}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {description: Job is not FAILED (`JOB_NOT_FAILED`), content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
+  /api/v1/findings:
+    get:
+      tags: [findings]
+      summary: List findings (paginated)
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: engagement_id, in: query, schema: {type: string}}
+        - {name: run_id, in: query, schema: {type: string}, description: Findings discovered, validated, or retested in this run}
+        - {name: status, in: query, schema: {type: string}}
+        - {name: severity, in: query, schema: {type: string, enum: [critical, high, medium, low, info]}}
+        - {name: limit, in: query, schema: {type: integer, default: 50, maximum: 200}}
+        - {name: offset, in: query, schema: {type: integer, default: 0}}
+      responses:
+        "200": {description: Findings page, content: {application/json: {schema: {$ref: "#/components/schemas/FindingsPage"}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/v1/findings/{id}:
+    get:
+      tags: [findings]
+      summary: Finding detail
+      security: [{bearerAuth: []}]
+      parameters: [{$ref: "#/components/parameters/FindingId"}]
+      responses:
+        "200": {description: Finding, content: {application/json: {schema: {type: object, properties: {finding: {$ref: "#/components/schemas/Finding"}}}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /api/v1/findings/{id}/transition:
+    post:
+      tags: [findings]
+      summary: Request a finding lifecycle transition (approver, operator, or admin)
+      security: [{bearerAuth: []}]
+      description: |
+        The control plane checks the legal edge and enqueues a `finding_transition`
+        job. The worker runs `FindingService.transition`, which enforces evidence
+        independence, proof level, and retest environment rules. Actors are always
+        derived from the authenticated user (`user:<username>`).
+        `TRIAGE -> VALIDATED` and `RETEST_REQUIRED -> FIXED` need independent
+        verification or retest evidence that this endpoint does not carry; they are
+        rejected with `409 TRANSITION_REQUIRES_AUTOMATION` (the Verifier and the
+        RetestWorker own them).
+      parameters: [{$ref: "#/components/parameters/FindingId"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [to_status], additionalProperties: false, properties: {to_status: {type: string, enum: [TRIAGE, VALIDATED, FIX_READY, RETEST_REQUIRED, FIXED, FALSE_POSITIVE, ACCEPTED_RISK, CANNOT_CONFIRM]}, reason: {type: string, maxLength: 2000}}}
+      responses:
+        "202": {description: Job queued, content: {application/json: {schema: {$ref: "#/components/schemas/JobAccepted"}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {description: Illegal transition (`ILLEGAL_TRANSITION`) or an evidence-gated edge owned by the worker (`TRANSITION_REQUIRES_AUTOMATION`), content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
+  /api/v1/findings/{id}/remediate:
+    post:
+      tags: [remediation]
+      summary: Generate and optionally publish a constrained patch (operator or admin)
+      security: [{bearerAuth: []}]
+      parameters: [{$ref: "#/components/parameters/FindingId"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [source_asset, source_root], additionalProperties: false, properties: {source_asset: {type: string}, source_root: {type: string, description: Worker-local clean source path}, publish: {type: boolean, default: false}, provider: {type: string, enum: [local, github], default: local}, repo: {type: string, description: "owner/name, required for github"}, base_branch: {type: string, default: main}}}
+      responses:
+        "202": {description: Job queued, content: {application/json: {schema: {$ref: "#/components/schemas/JobAccepted"}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /api/v1/findings/{id}/retest:
+    post:
+      tags: [remediation]
+      summary: Enqueue a clean retest (operator or admin)
+      security: [{bearerAuth: []}]
+      parameters: [{$ref: "#/components/parameters/FindingId"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [source_asset, source_root], additionalProperties: false, properties: {source_asset: {type: string}, source_root: {type: string, description: Worker-local clean source path rebuilt from the patched commit}, target_url: {type: string}, run_id: {type: string, pattern: "^[A-Za-z0-9_-]{4,80}$"}}}
+      responses:
+        "202": {description: Job queued, content: {application/json: {schema: {$ref: "#/components/schemas/JobAccepted"}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /api/v1/remediations:
+    get:
+      tags: [remediation]
+      summary: List remediation records
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: finding_id, in: query, schema: {type: string}}
+        - {name: engagement_id, in: query, schema: {type: string}}
+      responses:
+        "200": {description: Remediations, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {type: object}}, total: {type: integer}}}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/v1/remediations/{id}:
+    get:
+      tags: [remediation]
+      summary: Remediation detail
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, pattern: "^rem_"}}
+      responses:
+        "200": {description: Remediation, content: {application/json: {schema: {type: object, properties: {remediation: {type: object}}}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /api/v1/actions:
+    get:
+      tags: [approvals]
+      summary: List stored tool actions
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: engagement_id, in: query, schema: {type: string}}
+        - {name: status, in: query, schema: {type: string, description: "Action outcome, e.g. denied, pending_approval, executed, error"}}
+      responses:
+        "200": {description: Actions, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {type: object}}, total: {type: integer}}}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/v1/actions/{id}/approve:
+    post:
+      tags: [approvals]
+      summary: Request a signed approval for one exact action (approver or admin)
+      security: [{bearerAuth: []}]
+      description: Enqueues an `approve_action` job. The worker loads the stored action, its engagement RoE, and the operator key, then signs the approval bound to the action hash. The control plane never sees the key.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false, properties: {strength: {type: string, enum: [standard, strong], default: standard}, ttl_seconds: {type: integer, minimum: 1, maximum: 3600, default: 900}}}
+      responses:
+        "202": {description: Job queued, content: {application/json: {schema: {$ref: "#/components/schemas/JobAccepted"}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {description: Stored action malformed, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
+  /api/v1/approvals:
+    get:
+      tags: [approvals]
+      summary: List signed approvals
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: engagement_id, in: query, schema: {type: string}}
+      responses:
+        "200": {description: Approvals, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {type: object}}, total: {type: integer}}}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/v1/events:
+    get:
+      tags: [events]
+      summary: List audit events after a sequence number
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: engagement_id, in: query, schema: {type: string}}
+        - {name: type, in: query, schema: {type: string}}
+        - {name: after_seq, in: query, schema: {type: integer, default: 0}}
+        - {name: limit, in: query, schema: {type: integer, default: 100, maximum: 500}}
+      responses:
+        "200": {description: Events, content: {application/json: {schema: {$ref: "#/components/schemas/EventsPage"}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/v1/events/stream:
+    get:
+      tags: [events]
+      summary: Server-Sent Events stream of audit events
+      description: |
+        `text/event-stream`. Each message has `id: <seq>`, `event: <type>`, and
+        `data: <event JSON>`. Supports `Last-Event-ID` (or `after_seq`) replay from the
+        append-only events table, live notifications via PostgreSQL LISTEN/NOTIFY
+        with a 1 s polling fallback, and a `: keepalive` comment every 15 s.
+        Authentication accepts the Authorization header or `?token=` (EventSource).
+      security:
+        - bearerAuth: []
+        - tokenQuery: []
+      parameters:
+        - {name: engagement_id, in: query, schema: {type: string}}
+        - {name: after_seq, in: query, schema: {type: integer, default: 0}}
+        - {name: token, in: query, schema: {type: string}, description: Session or API token for EventSource clients}
+        - {name: Last-Event-ID, in: header, schema: {type: integer}}
+      responses:
+        "200":
+          description: Event stream
+          content:
+            text/event-stream:
+              schema: {type: string}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+  /api/v1/graphql:
+    post:
+      tags: [graphql]
+      summary: Read-only GraphQL queries
+      security: [{bearerAuth: []}]
+      description: |
+        Read-only schema. Queries: `engagement(id: String!)`, `findings(engagementId:
+        String, status: String, severity: String)`, `runs(engagementId: String)`,
+        `graph(engagementId: String!)`, `summary(engagementId: String!)`. All return a
+        `JSON` scalar. Mutations and subscriptions are rejected. Maximum query size is
+        32 KiB and maximum selection depth is 10. Authentication and tenant filters
+        are the same as REST.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [query], properties: {query: {type: string}, variables: {type: object, additionalProperties: true}, operationName: {type: string}}}
+      responses:
+        "200": {description: GraphQL result, content: {application/json: {schema: {type: object, properties: {data: {}, errors: {type: array, items: {type: object, properties: {message: {type: string}}}}}}}}}
+        "400": {description: Invalid query or depth limit, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "413": {description: Query or body too large, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Session token from login or scoped API token.
+    tokenQuery:
+      type: apiKey
+      in: query
+      name: token
+      description: Only accepted on /api/v1/events/stream for EventSource clients.
+  parameters:
+    EngagementId:
+      name: id
+      in: path
+      required: true
+      schema: {type: string}
+    RunId:
+      name: id
+      in: path
+      required: true
+      schema: {type: string}
+    FindingId:
+      name: id
+      in: path
+      required: true
+      schema: {type: string}
+  responses:
+    BadRequest:
+      description: Invalid input
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    Unauthorized:
+      description: Missing, invalid, expired, or revoked credentials
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    Forbidden:
+      description: Authenticated but the role does not allow the action
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+  schemas:
+    Health:
+      type: object
+      properties:
+        status: {type: string}
+        service: {type: string}
+        version: {type: string}
+        database: {type: string}
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: {type: string}
+            message: {type: string}
+    LoginRequest:
+      type: object
+      required: [username, password]
+      additionalProperties: false
+      properties:
+        username: {type: string}
+        password: {type: string}
+    LoginResponse:
+      type: object
+      properties:
+        token: {type: string}
+        token_type: {type: string, enum: [Bearer]}
+        expires_at: {type: string, format: date-time}
+        user: {$ref: "#/components/schemas/User"}
+    User:
+      type: object
+      properties:
+        user_id: {type: string}
+        username: {type: string}
+        role: {type: string, enum: [viewer, operator, approver, admin]}
+        created_at: {type: string, format: date-time}
+        disabled: {type: boolean}
+    APIToken:
+      type: object
+      properties:
+        token_id: {type: string}
+        name: {type: string}
+        user_id: {type: string}
+        scopes: {type: array, items: {type: string}}
+        created_at: {type: string, format: date-time}
+        expires_at: {type: [string, "null"], format: date-time}
+        revoked_at: {type: [string, "null"], format: date-time}
+    APITokenWithSecret:
+      allOf:
+        - {$ref: "#/components/schemas/APIToken"}
+        - type: object
+          properties:
+            token: {type: string, description: Raw token returned exactly once}
+    RunCreateRequest:
+      type: object
+      required: [roe]
+      additionalProperties: false
+      properties:
+        roe: {type: object, description: Signed, approved Rules of Engagement document, required to include engagement_id}
+        source_asset: {type: string}
+        source_root: {type: string, description: Worker-local source directory; required with source_asset}
+        target_url: {type: string, format: uri}
+        fail_on: {type: string, enum: [critical, high, medium, low, info], default: high}
+        engagement_name: {type: string, maxLength: 128}
+        tenant_id: {type: string, description: Must match the caller's tenant unless admin}
+        run_id: {type: string, pattern: "^[A-Za-z0-9_-]{4,80}$"}
+        encrypt_evidence: {type: boolean, default: false}
+    RunAccepted:
+      type: object
+      properties:
+        job_id: {type: string}
+        run_id: {type: string}
+        status: {type: string, enum: [QUEUED]}
+    RunControlAccepted:
+      type: object
+      properties:
+        run_id: {type: string}
+        control: {type: string, enum: [pause, cancel, run]}
+        job_id: {type: string, description: Present for resume}
+        status: {type: string, enum: [QUEUED], description: Present for resume}
+    JobAccepted:
+      type: object
+      properties:
+        job_id: {type: string}
+        status: {type: string, enum: [QUEUED]}
+    Job:
+      type: object
+      properties:
+        job_id: {type: string}
+        kind: {type: string}
+        status: {type: string, enum: [QUEUED, RUNNING, DONE, FAILED, CANCELLED]}
+        attempts: {type: integer}
+        worker_id: {type: string}
+        tenant_id: {type: string}
+        engagement_id: {type: string}
+        error: {type: string}
+        created_at: {type: [string, "null"], format: date-time}
+        started_at: {type: [string, "null"], format: date-time}
+        finished_at: {type: [string, "null"], format: date-time}
+        lease_expires_at: {type: [string, "null"], format: date-time, description: Set by workers that hold a lease; null when no lease is held or the column is not present.}
+    Finding:
+      type: object
+      description: A finding document from aegis/models.py (finding_id, tenant_id, engagement_id, title, severity, status, vulnerability_class, asset, description, evidence_refs, proof_level, location, remediation, dedup_key, history, run ids, and verification/retest evidence refs).
+      additionalProperties: true
+    FindingsPage:
+      type: object
+      properties:
+        items: {type: array, items: {$ref: "#/components/schemas/Finding"}}
+        total: {type: integer}
+        limit: {type: integer}
+        offset: {type: integer}
+    Graph:
+      type: object
+      properties:
+        engagement_id: {type: string}
+        nodes: {type: array, items: {type: object, properties: {id: {type: string}, type: {type: string, enum: [engagement, asset, run, objective, action, finding, remediation]}, label: {type: string}, data: {type: object}}}}
+        edges: {type: array, items: {type: object, properties: {id: {type: string}, source: {type: string}, target: {type: string}, type: {type: string, enum: [HAS_ASSET, HAS_RUN, HAS_OBJECTIVE, HAS_ACTION, RUN_DISCOVERED, VALIDATED_BY, RETESTED_BY, AFFECTS, REMEDIATED_BY]}}}}
+    EventItem:
+      type: object
+      properties:
+        seq: {type: integer}
+        event_id: {type: string}
+        type: {type: string}
+        event: {type: object, additionalProperties: true, description: Stored event payload fields}
+      additionalProperties: true
+    EventsPage:
+      type: object
+      properties:
+        items: {type: array, items: {$ref: "#/components/schemas/EventItem"}}
+        next_after_seq: {type: integer}

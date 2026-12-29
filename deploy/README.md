@@ -1,0 +1,153 @@
+# Deploying AEGIS v1.0
+
+This directory holds deployment assets for the Go control plane, the Python
+worker, PostgreSQL 16 with pgvector, and the React console.
+
+**Verification status in this repository:** the manifests and Dockerfiles were
+validated structurally by `tests/test_deploy_manifests.py` and the console build
+was run. This VM has no Docker daemon, no `kubectl`, and no Kubernetes cluster,
+so **the images were not built and nothing here was deployed or run in a
+cluster**. Treat them as reviewable starting points and test them in your own
+environment.
+
+## Components
+
+| Component | Image / source | Notes |
+|---|---|---|
+| Control plane | `deploy/docker/controlplane.Dockerfile` | Go REST/SSE API, serves the built console from `console/dist`. Holds no operator key. |
+| Worker | `deploy/docker/worker.Dockerfile` | Python 3.12, claims jobs from PostgreSQL, holds the operator signing key at `/run/secrets/operator.key`. |
+| PostgreSQL | `pgvector/pgvector:pg16` | Shared state, append-only events/decisions, transactional outbox, job queue, pgvector memory. |
+| Console (optional standalone) | `deploy/docker/console.Dockerfile` | Non-root nginx proxy. The control plane can serve the same `console/dist` directly. |
+
+The worker image installs `psycopg[binary]` for the PostgreSQL store. The Python
+core itself stays standard-library only; `psycopg` is an optional adapter
+dependency used at runtime by the worker.
+
+## Local evaluation with Compose
+
+```bash
+cd deploy
+cp .env.example .env            # then edit: set strong local passwords
+mkdir -p secrets
+python3 -m aegis scope init \
+  --out /tmp/draft.json \
+  --key secrets/operator.key \
+  --source-asset repo:local/vulnlab \
+  --url http://127.0.0.1:8080/
+chmod 600 secrets/operator.key
+docker compose --env-file .env up --build
+```
+
+Open `http://127.0.0.1:3000/` for the standalone console or
+`http://127.0.0.1:8080/` for the console served by the control plane. Log in
+with `AEGIS_BOOTSTRAP_ADMIN_USER` and `AEGIS_BOOTSTRAP_ADMIN_PASSWORD` from your
+local `.env`. The admin bootstrap only runs when the `users` table is empty.
+
+All published ports bind to `127.0.0.1`. Do not change them to `0.0.0.0` on a
+shared host. The control plane has no operator key; approvals are queued as jobs
+and the worker signs them. `AEGIS_INSECURE_HTTP=1` is set for local loopback use
+only; put TLS in front of the control plane for any other host.
+
+`deploy/secrets/operator.key` and `deploy/.env` must never be committed.
+`.gitignore` excludes key files, `.env`, and the secrets directory.
+
+Create a finding, then exercise the loop:
+
+1. Enqueue a run with `POST /api/v1/runs` and an approved RoE (the worker uses
+   `AEGIS_KEY_PATH` to verify the signature).
+2. Validate findings through the worker (`POST /api/v1/findings/{id}/transition`).
+3. Queue remediation (`POST /api/v1/findings/{id}/remediate`) for a `VALIDATED`
+   finding. The worker patches a fresh worktree, verifies it, moves the finding to
+   `FIX_READY`, and optionally opens a **draft** pull request. It never merges,
+   deploys, or changes review status.
+4. Move `FIX_READY` to `RETEST_REQUIRED` and queue `POST /retest` with a clean
+   source copy. `FIXED` needs a new completed run, fresh evidence, and a matching
+   environment digest.
+5. For R2/R3 actions, approve the stored action as an approver
+   (`POST /api/v1/actions/{id}/approve`). The worker signs the approval with the
+   operator key. Strong strength is required for R3 proof validation.
+
+## Kubernetes
+
+Manifests live in `deploy/k8s/` and are listed in `kustomization.yaml`.
+
+```bash
+kubectl apply -f deploy/k8s/00-namespace.yaml
+# Create the real secret out-of-band; see 02-secret.example.yaml for the keys.
+kubectl -n aegis create secret generic aegis-secrets \
+  --from-literal=POSTGRES_USER=aegis \
+  --from-literal=POSTGRES_DB=aegis \
+  --from-literal=POSTGRES_PASSWORD='<strong-db-password>' \
+  --from-literal=AEGIS_DATABASE_URL='postgresql://aegis:<strong-db-password>@postgres:5432/aegis?sslmode=require' \
+  --from-literal=AEGIS_BOOTSTRAP_ADMIN_PASSWORD='<strong-admin-password>' \
+  --from-file=operator.key=/path/to/operator.key
+# Build and push the images, update the image references in 04/05, then:
+kubectl apply -k deploy/k8s
+```
+
+- `02-secret.example.yaml` is a template only. It is **not** in
+  `kustomization.yaml`; every value is a placeholder. Never apply it as-is.
+- Replace `ghcr.io/example/aegis-controlplane:1.0.0` and
+  `ghcr.io/example/aegis-worker:1.0.0` with images you built from this repository.
+- `AEGIS_INSECURE_HTTP=1` is set in the example control plane manifest because
+  TLS is expected to terminate at the Ingress (see `07-ingress.example.yaml`).
+  Remove it if the control plane serves TLS directly or runs in a trusted
+  loopback-only setup.
+- The namespace enforces Pod Security `restricted`. Pods run as non-root (uid
+  10001), drop all capabilities, set `allowPrivilegeEscalation: false`,
+  `readOnlyRootFilesystem: true`, and `seccompProfile: RuntimeDefault`.
+- NetworkPolicy defaults to deny all ingress and egress, then allows DNS,
+  control plane ingress on 8080, and PostgreSQL traffic from the control plane
+  and worker only. External LLM and GitHub access is blocked by default; add an
+  explicit 443 allowlist on the worker only if you enable those integrations.
+- The bundled PostgreSQL StatefulSet is for evaluation. Use a managed PostgreSQL
+  service with TLS, backups, and HA for production. The bundled PVC uses the
+  cluster default storage class; set `storageClassName` if your cluster has none.
+- Both deployments use `strategy: Recreate` and a ReadWriteOnce PVC for run
+  outputs and evidence. Scale the worker carefully: the RWO volume cannot be
+  mounted by pods on different nodes. Use a shared ReadWriteMany volume or
+  object storage before scaling beyond one replica.
+- The worker uses `/tmp` (emptyDir) for sandbox scratch. R2/R3 tools need Linux
+  user namespaces on the node (the `unshare` backend); if namespaces are
+  blocked, those tools fail closed with `SANDBOX_UNAVAILABLE`.
+
+## Observability
+
+- `observability/otel-collector.yaml` is an OpenTelemetry Collector config with
+  OTLP HTTP/gRPC receivers, memory limiter, batch processor, attribute redaction,
+  and debug/Prometheus exporters. Set `OTEL_EXPORTER_OTLP_ENDPOINT` on the worker
+  or CLI to export spans and metrics. Telemetry is disabled by default.
+- **The Go control plane does not emit OTLP spans.** It exports Prometheus
+  metrics on `/metrics` and structured request logs (redacted; no secrets).
+  Collect spans/metrics from the Python worker and CLI via OTLP, and scrape the
+  control plane with Prometheus. Protect `/metrics` with network policy; the
+  endpoint is not authenticated. A sample scrape configuration is in
+  `observability/prometheus-scrape.example.yaml` (`scrape_configs` job
+  `aegis-controlplane`, `metrics_path: /metrics`, target
+  `aegis-controlplane:8080`).
+- `observability/grafana-dashboard.json` is a valid Grafana dashboard JSON for
+  the control plane metrics (`aegis_runs_total`, `aegis_findings_by_status`,
+  `aegis_actions_total`, `aegis_denials_total`, `aegis_queue_depth`,
+  `aegis_outbox_lag_seconds`, `aegis_http_requests_total`). Import it and select
+  your Prometheus data source.
+- `observability/prometheus-alerts.yaml` defines alert rules for denial spikes,
+  queue backlog, outbox lag, HTTP 5xx rate, stalled approvals, and missing
+  telemetry. Thresholds are lab starting points and must be tuned. Some rules
+  reference `otelcol_*` metrics from the collector.
+
+Telemetry never replaces the append-only store. Alerts and dashboards are
+observability aids; the authoritative decision and evidence records live in
+PostgreSQL and the evidence store.
+
+## Honest limitations
+
+- **Not built or deployed here.** No Docker build, `kubectl apply`, or cluster
+  run happened in this VM.
+- The Compose file references a local `deploy/secrets/operator.key`; create it
+  before starting the worker or Compose will fail to mount the secret.
+- The control plane supports one tenant (`default`) per deployment in this
+  version. Multi-tenant separation relies on tenant columns in the store and must
+  be verified before hosting multiple customers on one database.
+- No TLS is configured in the manifests; terminate TLS at the Ingress or a
+  service mesh.
+- Backups, restore drills, key rotation, and retention jobs are not included.

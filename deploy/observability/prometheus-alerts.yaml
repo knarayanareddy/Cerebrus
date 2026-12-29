@@ -1,0 +1,87 @@
+# Prometheus alert rules for AEGIS. These use the Prometheus Operator
+# PrometheusRule CRD; for plain Prometheus, copy the `groups` block into your
+# rules file. Thresholds are starting points for a lab and must be tuned.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: aegis-alerts
+  namespace: aegis
+  labels:
+    release: prometheus
+spec:
+  groups:
+    - name: aegis.control-plane
+      rules:
+        - alert: AegisScopeDenialSpike
+          expr: increase(aegis_denials_total[10m]) > 5
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "AEGIS scope denials spiked"
+            description: "More than 5 policy denials were recorded in 10 minutes. Review denied actions for a mistaken scope or a probe attempt."
+
+        - alert: AegisQueueBacklog
+          expr: aegis_queue_depth > 10
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "AEGIS job queue is backing up"
+            description: "More than 10 jobs stayed queued for 10 minutes. Check that the worker is running and can reach PostgreSQL."
+
+        - alert: AegisOutboxLag
+          expr: aegis_outbox_lag_seconds > 30
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "AEGIS outbox events are delayed"
+            description: "The oldest unpublished outbox row is older than 30 seconds. Check the SSE relay and database connectivity."
+
+        - alert: AegisHighErrorRate
+          expr: sum(rate(aegis_http_requests_total{code=~"5.."}[5m])) / clamp_min(sum(rate(aegis_http_requests_total[5m])), 0.001) > 0.05
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "AEGIS control plane HTTP 5xx rate is above 5%"
+            description: "Inspect control plane logs and the database. Do not treat errored runs as clean."
+
+        - alert: AegisNoRunsButTraffic
+          expr: aegis_runs_total == 0 and sum(rate(aegis_http_requests_total[15m])) > 0
+          for: 30m
+          labels:
+            severity: info
+          annotations:
+            summary: "AEGIS API is in use but no runs are stored"
+            description: "Clients are calling the API, but no run records exist. Check login, RoE approval, and worker job processing."
+
+    - name: aegis.worker-and-evidence
+      rules:
+        - alert: AegisPendingApprovalsAge
+          expr: sum(aegis_actions_total{outcome="pending_approval"}) > 0
+          for: 30m
+          labels:
+            severity: info
+          annotations:
+            summary: "AEGIS actions are waiting for approval"
+            description: "One or more R2/R3 actions are pending approval. Review them in the console; they will not run without a signed approval."
+
+        - alert: AegisNoEvidenceActivity
+          expr: aegis_runs_total > 0 and absent(aegis_findings_by_status)
+          for: 30m
+          labels:
+            severity: info
+          annotations:
+            summary: "Runs exist but no finding status metrics are present"
+            description: "Check that the worker writes findings and that the control plane can read the documents table."
+
+        - alert: AegisOtelExportFailures
+          expr: increase(otelcol_exporter_enqueue_failed_spans[10m]) > 0 or increase(otelcol_exporter_enqueue_failed_metric_points[10m]) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "OpenTelemetry collector is dropping telemetry"
+            description: "The collector failed to enqueue spans or metrics. Telemetry may be incomplete; security decisions still rely on the store, not telemetry."

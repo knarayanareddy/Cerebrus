@@ -1,0 +1,85 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: aegis-worker
+  namespace: aegis
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aegis-worker
+  namespace: aegis
+  labels:
+    app: aegis-worker
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: aegis-worker
+  template:
+    metadata:
+      labels:
+        app: aegis-worker
+    spec:
+      serviceAccountName: aegis-worker
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          # Replace with the image built from deploy/docker/worker.Dockerfile.
+          image: ghcr.io/example/aegis-worker:1.0.0
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: aegis-config
+            - secretRef:
+                name: aegis-secrets
+          env:
+            - name: AEGIS_KEY_PATH
+              value: /run/secrets/operator.key
+            - name: AEGIS_OUT_ROOT
+              value: /data/runs
+          volumeMounts:
+            - name: runs
+              mountPath: /data/runs
+            - name: operator-key
+              mountPath: /run/secrets/operator.key
+              subPath: operator.key
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: runs
+          persistentVolumeClaim:
+            claimName: aegis-runs
+        - name: operator-key
+          secret:
+            secretName: aegis-secrets
+            defaultMode: 0400
+            items:
+              - key: operator.key
+                path: operator.key
+        - name: tmp
+          emptyDir: {}
