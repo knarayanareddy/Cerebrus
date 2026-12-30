@@ -283,7 +283,7 @@ python3 -m unittest discover -s tests -t .
 .tools/venv/bin/python -m unittest tests.test_pgstore tests.test_job_fence tests.test_outbox tests.test_memory
 
 # Native cryptography backend parity (optional; test-only install; CI does this)
-python3 -m pip install "cryptography==44.0.0"
+python3 -m pip install "cryptography==51.0.1"
 python3 -m unittest tests.test_crypto_native tests.test_crypto tests.test_evidence_encryption
 
 # Go control plane
