@@ -11,11 +11,12 @@ import unittest
 from pathlib import Path
 
 from aegis.cli import AUTHORIZED_USE
-from aegis.crypto import generate_signing_key, save_signing_key
+from aegis.crypto import crypto_info, generate_signing_key, save_signing_key
 from aegis.runner import FileRunControl
 from tests.test_runner import SOURCE_ASSET, SOURCE_ROOT, make_roe
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+ACTIVE_AEAD_LABEL = crypto_info()["aead"]["active_label"]
 
 
 def run_cli(*args: str, input_text: str | None = None, timeout: int = 120,
@@ -187,7 +188,7 @@ class CliEd25519AndEncryptionTests(unittest.TestCase):
         metas = sorted(store_dir.glob("*/meta/*.json"))
         self.assertTrue(metas)
         old_art = EvidenceArtifact.from_dict(json.loads(metas[0].read_text(encoding="utf-8")))
-        self.assertEqual(old_art.encryption, "chacha20-poly1305:v2:pure")
+        self.assertEqual(old_art.encryption, ACTIVE_AEAD_LABEL)
         old_cipher = derive_key(key.material, "aegis-evidence-v1")
         plain = EvidenceStore(store_dir, cipher_key=old_cipher).get_raw(old_art)
 
@@ -200,9 +201,9 @@ class CliEd25519AndEncryptionTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         summary = json.loads(proc.stdout)
         self.assertGreater(summary["rekeyed"], 0)
-        self.assertEqual(summary["encryption_labels"], ["chacha20-poly1305:v2:pure"])
+        self.assertEqual(summary["encryption_labels"], [ACTIVE_AEAD_LABEL])
         rotated = EvidenceArtifact.from_dict(json.loads(metas[0].read_text(encoding="utf-8")))
-        self.assertEqual(rotated.encryption, "chacha20-poly1305:v2:pure")
+        self.assertEqual(rotated.encryption, ACTIVE_AEAD_LABEL)
         new_cipher = derive_key(new_key.material, "aegis-evidence-v1")
         new_store = EvidenceStore(store_dir, cipher_key=new_cipher)
         self.assertTrue(new_store.verify(rotated))
@@ -236,7 +237,7 @@ class CliEd25519AndEncryptionTests(unittest.TestCase):
         self.assertTrue(any(e.startswith("DECRYPT_FAILED") for e in missing["errors"]))
 
     def test_evidence_rekey_with_store_updates_legacy_persisted_record(self) -> None:
-        from aegis.crypto import AEAD_LABEL_LEGACY, AEAD_LABEL_V2_PURE, aead_encrypt, derive_key
+        from aegis.crypto import AEAD_LABEL_LEGACY, aead_encrypt, derive_key
         from aegis.evidence import _aad, EvidenceArtifact, EvidenceStore
         from aegis.store import Store
 
@@ -290,7 +291,7 @@ class CliEd25519AndEncryptionTests(unittest.TestCase):
         summary = json.loads(proc.stdout)
         self.assertTrue(summary["store_updated"])
         updated_doc = db.get("evidence", legacy.evidence_id)
-        self.assertEqual(updated_doc["encryption"], AEAD_LABEL_V2_PURE)
+        self.assertEqual(updated_doc["encryption"], ACTIVE_AEAD_LABEL)
         new_cipher = derive_key(new_key.material, "aegis-evidence-v1")
         new_store = EvidenceStore(store_dir, cipher_key=new_cipher)
         self.assertTrue(new_store.verify(updated_doc))
