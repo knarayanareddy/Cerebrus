@@ -15,6 +15,9 @@ roadmap-app/dist/
 .tools/
 console/node_modules/
 console/dist/
+tests/e2e/node_modules/
+tests/e2e/test-results/
+tests/e2e/playwright-report/
 controlplane/aegis-controlplane
 controlplane/scripts/__pycache__/
 .env

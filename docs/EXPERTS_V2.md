@@ -79,7 +79,7 @@ Each critic uses the same output shape as the ZIP reviews:
 | Wave | Items | Status | Last review record |
 |---|---|---|---|
 | 1 | V2-01, V2-02, V2-05 | **Closed** at round 3: all three critics `NO FURTHER REQUIRED CHANGES` (optional low notes only) | `v2-wave-1-round-3-{security,assurance,product}.md` |
-| 2 | V2-03, V2-04, V2-06 | Not started | — |
+| 2 | V2-03, V2-04, V2-06 | **Closed** at round 4: all three critics `NO FURTHER REQUIRED CHANGES`; V2-06 capped (Docker/Compose/kind/Playwright/GitHub Actions/drills unverified here) | `v2-wave-2-round-4-{security,assurance,product}.md` |
 | 3 | V2-07, V2-08, V2-09, V2-10 | Not started | — |
 | 4 | V2-11, V2-12, V2-13, V2-14, V2-15 | Not started | — |
 

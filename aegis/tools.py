@@ -727,7 +727,7 @@ def _http_observe(context: ToolContext, parameters: dict) -> dict:
     if max_bytes <= 0 or max_bytes > HTTP_MAX_BYTES:
         raise ToolError("MALFORMED_ACTION", f"max_bytes must be in 1..{HTTP_MAX_BYTES}")
 
-    decision = context.egress.check_url(url)
+    decision = context.egress.check_url(url, method=method)
     if not decision.allowed:
         raise ToolError(decision.reason_code or "OUT_OF_SCOPE")
     first_parsed = parse_url(url)
@@ -761,7 +761,7 @@ def _http_observe(context: ToolContext, parameters: dict) -> dict:
             break
         if len(hops) >= HTTP_MAX_REDIRECTS:
             raise ToolError("TOO_MANY_REDIRECTS", f"more than {HTTP_MAX_REDIRECTS} redirects")
-        next_decision = context.egress.check_redirect(current_url, location)
+        next_decision = context.egress.check_redirect(current_url, location, method=method)
         if not next_decision.allowed:
             raise ToolError(next_decision.reason_code or "OUT_OF_SCOPE", location)
         next_parsed = parse_url(urljoin(current_url, location))

@@ -359,8 +359,18 @@ Wave status:
 - Wave 1 (V2-01, V2-02, V2-05): **closed** at round 3. All three critics returned
   `NO FURTHER REQUIRED CHANGES`. Records: `docs/reviews/v2-wave-1-*`. Residual low
   notes are listed in `docs/reviews/v2-wave-1-loop-summary.md`.
-- Wave 2 (V2-03, V2-04, V2-06): not started. Needs PostgreSQL test venv, container
-  runtime, or CI.
+- Wave 2 (V2-03, V2-04, V2-06): **closed** at round 4. All three critics returned
+  `NO FURTHER REQUIRED CHANGES`. Records: `docs/reviews/v2-wave-2-*` and
+  `v2-wave-2-loop-summary.md`. Local evidence: 886 Python tests OK (12 skipped), Go
+  tests/vet/build. **V2-03 / V2-04:** implemented and locally tested; live PostgreSQL
+  execution (`migrations/0002_job_fence.sql`, fencing SQL, `--store-dsn` rekey), native
+  `cryptography` parity and rootless podman/gVisor/seccomp blocked-syscall behavior
+  are CI-only or unverified here. **V2-06 cap:** release scripts, trusted-key
+  verification, SBOM, clean-install reproduction and static workflow/E2E checks pass
+  locally; Docker builds, Compose smoke, kind/Kubernetes, Playwright browser E2E,
+  GitHub Actions runs and upgrade/rollback/backup/restore drills were **not run** in
+  this VM. V2-06 is therefore **not fully done** until CI and a real host run those
+  checks; see `docs/RELEASE.md` for the recorded cap and residual risks.
 - Wave 3 (V2-07, V2-08, V2-09, V2-10): not started. Needs ADR for model changes and
   new runtime images.
 - Wave 4 (V2-11, V2-12, V2-13, V2-14, V2-15): not started.

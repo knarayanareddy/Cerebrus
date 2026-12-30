@@ -69,7 +69,7 @@ a fake-tested or optional external integration), **deferred** (not built), **rej
 |---|---|---|---|---|---|
 | 1 | Canonical workflow: Engagement → Objective → Intent → Action | Partial | `aegis/models.py` (Engagement, Objective, Action), `aegis/runner.py:AGENT_ROLES` (fixed sequence); no persisted intent/frontier model — absence documented here | Decepticon `4a2fe170` OPPLAN; PentAGI `bfe9bf15` flow; ARTEX `8afbb505` exploration graph | V2-07, V2-08 |
 | 2 | Authorization and scope: signed RoE + enforcement | Adopted | `aegis/roe.py`, `aegis/scope.py`, `aegis/policy.py`, `aegis/egress.py`, `aegis/broker.py`, `aegis/crypto.py`; tests under `tests/test_roe.py`, `test_policy.py`, `test_egress.py`, `test_scope.py`, `test_crypto.py` | Decepticon `4a2fe170` RoE; ARTEX `8afbb505` target gate and egress | V2-04 (port scope), V2-13 |
-| 3 | Execution isolation and brokered tools | Partial | `aegis/sandbox.py` (Linux user/mount/PID/net/IPC/UTS namespaces, rlimits, fail-closed), `aegis/sessions.py`, `aegis/broker.py`; no seccomp/AppArmor/gVisor; R0/R1 run in-process; Docker adapter unverified | Decepticon `4a2fe170`; ARTEX `8afbb505` sandbox; Strix `0477eb6d` sessions | V2-04 |
+| 3 | Execution isolation and brokered tools | Partial | `aegis/sandbox.py` (Linux user/mount/PID/net/IPC/UTS namespaces, rlimits, fail-closed; library-only opt-in seccomp-bpf profile and rootless podman/gVisor runner, not enabled by shipped callers and not run here), `aegis/sessions.py`, `aegis/broker.py`; no AppArmor; R0/R1 run in-process; Docker adapter unverified | Decepticon `4a2fe170`; ARTEX `8afbb505` sandbox; Strix `0477eb6d` sessions | V2-04 |
 | 4 | Knowledge and memory: graphs, evidence, pgvector | Adapter/partial | `aegis/store.py`, `aegis/evidence.py`, `aegis/coverage.py`, `aegis/pgstore.py`, `aegis/outbox.py`, `aegis/memory.py` (SQLite + optional pgvector; 64-dim hashed bag-of-words), `aegis/graph.py` (read-only export; Neo4j fake-tested), `migrations/0001_init.sql`; tests `test_memory.py`, `test_graph.py` | ARTEX `8afbb505` dual graph; PentAGI `bfe9bf15` pgvector memory | V2-07, V2-09 |
 | 5 | Evidence and findings: hash-bound artifacts, proof levels, SARIF/JSON | Adopted | `aegis/evidence.py` (opt-in ChaCha20-Poly1305), `aegis/findings.py`, `aegis/report.py`, `aegis/baseline.py`; tests `test_evidence.py`, `test_findings.py`, `test_report_baseline.py`; general dynamic proof is lab-only (`aegis/tools_active.py:LAB_APP_SHA256`) | ARTEX `8afbb505` evidence; Strix `0477eb6d` outputs | V2-10, V2-11 |
 | 6 | Agent supervision: fresh context, loop/stall detection, OPPLAN | Partial | `aegis/supervisor.py`, `aegis/agents.py` (deterministic, never call an LLM), `aegis/specialists.py` (CLI-only LLM helpers); no automatic multi-agent dispatch or Mentor/Reflector hook — absence documented here | PentAGI `bfe9bf15` Mentor/Reflector; Decepticon `4a2fe170` specialists | V2-08 |
@@ -77,7 +77,7 @@ a fake-tested or optional external integration), **deferred** (not built), **rej
 | 8 | Interactive tooling: terminal, browser, proxy, Python sessions | Partial/gap | `aegis/sessions.py` (stateless one-shot `/bin/sh -c` and `python3 -I -S -c`), `aegis/tools_active.py`; `browser.session` returns `BROWSER_UNAVAILABLE` without external `BROWSER_DRIVER`; no MITM recorder and no Nuclei/sqlmap/Semgrep/nmap wrappers — absence documented here | Decepticon `4a2fe170` persistent terminals; ARTEX `8afbb505` :8788 proxy + browser; Strix `0477eb6d` Caido/Nuclei/Playwright | V2-10 |
 | 9 | Operator experience: CLI, viewer, REST/SSE, GraphQL, React console | Adopted/partial | `aegis/cli.py`, `aegis/viewer.py`, `controlplane/` (REST/SSE/GraphQL, auth/RBAC), `console/`; console browser clicks only partial in this VM (see README); no published releases | Strix `0477eb6d` CLI/viewer; ARTEX `8afbb505` approvals UI; PentAGI `bfe9bf15` API | V2-06, V2-13 |
 | 10 | Fix and verification: patch, tests, draft PR, clean retest | Partial | `aegis/remediation.py` (`SUPPORTED_RULES`: SECRET, DEBUG, TLS, XSS), `aegis/forge.py`, `aegis/retest.py`; generated regression tests check source lines; local and GitHub draft PRs fake-tested; `PatchSpecialist` not wired into remediation | Strix `0477eb6d` autofix; ARTEX `8afbb505` retester; Decepticon `4a2fe170` patcher | V2-11 |
-| 11 | Scale and extensibility: PostgreSQL queue, signed packs, allowlisted MCP | Partial/adapter | `aegis/pgstore.py`, `migrations/`, `aegis/worker.py` (leases/reclaim, no fencing token), `aegis/skills.py`, `aegis/mcp.py`, `deploy/k8s/`; Docker/K8s unbuilt here | PentAGI `bfe9bf15` queue; Decepticon `4a2fe170` skills; Strix `0477eb6d` MCP | V2-03, V2-06, V2-14 |
+| 11 | Scale and extensibility: PostgreSQL queue, signed packs, allowlisted MCP | Partial/adapter | `aegis/pgstore.py`, `migrations/` (`0001`, `0002` fence token/side effects/outbox receipts), `aegis/worker.py` (leases/reclaim, fence tokens, lost-lease stop), `aegis/outbox.py` (durable receipts), `aegis/skills.py`, `aegis/mcp.py`, `deploy/k8s/`; live PostgreSQL fencing and Docker/K8s unverified here | PentAGI `bfe9bf15` queue; Decepticon `4a2fe170` skills; Strix `0477eb6d` MCP | V2-03, V2-06, V2-14 |
 
 ## Deferred or unverified in v1.0 (explicit, not hidden)
 
@@ -91,11 +91,14 @@ a fake-tested or optional external integration), **deferred** (not built), **rej
 - Recording MITM proxy, shipped browser driver, persistent PTY/tmux sessions, and
   containerized Nuclei/sqlmap/Semgrep/nmap tooling.
 - General dynamic proof beyond the pinned lab fixture; common-class proof plugins.
-- Native constant-time crypto backend, seccomp/AppArmor/gVisor or VM isolation and a
-  separate egress sidecar; the shipped sandbox is Linux namespaces plus chroot and
-  rlimits.
-- Job fencing tokens and idempotent external side effects.
-- Port-level scope, external identity provider/MFA, multi-tenant control-plane hosting.
+- Native constant-time crypto backend is optional/lazy (implementation exists; parity
+  tests run in CI, not this VM), AppArmor/gVisor-or-VM default isolation and a separate
+  egress sidecar; library-only opt-in seccomp/rootless runners are not enabled by shipped
+  callers.
+- Job fencing tokens and idempotent external side effects are implemented (V2-03); live
+  PostgreSQL execution is CI-only and external API idempotency is not guaranteed end to end.
+- External identity provider/MFA and multi-tenant control-plane hosting; port/protocol/method
+  scope entries exist when present in the signed RoE.
 - LLM-driven patch application: `PatchSpecialist` exists as a library helper, but only
   the constrained deterministic fixers are auto-applied and verified.
 - General-purpose autofix beyond the four narrow rule classes.

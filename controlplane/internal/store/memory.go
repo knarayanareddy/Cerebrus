@@ -390,6 +390,7 @@ func (m *MemoryStore) RetryJob(ctx context.Context, id string) (Job, error) {
 	j.StartedAt = nil
 	j.FinishedAt = nil
 	j.LeaseExpiresAt = nil
+	j.FenceToken++
 	j.Error = ""
 	m.jobs[id] = j
 	j.Payload = cloneMap(j.Payload)

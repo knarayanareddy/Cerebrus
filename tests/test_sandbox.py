@@ -302,6 +302,116 @@ class SandboxTest(unittest.TestCase):
         self.assertFalse((src / "out.txt").exists())
         self.assertTrue((src / "link.txt").is_symlink())
 
+    def test_seccomp_unavailable_fails_closed_even_with_allow_insecure(self) -> None:
+        with mock.patch("aegis.sandbox.seccomp_available", return_value=False):
+            for allow_insecure in (False, True):
+                with self.assertRaises(SandboxUnavailable) as ctx:
+                    run_sandboxed(
+                        ["python3", "-I", "-S", "-B", "-c", "print('should not run')"],
+                        cwd=self.tmp,
+                        timeout_seconds=5,
+                        allow_insecure=allow_insecure,
+                        seccomp=True,
+                    )
+                self.assertEqual(ctx.exception.code, "SECCOMP_UNAVAILABLE")
+        self.assertIsInstance(sandbox.seccomp_available(), bool)
+        self.assertEqual(sandbox.SECCOMP_PROFILE, "aegis-seccomp-v1")
+
+    def test_seccomp_profile_lists_mount_api_and_namespace_clone_filter(self) -> None:
+        for nr in (428, 429, 430, 431, 432, 433):
+            self.assertIn(nr, sandbox._SECCOMP_BLOCKED["x86_64"])
+            self.assertIn(nr, sandbox._SECCOMP_BLOCKED["aarch64"])
+        compile(sandbox._HELPER_SOURCE, "aegis_sandbox_helper", "exec")
+        src = sandbox._HELPER_SOURCE
+        for nr in (428, 429, 430, 431, 432, 433, 435):
+            self.assertIn(str(nr), src)
+        self.assertIn("SECCOMP_NAMESPACE_CLONE_FLAGS", src)
+        self.assertIn("SECCOMP_CLONE_SYSCALLS", src)
+        self.assertEqual(sandbox.SECCOMP_CLONE_SYSCALLS, {"x86_64": 56, "aarch64": 220})
+        self.assertTrue(sandbox.SECCOMP_NAMESPACE_CLONE_FLAGS & 0x00020000)
+        self.assertTrue(sandbox.SECCOMP_NAMESPACE_CLONE_FLAGS & 0x10000000)
+        self.assertTrue(sandbox.SECCOMP_NAMESPACE_CLONE_FLAGS & 0x40000000)
+
+    @unittest.skipUnless(UNSHARE_OK and sandbox.seccomp_available(), "seccomp sandbox unavailable")
+    def test_seccomp_profile_applies_inside_sandbox(self) -> None:
+        result = run_sandboxed(
+            ["python3", "-I", "-S", "-B", "-c", "import os; print(os.getcwd())"],
+            cwd=self.tmp,
+            timeout_seconds=10,
+            seccomp=True,
+        )
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(result.seccomp, sandbox.SECCOMP_PROFILE)
+        self.assertEqual(result.backend, "unshare")
+        plain = run_sandboxed(
+            ["python3", "-I", "-S", "-B", "-c", "print('x')"], cwd=self.tmp, timeout_seconds=10
+        )
+        self.assertEqual(plain.seccomp, "disabled")
+        self.assertEqual(plain.to_dict()["seccomp"], "disabled")
+
+    def test_seccomp_unshare_runner_does_not_fall_back(self) -> None:
+        with mock.patch("aegis.sandbox.seccomp_available", return_value=True), mock.patch(
+            "aegis.sandbox.shutil.which", return_value=None
+        ):
+            with self.assertRaises(SandboxUnavailable) as ctx:
+                run_sandboxed(["true"], cwd=self.tmp, allow_insecure=True, seccomp=True)
+            self.assertEqual(ctx.exception.code, "SANDBOX_UNAVAILABLE")
+
+    def test_rootless_container_command_is_hardened(self) -> None:
+        cmd = sandbox.build_rootless_command(
+            ["python3", "-c", "print(1)"], image="aegis-worker:test", cwd=self.tmp, network="none"
+        )
+        self.assertEqual(cmd[:3], ["podman", "run", "--rm"])
+        for required in ("--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                         "--pids-limit", "--memory", "--user", "65534:65534"):
+            self.assertIn(required, cmd)
+        self.assertNotIn("runsc", cmd)
+        self.assertIn("none", cmd)
+        gvisor = sandbox.build_rootless_command(
+            ["true"], image="aegis-worker:test", cwd=self.tmp, network="none", gvisor=True
+        )
+        self.assertIn("--runtime", gvisor)
+        self.assertEqual(gvisor[gvisor.index("--runtime") + 1], "runsc")
+        with self.assertRaises(SandboxUnavailable) as ctx:
+            sandbox.build_rootless_command(
+                ["true"], image="aegis-worker:test", cwd=self.tmp, network="loopback"
+            )
+        self.assertEqual(ctx.exception.code, "CONTAINER_LOOPBACK_UNSUPPORTED")
+        with self.assertRaises(ValueError):
+            sandbox.build_rootless_command(["true"], image="", cwd=self.tmp)
+        with self.assertRaises(ValueError):
+            sandbox.build_rootless_command(["true"], image="x", cwd=self.tmp, writable=True)
+        copy_dir = self.tmp / "copy-work"
+        copy_dir.mkdir()
+        rw = sandbox.build_rootless_command(
+            ["true"], image="aegis-worker:test", cwd=self.tmp, writable=True, host_workdir=copy_dir
+        )
+        self.assertIn(f"{copy_dir.resolve()}:/work:rw", rw)
+        self.assertNotIn(f"{self.tmp.resolve()}:/work:rw", rw)
+
+    def test_rootless_runner_fails_closed_when_runtimes_missing(self) -> None:
+        with mock.patch("aegis.sandbox.shutil.which", return_value=None):
+            with self.assertRaises(SandboxUnavailable) as ctx:
+                sandbox.run_rootless_sandboxed(["true"], image="aegis-worker:test", cwd=self.tmp)
+            self.assertEqual(ctx.exception.code, "CONTAINER_RUNTIME_UNAVAILABLE")
+            with self.assertRaises(SandboxUnavailable) as ctx2:
+                sandbox.run_rootless_sandboxed(
+                    ["true"], image="aegis-worker:test", cwd=self.tmp, gvisor=True
+                )
+            self.assertEqual(ctx2.exception.code, "GVISOR_UNAVAILABLE")
+        with mock.patch("aegis.sandbox.shutil.which", side_effect=lambda name: "/usr/bin/podman" if name == "podman" else None):
+            with self.assertRaises(SandboxUnavailable) as ctx3:
+                sandbox.run_rootless_sandboxed(
+                    ["true"], image="aegis-worker:test", cwd=self.tmp, gvisor=True
+                )
+            self.assertEqual(ctx3.exception.code, "GVISOR_UNAVAILABLE")
+        with mock.patch("aegis.sandbox.shutil.which", side_effect=lambda name: "/usr/bin/podman" if name == "podman" else None):
+            with self.assertRaises(SandboxUnavailable) as ctx4:
+                sandbox.run_rootless_sandboxed(
+                    ["true"], image="aegis-worker:test", cwd=self.tmp, network="loopback"
+                )
+            self.assertEqual(ctx4.exception.code, "CONTAINER_LOOPBACK_UNSUPPORTED")
+
     def test_scratch_root_directory_is_removed(self) -> None:
         before = {p.name for p in Path(tempfile.gettempdir()).glob("aegis-sb-*")}
         if not UNSHARE_OK:

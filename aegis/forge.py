@@ -8,6 +8,7 @@ HTTPS and takes an injected transport for offline tests.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -24,9 +25,18 @@ __all__ = [
     "ForgeError",
     "LocalGitForge",
     "GitHubDraftForge",
+    "forge_idempotency_key",
     "validate_branch_name",
     "validate_changed_files",
 ]
+
+
+def forge_idempotency_key(*parts: object) -> str:
+    """Deterministic key for a draft-PR side effect (engagement/run/finding/remediation)."""
+    normalized = ["" if p is None else str(p) for p in parts]
+    digest = hashlib.sha256(json.dumps(normalized, ensure_ascii=False).encode("utf-8")).hexdigest()
+    return "pr_" + digest[:48]
+
 
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -150,6 +160,34 @@ class LocalGitForge:
         resolved_files = validate_changed_files(worktree, list(files))
         rel_files = [p.relative_to(worktree).as_posix() for p in resolved_files]
 
+        # Retry safety: return the previously recorded draft PR for this
+        # remediation when the branch and commit still match.
+        receipt = self._load_receipt(remediation_id)
+        if (
+            receipt is not None
+            and receipt.get("branch") == branch
+            and receipt.get("base_branch") == base_branch
+            and receipt.get("files") == rel_files
+        ):
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+            }
+            check = subprocess.run(
+                ["git", "-C", str(worktree), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+                capture_output=True, text=True, timeout=10, env=env,
+            )
+            if check.returncode == 0:
+                rev = subprocess.run(
+                    ["git", "-C", str(worktree), "rev-parse", f"refs/heads/{branch}"],
+                    capture_output=True, text=True, timeout=10, env=env,
+                )
+                if rev.returncode == 0 and rev.stdout.strip() == receipt.get("commit"):
+                    replayed = dict(receipt)
+                    replayed["replayed"] = True
+                    return replayed
+
         git_dir = worktree / ".git"
         if not git_dir.exists():
             self._git(worktree, ["init", "-q"])
@@ -180,7 +218,7 @@ class LocalGitForge:
         except OSError:
             pass
 
-        return {
+        result = {
             "provider": "local",
             "draft": True,
             "branch": branch,
@@ -191,6 +229,45 @@ class LocalGitForge:
             "merged": False,
             "pushed": False,
         }
+        self._save_receipt(remediation_id, result, worktree)
+        return result
+
+    @staticmethod
+    def _receipt_name(remediation_id: str) -> str:
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(remediation_id))[:64]
+        digest = hashlib.sha256(str(remediation_id).encode("utf-8")).hexdigest()[:12]
+        return f"forge-{safe}-{digest}.json"
+
+    def _receipt_path(self, remediation_id: str, worktree: Path | None = None) -> Path:
+        if self.out_dir is not None:
+            base = self.out_dir
+        elif worktree is not None:
+            base = worktree.parent
+        else:
+            base = Path(self.repo_root or ".").resolve()
+        return base / self._receipt_name(remediation_id)
+
+    def _load_receipt(self, remediation_id: str, worktree: Path | None = None) -> dict | None:
+        path = self._receipt_path(remediation_id, worktree)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _save_receipt(self, remediation_id: str, result: dict, worktree: Path) -> None:
+        path = self._receipt_path(remediation_id, worktree)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(result, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            tmp.replace(path)
+        except OSError:
+            pass
 
 
 def _default_http(method: str, url: str, headers: dict, body: bytes | None, timeout: float) -> tuple[int, dict, bytes]:
@@ -237,6 +314,7 @@ class GitHubDraftForge:
         self.base_branch = base_branch
         self._http = http or _default_http
         self.timeout = float(timeout)
+        self._last_http_status = 0
 
     def __repr__(self) -> str:  # never show the token
         return f"GitHubDraftForge(repo={self.repo!r}, api_base={self.api_base!r})"
@@ -248,7 +326,7 @@ class GitHubDraftForge:
         *,
         payload: dict | None = None,
         expected: tuple[int, ...] = (200, 201),
-    ) -> tuple[int, dict]:
+    ) -> tuple[int, Any]:
         url = f"{self.api_base}{path}"
         headers = {
             "Authorization": f"Bearer {self._token}",
@@ -269,19 +347,57 @@ class GitHubDraftForge:
             raise
         except Exception as exc:
             raise ForgeError("NETWORK_ERROR", type(exc).__name__) from exc
-        data: dict = {}
+        data: Any = {}
         if raw:
             try:
                 parsed = json.loads(raw.decode("utf-8", errors="replace"))
-                if isinstance(parsed, dict):
+                if isinstance(parsed, (dict, list)):
                     data = parsed
             except ValueError:
                 data = {}
+        self._last_http_status = status
         if status not in expected:
-            message = str(data.get("message") or "")[:200]
+            message = str(data.get("message") or "")[:200] if isinstance(data, dict) else ""
             # Never include headers or the token in the error.
             raise ForgeError("GITHUB_API_ERROR", f"HTTP {status} {message}".strip())
         return status, data
+
+    def _find_existing_pr(self, head: str, base: str) -> dict | None:
+        """Look up an existing pull request for ``head`` into ``base``.
+
+        Returns the newest matching PR, or None when no PR exists.  A 404 (for
+        example a loopback fake or an older API shape) is treated as no match;
+        other errors still fail closed.
+        """
+        owner = self.repo.split("/", 1)[0]
+        query_head = urllib.parse.quote(f"{owner}:{head}", safe=":")
+        query_base = urllib.parse.quote(base, safe="")
+        status, data = self._call(
+            "GET",
+            f"/repos/{self.repo}/pulls?state=all&head={query_head}&base={query_base}",
+            expected=(200, 404),
+        )
+        if status == 404:
+            return None
+        if not isinstance(data, list):
+            raise ForgeError("GITHUB_API_ERROR", "pull request lookup returned unexpected data")
+        matches: list[dict] = []
+        for pr in data:
+            if not isinstance(pr, dict):
+                continue
+            head_ref = (pr.get("head") or {}).get("ref") if isinstance(pr.get("head"), dict) else None
+            base_ref = (pr.get("base") or {}).get("ref") if isinstance(pr.get("base"), dict) else None
+            if head_ref is not None and head_ref != head:
+                continue
+            if base_ref is not None and base_ref != base:
+                continue
+            matches.append(pr)
+        if not matches:
+            return None
+        try:
+            return sorted(matches, key=lambda pr: int(pr.get("number") or 0), reverse=True)[0]
+        except (TypeError, ValueError):
+            return matches[0]
 
     def _delete_branch_best_effort(self, head: str) -> None:
         try:
@@ -310,16 +426,48 @@ class GitHubDraftForge:
         resolved_files = validate_changed_files(worktree, list(files))
         rel_files = [p.relative_to(worktree).as_posix() for p in resolved_files]
 
+        # Retry safety: a previously opened draft PR for this branch is returned
+        # as-is; a non-draft PR is refused (never modified).
+        existing = self._find_existing_pr(head, base)
+        if existing is not None:
+            state = str(existing.get("state") or "open").lower()
+            if state != "open":
+                raise ForgeError("PR_CLOSED", "existing pull request is not open")
+            if existing.get("draft") is not True:
+                raise ForgeError("NOT_DRAFT", "existing pull request is not a draft")
+            head_obj = existing.get("head") if isinstance(existing.get("head"), dict) else {}
+            return {
+                "provider": "github",
+                "draft": True,
+                "branch": head,
+                "base_branch": base,
+                "commit": str(head_obj.get("sha") or ""),
+                "files": rel_files,
+                "pr_number": existing.get("number"),
+                "pr_url": existing.get("html_url"),
+                "merged": False,
+                "replayed": True,
+            }
+
         _status, ref_data = self._call("GET", f"/repos/{self.repo}/git/ref/heads/{urllib.parse.quote(base, safe='')}")
         base_sha = str(((ref_data.get("object") or {}).get("sha")) or "")
         if not base_sha:
             raise ForgeError("BASE_REF_NOT_FOUND", "base ref has no commit sha")
 
-        self._call(
-            "POST",
-            f"/repos/{self.repo}/git/refs",
-            payload={"ref": f"refs/heads/{head}", "sha": base_sha},
-        )
+        branch_created = False
+        try:
+            self._call(
+                "POST",
+                f"/repos/{self.repo}/git/refs",
+                payload={"ref": f"refs/heads/{head}", "sha": base_sha},
+            )
+            branch_created = True
+        except ForgeError as exc:
+            # A partial earlier attempt can leave the branch behind.  Continue
+            # and reuse it; the lookup above already confirmed no PR exists.
+            if not exc.message.startswith("HTTP 422"):
+                raise
+            branch_created = False
         pr_opened = False
         try:
             _status, commit_data = self._call("GET", f"/repos/{self.repo}/git/commits/{base_sha}")
@@ -365,23 +513,52 @@ class GitHubDraftForge:
                 payload={"sha": commit_sha, "force": False},
             )
             safe_body, _ = redact_text(str(body))
-            _status, pr_data = self._call(
-                "POST",
-                f"/repos/{self.repo}/pulls",
-                payload={
-                    "title": safe_title[:256],
-                    "head": head,
-                    "base": base,
-                    "body": safe_body[:60000],
+            try:
+                _status, pr_data = self._call(
+                    "POST",
+                    f"/repos/{self.repo}/pulls",
+                    payload={
+                        "title": safe_title[:256],
+                        "head": head,
+                        "base": base,
+                        "body": safe_body[:60000],
+                        "draft": True,
+                    },
+                )
+            except ForgeError as exc:
+                # A concurrent or earlier attempt may have opened the PR between
+                # the lookup and this POST.  Return that draft PR instead.
+                if not exc.message.startswith("HTTP 422"):
+                    raise
+                raced = self._find_existing_pr(head, base)
+                if raced is None:
+                    raise
+                raced_state = str(raced.get("state") or "open").lower()
+                if raced_state != "open":
+                    raise ForgeError("PR_CLOSED", "existing pull request is not open") from exc
+                if raced.get("draft") is not True:
+                    raise ForgeError("NOT_DRAFT", "existing pull request is not a draft") from exc
+                pr_opened = True
+                return {
+                    "provider": "github",
                     "draft": True,
-                },
-            )
+                    "branch": head,
+                    "base_branch": base,
+                    "commit": commit_sha,
+                    "files": rel_files,
+                    "pr_number": raced.get("number"),
+                    "pr_url": raced.get("html_url"),
+                    "merged": False,
+                    "replayed": True,
+                }
+            if not isinstance(pr_data, dict):
+                raise ForgeError("GITHUB_API_ERROR", "pull request creation returned unexpected data")
             if pr_data.get("draft") is not True:
                 raise ForgeError("NOT_DRAFT", "GitHub did not return a draft pull request")
             pr_opened = True
         except ForgeError:
-            # Remove the branch we created if no PR was opened.
-            if not pr_opened:
+            # Remove only a branch this call created when no PR was opened.
+            if branch_created and not pr_opened:
                 self._delete_branch_best_effort(head)
             raise
 

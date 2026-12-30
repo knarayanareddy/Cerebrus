@@ -14,6 +14,7 @@ from .models import EgressDecision
 from .scope import (
     ScopeMatcher,
     _canon_ip,
+    canonical_host,
     is_forbidden_ip,
     is_ip_literal,
     parse_url,
@@ -51,17 +52,28 @@ class EgressGuard:
     def _deny(self, url: str, code: str, **kwargs) -> EgressDecision:
         return EgressDecision(allowed=False, reason_code=code, url=url, **kwargs)
 
-    def check_url(self, url: str) -> EgressDecision:
-        """Decide whether a URL may be contacted.  Never raises."""
+    def check_url(self, url: str, method: str | None = None) -> EgressDecision:
+        """Decide whether a URL may be contacted.  Never raises.
+
+        ``method`` is the HTTP method for connection-time method-scope checks.
+        When omitted, ``GET`` is assumed (the existing read-only tools).
+        """
         try:
-            return self._check_url(url)
+            return self._check_url(url, method)
         except Exception:
             return self._deny(url if isinstance(url, str) else "", "UNRESOLVED_HOST")
 
-    def _check_url(self, url: str) -> EgressDecision:
+    def _check_url(self, url: str, method: str | None = None) -> EgressDecision:
         parsed = parse_url(url)
         if parsed is None:
             return self._deny(url, "MALFORMED_TARGET")
+        effective_method = "GET" if method is None else method
+        if not isinstance(effective_method, str):
+            return self._deny(url, "MALFORMED_TARGET")
+        candidate = effective_method.strip()
+        if candidate != effective_method or not candidate.isascii() or not candidate.isalpha() or not (1 <= len(candidate) <= 16):
+            return self._deny(url, "MALFORMED_TARGET")
+        effective_method = candidate.upper()
         host = parsed.host
         if is_ip_literal(host) and is_forbidden_ip(host):
             return self._deny(url, "PROHIBITED_TARGET", host=host, port=parsed.port)
@@ -101,8 +113,8 @@ class EgressGuard:
                     url, "RESOLVED_IP_EXCLUDED", host=host, port=parsed.port, resolved_ips=resolved
                 )
 
-        # Host scope check (exclusions win; forbidden literal checked above).
-        scope_result = self.scope.check(parsed.url)
+        # Host, scheme, port and method scope (exclusions win; forbidden checked above).
+        scope_result = self.scope.check_url(parsed.url, method=effective_method)
         if not scope_result.allowed:
             return self._deny(
                 url,
@@ -133,11 +145,20 @@ class EgressGuard:
             port=parsed.port,
             resolved_ips=resolved,
             pinned_ip=resolved[0],
-            detail={"canonical_url": parsed.url, "scheme": parsed.scheme},
+            detail={
+                "canonical_url": parsed.url,
+                "scheme": parsed.scheme,
+                "port": parsed.port,
+                "method": effective_method,
+            },
         )
 
-    def check_redirect(self, from_url: str, to_url: str) -> EgressDecision:
-        """Re-check a redirect target relative to the current URL.  Never raises."""
+    def check_redirect(self, from_url: str, to_url: str, method: str | None = None) -> EgressDecision:
+        """Re-check a redirect target relative to the current URL.  Never raises.
+
+        The redirect target goes through the same protocol, port, host and
+        method scope checks as a direct request (``GET`` when method is omitted).
+        """
         try:
             if not isinstance(to_url, str) or not to_url:
                 return self._deny(from_url, "MALFORMED_TARGET")
@@ -149,11 +170,58 @@ class EgressGuard:
             parsed = parse_url(joined)
             if parsed is None:
                 return self._deny(joined, "MALFORMED_TARGET")
-            decision = self.check_url(joined)
+            decision = self.check_url(joined, method=method)
             decision.detail["redirect_from"] = from_url
             return decision
         except Exception:
             return self._deny(from_url, "MALFORMED_TARGET")
+
+    def check_proxy_bind(
+        self,
+        proxy_host: str,
+        proxy_port: int,
+        target_url: str | None = None,
+        method: str | None = None,
+    ) -> EgressDecision:
+        """Check a local proxy listen address before binding it.
+
+        The proxy (for example the V2-10 recording sidecar) must bind a loopback
+        address only.  When ``target_url`` is given, the request through the
+        proxy must also pass :meth:`check_url` with the same protocol, port and
+        method scope.  Never raises.
+        """
+        try:
+            host = canonical_host(proxy_host) if isinstance(proxy_host, str) else None
+            if host is None:
+                return self._deny(str(proxy_host), "MALFORMED_TARGET")
+            loopback = False
+            if host == "localhost":
+                loopback = True
+            elif is_ip_literal(host):
+                from ipaddress import ip_address
+
+                addr = ip_address(host)
+                loopback = addr.is_loopback
+            if not loopback:
+                return self._deny(
+                    f"bind://{host}:{proxy_port}", "PROXY_BIND_DENIED", host=host
+                )
+            if isinstance(proxy_port, bool) or not isinstance(proxy_port, int) or not (1 <= proxy_port <= 65535):
+                return self._deny(f"bind://{host}:{proxy_port}", "MALFORMED_TARGET", host=host)
+            if target_url is None:
+                return EgressDecision(
+                    allowed=True,
+                    reason_code=None,
+                    url=f"bind://{host}:{proxy_port}",
+                    host=host,
+                    port=proxy_port,
+                    detail={"proxy_bind": f"{host}:{proxy_port}", "loopback": True},
+                )
+            decision = self.check_url(target_url, method=method)
+            decision.detail["proxy_bind"] = f"{host}:{proxy_port}"
+            return decision
+        except Exception:
+            return self._deny(str(proxy_host), "PROXY_BIND_DENIED")
 
 
 __all__ = ["EgressGuard", "EgressError", "is_ip_literal", "is_forbidden_ip"]

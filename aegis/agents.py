@@ -55,6 +55,7 @@ class AgentContext:
     max_files: int = 50
     max_http_findings: int = 20
     environment_digest: str | None = None
+    lease_check: Any = None
 
 
 # ---------------------------------------------------------------------------
@@ -147,6 +148,8 @@ def _perform(ctx: AgentContext, tool: str, params: dict, result: dict) -> tuple[
     """Check the supervisor, build the action, and execute it through the broker."""
     if _guard(ctx, result):
         return None, None
+    if ctx.lease_check is not None:
+        ctx.lease_check()
     action = Action(
         id=new_id("act"),
         tenant_id=ctx.tenant_id,

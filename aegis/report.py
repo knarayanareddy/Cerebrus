@@ -575,7 +575,7 @@ def build_report_md(
         "no automated fix; remediation is manual",
         "in-process execution; not an OS sandbox",
         "rule defaults, no LLM, proof max REPRODUCED",
-        "host scope only, no port scope",
+        "scope is host/CIDR/repo by default; optional signed-RoE entries add port, protocol and HTTP-method limits",
     ]
     for item in limitations:
         lines.append(f"- {md_inline(item)}")

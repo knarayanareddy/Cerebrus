@@ -31,6 +31,10 @@ jobs:
         run: python3 -m unittest discover -s tests -t .
       - name: Run deterministic evaluation smoke
         run: python3 benchmarks/run_benchmark.py --out /tmp/aegis-benchmark.json
+      - name: Install optional native crypto backend (test-only, pinned)
+        run: python3 -m pip install "cryptography==44.0.0"
+      - name: Run native crypto parity tests
+        run: python3 -m unittest tests.test_crypto_native tests.test_crypto tests.test_ed25519 tests.test_evidence_encryption
 
   postgres:
     name: PostgreSQL tests
@@ -59,8 +63,8 @@ jobs:
           python-version: "3.12"
       - name: Install PostgreSQL test client
         run: python3 -m pip install "psycopg[binary]==3.3.11"
-      - name: Run PostgreSQL store, outbox and memory tests
-        run: python3 -m unittest tests.test_pgstore tests.test_outbox tests.test_memory
+      - name: Run PostgreSQL store, outbox, fencing and memory tests
+        run: python3 -m unittest tests.test_pgstore tests.test_outbox tests.test_memory tests.test_job_fence
 
   go:
     name: Go control plane
@@ -104,3 +108,119 @@ jobs:
         run: npm test
       - name: Build
         run: npm run build
+
+  images:
+    name: Docker images
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5.0.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - name: Build console (copied into the control-plane image)
+        working-directory: console
+        run: |
+          npm ci
+          npm run build
+      - name: Build every image
+        run: |
+          docker build -f deploy/docker/controlplane.Dockerfile -t aegis-controlplane:ci .
+          docker build -f deploy/docker/worker.Dockerfile -t aegis-worker:ci .
+          docker build -f deploy/docker/console.Dockerfile -t aegis-console:ci .
+
+  compose-smoke:
+    name: Compose smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - uses: actions/setup-python@f677139bbe7f9c59b41e40162b753c062f5d49a3  # v5.2.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5.0.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - name: Build console (copied into the control-plane image)
+        working-directory: console
+        run: |
+          npm ci
+          npm run build
+      - name: Build the stack and run the Compose smoke from an empty workspace
+        run: python3 scripts/compose_smoke.py --timeout 300
+
+  kind:
+    name: Kind smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - uses: actions/setup-python@f677139bbe7f9c59b41e40162b753c062f5d49a3  # v5.2.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5.0.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5  # v5.5.0
+        with:
+          go-version: "1.23"
+      - name: Build console
+        working-directory: console
+        run: |
+          npm ci
+          npm run build
+      - name: Install pinned kind and kubectl
+        run: |
+          GOFLAGS=-mod=mod go install sigs.k8s.io/kind@v0.24.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          curl -fsSLo kubectl "https://dl.k8s.io/release/v1.31.0/bin/linux/amd64/kubectl"
+          curl -fsSLo kubectl.sha256 "https://dl.k8s.io/release/v1.31.0/bin/linux/amd64/kubectl.sha256"
+          echo "$(cat kubectl.sha256)  kubectl" | sha256sum -c -
+          sudo install -m 0755 kubectl /usr/local/bin/kubectl
+          rm -f kubectl kubectl.sha256
+      - name: Deploy Kubernetes manifests to kind and probe /healthz
+        run: python3 scripts/kind_smoke.py --timeout 300
+
+  e2e:
+    name: Console Playwright E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5.0.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            console/package-lock.json
+            tests/e2e/package-lock.json
+      - uses: actions/setup-python@f677139bbe7f9c59b41e40162b753c062f5d49a3  # v5.2.0
+        with:
+          python-version: "3.12"
+      - name: Build console
+        working-directory: console
+        run: |
+          npm ci
+          npm run build
+      - name: Install E2E dependencies
+        working-directory: tests/e2e
+        run: npm ci
+      - name: Install Chromium for Playwright
+        working-directory: tests/e2e
+        run: npx playwright install --with-deps chromium
+      - name: Run console E2E against the loopback fake control plane
+        working-directory: tests/e2e
+        run: npm test
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: playwright-report
+          path: tests/e2e/playwright-report
+          retention-days: 7

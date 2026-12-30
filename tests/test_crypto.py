@@ -160,7 +160,9 @@ class AeadTests(unittest.TestCase):
             tampered[index] ^= 0x01
             with self.assertRaises(CryptoError) as ctx:
                 aead_decrypt(key, bytes(tampered), aad=b"ctx")
-            self.assertEqual(ctx.exception.code, "DECRYPT_FAILED")
+            # Flipping a label byte fails closed as UNSUPPORTED_ALGORITHM; all
+            # other tampering fails authentication as DECRYPT_FAILED.
+            self.assertIn(ctx.exception.code, ("DECRYPT_FAILED", "UNSUPPORTED_ALGORITHM"))
         with self.assertRaises(CryptoError):
             aead_decrypt(key, bytes(blob), aad=b"other")
         with self.assertRaises(CryptoError):

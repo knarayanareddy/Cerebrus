@@ -117,7 +117,7 @@ class E2ELabTests(unittest.TestCase):
             "R0/R1 tools run in-process",
             "OS namespace sandbox",
             "IMPACT_DEMONSTRATED",
-            "host scope only, no port scope",
+            "optional signed-RoE entries add port, protocol and HTTP-method limits",
         ):
             self.assertIn(phrase, limitations)
         tool_names = {tool["name"] for tool in self.manifest["tools"]}

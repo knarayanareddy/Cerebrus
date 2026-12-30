@@ -1069,6 +1069,7 @@ func publicJob(j store.Job) map[string]any {
 		"started_at":       jobTimePtr(j.StartedAt),
 		"finished_at":      jobTimePtr(j.FinishedAt),
 		"lease_expires_at": jobTimePtr(j.LeaseExpiresAt),
+		"fence_token":      j.FenceToken,
 		"created_at":       nil,
 	}
 	if !j.CreatedAt.IsZero() {

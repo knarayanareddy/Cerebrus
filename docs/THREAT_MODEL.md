@@ -46,13 +46,13 @@ React console and deployment manifests. Extends the v0.1 threat model.
 
 | # | Abuse case | Mitigation | Residual risk |
 |---|---|---|---|
-| 1 | Scope escape via URL/repo | Policy + egress guard + pre-flight; host/CIDR/repo only | No port scope; DNS changes beyond per-request resolution |
+| 1 | Scope escape via URL/repo | Policy + egress guard + pre-flight; host/CIDR/repo plus optional port/protocol/method scope entries (see section 3a); redirects re-checked per hop; DNS answers re-resolved and all checked per request | No network sidecar re-check at connect time (planned V2-10); legacy malformed patterns are still ignored (unchanged), while invalid new-syntax scope entries fail closed |
 | 2 | URL parser confusion | Strict canonical parser (`scope.py`) | None known in tested forms |
 | 3 | DNS rebinding / mixed answers | Full answer-set checks, pinned IP, redirect re-checks | No sidecar re-check during connection |
 | 4 | R2/R3 action without approval or with weak R3 approval | R2 requires matching signed approval; R3 requires `strong`; approvals bind tenant, engagement, action hash, RoE revision and strength; single-use; atomic conditional update on PostgreSQL | Shared key if operator chooses HMAC; no external IdP/MFA |
 | 5 | Proof upgrade without real impact | `record_proof` re-reads both `proof.lab_demo` artifacts in trusted code: two distinct actions and actors, `impact_demonstrated: true`, `cleanup: sandbox_destroyed`, matching rule/asset/finding, independent of discovery | Lab fixture only; pinned hash must be updated when the lab changes |
 | 6 | Proof approval replay across findings | `proof.lab_demo` params include `finding_id` and pinned `source_sha256`, so the signed action hash binds the finding and source | Other tools' actions bind target, not semantic intent |
-| 7 | Sandbox escape / host read / network egress | User+mount+PID+net+IPC+UTS namespaces, pivot_root/chroot with minimal runtime dirs, read-only work copy, loopback-only when requested, rlimits, timeout kill, scratch cleanup; fail closed if unavailable | Shares host kernel; no seccomp/AppArmor; kernel exploits possible; Docker adapter weaker semantics documented and rejects loopback/writable host mounts |
+| 7 | Sandbox escape / host read / network egress | User+mount+PID+net+IPC+UTS namespaces, pivot_root/chroot with minimal runtime dirs, read-only work copy, loopback-only when requested, rlimits, timeout kill, scratch cleanup; fail closed if unavailable. Library-only opt-in seccomp-bpf profile (`seccomp=True`, `aegis-seccomp-v1`) blocks mount/namespace/module/ptrace/bpf/keyring/io_uring/userfaultfd/perf/clock syscalls and fails closed if unavailable; `allow_insecure` never bypasses it. Library-only rootless podman (optionally gVisor `runsc`) builder/runner fails closed when podman/runsc are missing; rootful docker is never substituted. No shipped CLI, worker or tool caller enables either option yet | Shares host kernel; seccomp and rootless/gVisor are opt-in, not the default; the seccomp filter was exercised in the local unshare sandbox but blocked-syscall behaviour was not adversarially profiled; rootless/gVisor was not run here (podman/runsc absent) and loopback networking is rejected for containers; Docker adapter weaker semantics documented; no AppArmor |
 | 8 | R3 proof tool on non-lab code | Loopback-only host, lab marker `AegisVulnLab/0.1`, SHA-256 pinned to `LAB_APP_SHA256` | Requires maintaining the pinned hash |
 | 9 | Remediation edits unrelated code, adds dependencies or secrets | Fresh worktree copy; exact narrow fixers for four rules; max files/lines; changed-file allowlist; no new dependency lines; secret scan and rule re-scan; generated regression test and project tests in sandbox | Deterministic fixers cover only narrow patterns; unsupported rules rejected; no LLM-driven rewrite is auto-applied |
 | 10 | Draft PR merged or protected branch modified | Forge never calls merge/deploy/review/protection; head branch is prefixed `aegis/fix-` and differs from base; `draft: true` verified; local forge never pushes; token never logged | Token permissions are the GitHub identity's permissions; use a narrowly scoped bot token |
@@ -61,22 +61,56 @@ React console and deployment manifests. Extends the v0.1 threat model.
 | 13 | Prompt injection from repo/target content into LLM | Built-in agents never call models; specialist input is fenced; JSON/size/depth checks; output untrusted and not persisted as authoritative state | Output can still be wrong; operator must review suggestions |
 | 14 | Cross-tenant approval/evidence/memory leak | Approvals list no longer used; broker filters by tenant + engagement; memory SQL/tenant filters; Go non-admin exact tenant match (empty tenant admin-only); evidence tenant checks | Single-tenant deployment in v1; multi-tenant hosting needs review |
 | 15 | Unauthorized control-plane action | Scrypt hashes, hashed tokens, login rate limit, RBAC on every `/api/v1` route, 401/403 defaults, JSON body limits, security headers, request IDs, redacted logs; token scopes can only reduce a role, and `tenant:<id>` token scopes are **admin-only** (non-admins cannot mint cross-tenant tokens) | Single-tenant; no MFA; SSE `?token=` may appear in access logs; protect `/metrics` |
-| 16 | Job queue poisoning / stuck jobs | Worker validates payloads and re-verifies RoE; leases with heartbeat, reclaim with max attempts, retry endpoint; stale `from_status` rejection; approval signing stays in worker | A late-finishing worker can overwrite a reclaimed attempt (no fencing token); documented |
+| 16 | Job queue poisoning / stuck jobs | Worker validates payloads and re-verifies RoE; leases with heartbeat, reclaim with max attempts, retry endpoint; stale `from_status` rejection; approval signing stays in worker. Every claim/reclaim/retry bumps a monotonic `fence_token` (`migrations/0002_job_fence.sql`); worker and fenced store writes check it and a stale attempt gets `StaleFenceError` and writes nothing. The worker heartbeat sets a lost-lease event; further worker steps and broker actions stop with `STALE_FENCE_TOKEN`. Draft-PR publishing and outbox delivery use durable idempotency records (`job_side_effects`, `outbox_deliveries`) with bounded retry and stale-claim reclaim; forge returns the same PR on retry and refuses a closed draft | A scan already inside one long action stops at its next lease check or store write; live PostgreSQL fencing/side-effect/receipt SQL was not executed in this VM (the CI postgres job runs `tests.test_job_fence`; locally these tests skip); exactly-once external side effects depend on the remote API's own idempotency behavior |
 | 17 | Tampered baseline suppresses real findings | Only `FALSE_POSITIVE`/`ACCEPTED_RISK` with trusted dedup keys; no title matching; signed baseline verified on run (invalid -> exit 5); unsigned baseline must be supplied explicitly | Unsigned baselines rely on CI file control |
 | 18 | Malicious skill pack / MCP server | Skill: Ed25519 signature, trust anchor required by CLI, file hashes, symlink/path checks, no code imported, tool intersection, R4 rejected. MCP server: allowlist + broker; client: untrusted server, size/time limits, redaction, R3 adapter | Users can pass `--allow-untrusted` deliberately; external MCP tools are inherently high risk |
-| 19 | Evidence confidentiality at rest | Opt-in ChaCha20-Poly1305 (magic `AEGIS1`) with key derived from operator key via HKDF; AAD binds raw vs redacted stream; tamper/wrong key fails | Metadata, reports and stores remain plaintext; opt-in only; no rotation; pure-Python AEAD not side-channel hardened |
+| 19 | Evidence confidentiality at rest | Opt-in ChaCha20-Poly1305 with key derived from operator key via HKDF; AAD binds raw vs redacted stream; tamper/wrong key fails. Versioned labels: legacy `AEGIS1` (`chacha20-poly1305`), `AEGIS2` with explicit label (`chacha20-poly1305:v2:pure|native`); unknown labels fail closed. Optional native `cryptography` backend (no job/model input selects it; unavailable native fails closed); legacy bundles still verify. New encryptions default to the versioned `AEGIS2` label; legacy `AEGIS1` stays readable and verifiable. Key rotation: `EvidenceStore(previous_cipher_keys=...)` reads old files and `rekey()` rewrites them with metadata update; `verify_bundle` takes the same previous keys; CLI has `evidence verify --previous-key` and `evidence rekey` (`--store`/`--store-dsn` also updates persisted artifact records; without a store, legacy persisted records fail closed). Retention defaults by data class: raw 30 d (RoE overrides), redacted 90 d, meta 365 d | Metadata, reports and stores remain plaintext; encryption is opt-in; no automatic retention/deletion job; rotation is per-artifact, not transactional; native `cryptography` package is not installed in this environment, so native parity tests skip here (CI installs a pinned wheel to run them); pure-Python AEAD is not side-channel hardened |
 | 20 | Log/telemetry secret leakage | Redaction before storage/display; telemetry attribute-key filter, value redaction, 512-char cap, no message content; provider errors sanitized | Third-party collectors may retain metadata according to their policy |
 | 21 | XSS/HTML injection in console/viewer | React escaping only, no `dangerouslySetInnerHTML`; viewer escapes + CSP + token; console CSP | Console only partially browser-checked in this VM (see README); verify in your deployment |
-| 22 | Audit/outbox divergence | Events, decisions and outbox rows are written transactionally in PostgreSQL; decisions and events immutable via triggers | SQLite fallback uses append-only events with a relay cursor |
+| 22 | Audit/outbox divergence | Events, decisions and outbox rows are written transactionally in PostgreSQL; decisions and events immutable via triggers. Durable outbox consumers record receipts with bounded retry and stale-claim recovery; `EventBus.pump` lets every durable consumer process an item before failing it | SQLite fallback uses append-only events with a relay cursor; a poisoned FAILED receipt still blocks relay head-of-line until `retry()` or an operator clears it (no shipped service calls `subscribe_durable` yet) |
+
+## 3a. Scope entries: port, protocol and method
+
+`ScopeMatcher` accepts these optional entries in the signed RoE `assets.include` /
+`assets.exclude` lists (all optional; legacy entries behave as before):
+
+- `host:port` or `[v6]:port` restricts that host to one port (scheme-agnostic).
+- `*.domain:port` restricts a wildcard host to one port.
+- `http://host[:port]` / `https://host[:port]` restricts scheme, host and port
+  (default port 80/443 when omitted; `*.` wildcard hosts allowed).
+- `method:GET` or `method:GET,HEAD` in include sets allowed HTTP methods for URL
+  targets; in exclude it denies those methods. Tokens must be uppercase ASCII letters.
+
+Enforcement: `ScopeMatcher.check_url` (also used by `EgressGuard.check_url`,
+`EgressGuard.check_redirect` and `aegis.policy` for every URL parameter) checks scheme,
+host, port and method. Tool handlers pass the effective HTTP method into the egress
+checks. `EgressGuard.check_proxy_bind` requires a loopback bind address and re-checks
+the target URL through the proxy. Invalid values in the new forms make URL checks fail
+closed with `MALFORMED_TARGET` instead of being ignored. When no method entries exist,
+tool defaults (GET/HEAD for `http.observe`) are unchanged. Resolved IP answers are still
+all checked on every request (DNS change) and CIDR include lists still require every
+answer inside them.
 
 ## 4. Trust assumptions and explicit not-claims
 
 - The operator host, database, evidence directory and worker host are trusted. PostgreSQL is
-  single-tenant in v1.
-- The OS sandbox is namespace-based containment, not a VM. It shares the host kernel and has
-  no seccomp. Do not run hostile code without stronger isolation.
+  single-tenant in v1. Live PostgreSQL fencing/side-effect/receipt SQL is verified in CI
+  (`tests.test_job_fence` in the postgres job) but was not executed in this VM.
+- The OS sandbox is namespace-based containment, not a VM. It shares the host kernel.
+  The seccomp-bpf profile and rootless podman/gVisor runner are library-only opt-in and
+  fail closed when requested but unavailable; they are not the default, no shipped
+  CLI/worker/tool caller enables them yet, and the rootless/gVisor path was not executed
+  here. Seccomp profile install and a normal command were exercised,
+  but blocked-syscall behavior was not adversarially profiled. Do not run hostile code
+  without stronger isolation.
 - Pure-Python Ed25519 and ChaCha20-Poly1305 are verified against RFC vectors but not
-  constant-time. Use a vetted native library where side channels matter.
+  constant-time. The optional native `cryptography` backend is selected only by trusted
+  local code (`backend=` arguments), never by job payloads, model output or tool
+  parameters; it was not installed in this environment, so native parity tests skip
+  here (CI installs a pinned wheel and runs them). Use a vetted native library where
+  side channels matter.
+- R0/R1 parsers still run in-process. Moving them out-of-process was not done in this
+  wave.
 - HMAC mode is shared-key integrity, not non-repudiation. Ed25519 is the default for new keys.
 - Live cloud LLM providers, GitHub, Neo4j, Docker, Kubernetes and browser drivers were not
   exercised here; those integrations are tested against loopback fakes or structurally only.
@@ -89,11 +123,11 @@ React console and deployment manifests. Extends the v0.1 threat model.
 
 | Item | Status / planned phase |
 |---|---|
-| Kernel-level containment (seccomp, AppArmor, gVisor/VM, per-run containers) | Phase 11 hardening; Docker adapter exists but not run here |
-| Native constant-time crypto library option | Future ADR; pure-Python code is the tested default |
+| Kernel-level containment (seccomp, AppArmor, gVisor/VM, per-run containers) | V2-04 adds opt-in seccomp-bpf profile and rootless podman/gVisor builder/runner (fail closed; rootless/gVisor not run here; seccomp exercised only for profile install/exec); AppArmor and default-on isolation still open |
+| Native constant-time crypto library option | V2-04 adds optional lazy `cryptography` backend with versioned labels (`AEGIS2` default; `AEGIS1` legacy) and pure fallback; not installed/run in this environment; CI installs a pinned wheel to run parity tests; pure-Python remains the default on hosts without it |
 | Multi-tenant hosting, external IdP/MFA, short-lived SSE stream tokens | Needs review before multi-customer deployment |
-| Job fencing tokens, exactly-once side effects | Documented limitation; leases/reclaim/retry implemented |
-| Real provider/GitHub/Neo4j/Docker/K8s verification and live browser driver | Requires the external services and a dedicated test environment |
-| Evaluation benchmark suite, chaos tests, backup/restore drills | Phase 10/11 |
-| Evidence key rotation, retention/deletion jobs, encrypted metadata | Phase 04/11 |
+| Job fencing tokens and side-effect idempotency | Implemented in V2-03 (`fence_token`, fenced writes, lost-lease stop, side-effect ledger, durable outbox receipts with retry/reclaim). Residual: a running action stops at its next lease check/write; live PostgreSQL execution is CI-only; external API idempotency is not guaranteed end to end |
+| Real provider/GitHub/Neo4j/Docker/K8s verification and live browser driver | Requires the external services and a dedicated test environment (V2-06 adds CI jobs and Playwright E2E, not run in this VM) |
+| Evaluation benchmark suite, chaos tests, backup/restore drills | Phase 10/11; drills are a recorded V2-06 cap until run on a real host |
+| Evidence retention/deletion jobs, encrypted metadata | V2-04 adds `rekey()`, CLI `evidence rekey`/`--previous-key`, and retention defaults; automatic deletion jobs and encrypted metadata stay open |
 | Issue-tracker/chat notifications, webhooks | Not implemented (out of v1 scope) |

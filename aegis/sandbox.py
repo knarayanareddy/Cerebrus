@@ -9,11 +9,33 @@ caller explicitly opts into the non-isolated ``rlimit-only`` fallback.
 
 An optional Docker runner adapter is provided but is not required and is not
 verified when the ``docker`` binary is absent.
+
+Optional hardening (opt-in, fail closed when requested but unavailable):
+
+- ``seccomp=True`` installs a small syscall filter (``SECCOMP_PROFILE``) inside
+  the namespace helper via ``prctl`` before ``exec``.  Blocked syscalls include
+  mount and the new mount API (open_tree/move_mount/fsopen/fsconfig/fsmount/
+  fspick), unshare/setns, module loading, ptrace, bpf, keyring, io_uring,
+  userfaultfd, perf events and clock/hostname changes.  ``clone3`` returns
+  ``ENOSYS`` so libc falls back to ``clone``; ``clone`` with any namespace-
+  creating flag (NEWNS/NEWCGROUP/NEWUTS/NEWIPC/NEWUSER/NEWPID/NEWNET) is
+  denied.  If the host or architecture cannot apply the filter the run fails
+  with ``SECCOMP_UNAVAILABLE``; ``allow_insecure`` never bypasses a requested
+  filter.  The profile was not adversarially profiled here; only profile
+  installation and normal command execution inside the unshare sandbox were
+  exercised in this VM.
+- ``run_rootless_sandboxed`` / ``build_rootless_command`` run in rootless
+  podman, optionally under the gVisor ``runsc`` runtime.  Missing podman or
+  runsc, or a loopback-network request, fails closed.  Neither the seccomp
+  profile nor the rootless/gVisor runner was executed in this VM (no runtime
+  or container engine present); structural tests cover the builders and
+  fail-closed paths only.
 """
 from __future__ import annotations
 
 import json
 import os
+import platform
 import resource
 import select
 import shutil
@@ -39,6 +61,70 @@ DEFAULT_ENV = {
 UNSHARE_BIN = "unshare"
 HELPER_SETUP_EXIT = 97
 HELPER_SETUP_MARKER = "AEGIS_SANDBOX_SETUP_ERROR:"
+SECCOMP_PROFILE = "aegis-seccomp-v1"
+# Blocked syscall numbers per architecture for the built-in profile.  The list
+# mirrors the privileged/escape-relevant syscalls used by the threat model.
+_SECCOMP_BLOCKED: dict[str, tuple[int, ...]] = {
+    "x86_64": (
+        101,  # ptrace
+        165, 166,  # mount, umount2
+        169, 170, 171,  # reboot, sethostname, setdomainname
+        175, 176,  # init_module, delete_module
+        227, 305,  # clock_settime, clock_adjtime
+        246, 320,  # kexec_load, kexec_file_load
+        248, 249, 250,  # add_key, request_key, keyctl
+        272, 308, 442,  # unshare, setns, mount_setattr
+        298,  # perf_event_open
+        304,  # open_by_handle_at
+        310, 311, 312, 313,  # process_vm_readv/writev, kcmp, finit_module
+        321, 323,  # bpf, userfaultfd
+        425, 426, 427,  # io_uring_setup/enter/register
+        428, 429, 430, 431, 432, 433,  # open_tree, move_mount, fsopen, fsconfig, fsmount, fspick
+    ),
+    "aarch64": (
+        39, 40, 449,  # umount2, mount, mount_setattr
+        97, 268,  # unshare, setns
+        104, 105, 106, 273, 294,  # kexec_load, init/delete/finit_module, kexec_file_load
+        112, 266,  # clock_settime, clock_adjtime
+        117, 142,  # ptrace, reboot
+        161, 162,  # sethostname, setdomainname
+        217, 218, 219,  # add_key, request_key, keyctl
+        241, 265,  # perf_event_open, open_by_handle_at
+        270, 271, 280, 282,  # process_vm_*, bpf, userfaultfd
+        425, 426, 427,  # io_uring_*
+        428, 429, 430, 431, 432, 433,  # open_tree, move_mount, fsopen, fsconfig, fsmount, fspick
+    ),
+}
+# clone(2) syscall number per architecture; namespace-creating clone flags are
+# denied by inspecting seccomp_data.args[0].  clone3 returns ENOSYS so libc
+# falls back to clone, where the flag check applies.
+SECCOMP_CLONE_SYSCALLS: dict[str, int] = {"x86_64": 56, "aarch64": 220}
+SECCOMP_CLONE3_SYSCALL = 435
+SECCOMP_NAMESPACE_CLONE_FLAGS = (
+    0x00020000  # CLONE_NEWNS
+    | 0x02000000  # CLONE_NEWCGROUP
+    | 0x04000000  # CLONE_NEWUTS
+    | 0x08000000  # CLONE_NEWIPC
+    | 0x10000000  # CLONE_NEWUSER
+    | 0x20000000  # CLONE_NEWPID
+    | 0x40000000  # CLONE_NEWNET
+)
+
+
+def seccomp_available() -> bool:
+    """True when the built-in seccomp-bpf profile can be applied on this host."""
+    if platform.system() != "Linux" or platform.machine() not in _SECCOMP_BLOCKED:
+        return False
+    try:
+        with open("/proc/sys/kernel/seccomp/actions_avail", "r", encoding="ascii") as handle:
+            actions = handle.read().split()
+        if actions and "errno" not in actions:
+            return False
+    except OSError:
+        # Older kernels without the proc entry: let the helper fail closed if
+        # prctl(SECCOMP) is rejected.
+        pass
+    return True
 
 
 class SandboxUnavailable(RuntimeError):
@@ -70,6 +156,7 @@ class SandboxResult:
     network: str
     truncated: bool
     cleanup: str
+    seccomp: str = "disabled"
 
     def to_dict(self) -> dict:
         return {
@@ -82,6 +169,7 @@ class SandboxResult:
             "network": self.network,
             "truncated": self.truncated,
             "cleanup": self.cleanup,
+            "seccomp": self.seccomp,
         }
 
 
@@ -229,6 +317,7 @@ _HELPER_SOURCE = r'''"""Rootfs setup helper executed inside new Linux namespaces
 import ctypes
 import json
 import os
+import platform
 import shutil
 import socket
 import sys
@@ -243,12 +332,78 @@ MS_NOSUID = 2
 MS_NODEV = 4
 MS_NOEXEC = 8
 MNT_DETACH = 2
+BPF_LD = 0x00
+BPF_W = 0x00
+BPF_ABS = 0x20
+BPF_JMP = 0x05
+BPF_JEQ = 0x10
+BPF_K = 0x00
+BPF_RET = 0x06
+BPF_ALU = 0x04
+BPF_AND = 0x50
+SECCOMP_RET_ALLOW = 0x7FFF0000
+SECCOMP_RET_ERRNO = 0x00050000
+SECCOMP_CLONE3_SYSCALL = 435
+SECCOMP_CLONE_SYSCALLS = {"x86_64": 56, "aarch64": 220}
+SECCOMP_NAMESPACE_CLONE_FLAGS = (
+    0x00020000 | 0x02000000 | 0x04000000 | 0x08000000 | 0x10000000 | 0x20000000 | 0x40000000
+)
+SECCOMP_ARCH = {
+    "x86_64": (0xC000003E, (101, 165, 166, 169, 170, 171, 175, 176, 227, 246, 248, 249, 250, 272, 298, 304, 305, 308, 310, 311, 312, 313, 320, 321, 323, 425, 426, 427, 428, 429, 430, 431, 432, 433, 442)),
+    "aarch64": (0xC00000B7, (39, 40, 97, 104, 105, 106, 112, 117, 142, 161, 162, 217, 218, 219, 241, 265, 266, 268, 270, 271, 273, 280, 282, 294, 425, 426, 427, 428, 429, 430, 431, 432, 433, 449)),
+}
 
 
 def fail(message):
     sys.stderr.write(SETUP_MARKER + str(message) + "\n")
     sys.stderr.flush()
     os._exit(97)
+
+
+def install_seccomp():
+    machine = platform.machine()
+    if machine not in SECCOMP_ARCH:
+        raise RuntimeError("unsupported architecture " + machine)
+    audit_arch, blocked = SECCOMP_ARCH[machine]
+
+    class SockFilter(ctypes.Structure):
+        _fields_ = [("code", ctypes.c_ushort), ("jt", ctypes.c_ubyte), ("jf", ctypes.c_ubyte), ("k", ctypes.c_uint32)]
+
+    class SockFprog(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.POINTER(SockFilter))]
+
+    insns = []
+
+    def emit(code, jt, jf, k):
+        insns.append(SockFilter(code, jt, jf, k))
+
+    # seccomp_data: nr at offset 0, arch at offset 4 (little-endian).
+    emit(BPF_LD | BPF_W | BPF_ABS, 0, 0, 4)
+    emit(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, audit_arch)
+    emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | 1)
+    emit(BPF_LD | BPF_W | BPF_ABS, 0, 0, 0)
+    # clone3: return ENOSYS so libc falls back to clone, where flags are checked.
+    emit(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, SECCOMP_CLONE3_SYSCALL)
+    emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | 38)
+    # clone: deny namespace-creating flags in args[0] (low 32 bits at offset 16).
+    emit(BPF_JMP | BPF_JEQ | BPF_K, 0, 4, SECCOMP_CLONE_SYSCALLS[machine])
+    emit(BPF_LD | BPF_W | BPF_ABS, 0, 0, 16)
+    emit(BPF_ALU | BPF_AND | BPF_K, 0, 0, SECCOMP_NAMESPACE_CLONE_FLAGS)
+    emit(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, 0)
+    emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | 1)
+    for nr in blocked:
+        emit(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, nr)
+        emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | 1)
+    emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW)
+    program = (SockFilter * len(insns))(*insns)
+    fprog = SockFprog(len(insns), program)
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+    libc.prctl.restype = ctypes.c_int
+    if libc.prctl(38, 1, None, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
+        raise RuntimeError("no_new_privs errno=" + str(ctypes.get_errno()))
+    if libc.prctl(22, 2, ctypes.cast(ctypes.byref(fprog), ctypes.c_void_p), 0, 0) != 0:  # PR_SET_SECCOMP, FILTER
+        raise RuntimeError("filter errno=" + str(ctypes.get_errno()))
 
 
 def main():
@@ -379,6 +534,11 @@ def main():
             finally:
                 sock.close()
         os.chdir("/work")
+        if cfg.get("seccomp"):
+            try:
+                install_seccomp()
+            except Exception as exc:
+                fail("seccomp: " + str(exc)[:200])
         os.execvpe(argv[0], argv, env)
     except SystemExit:
         raise
@@ -403,6 +563,7 @@ def _run_unshare_sandbox(
     max_memory_mb: int,
     max_cpu_seconds: int,
     max_pids: int,
+    seccomp: bool = False,
 ) -> SandboxResult:
     unshare = shutil.which(UNSHARE_BIN)
     if not unshare:
@@ -421,6 +582,7 @@ def _run_unshare_sandbox(
             "network": network,
             "argv": argv,
             "env": env,
+            "seccomp": SECCOMP_PROFILE if seccomp else "",
         }
         config_path.write_text(json.dumps(config), encoding="utf-8")
         try:
@@ -489,6 +651,7 @@ def _run_unshare_sandbox(
             network=network,
             truncated=truncated,
             cleanup="destroyed",
+            seccomp=SECCOMP_PROFILE if seccomp else "disabled",
         )
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -560,12 +723,15 @@ def run_sandboxed(
     max_cpu_seconds: int = 30,
     max_pids: int = 64,
     allow_insecure: bool = False,
+    seccomp: bool = False,
 ) -> SandboxResult:
     """Run ``argv`` inside a Linux namespace sandbox.
 
     Fails closed with ``SandboxUnavailable`` when the unshare backend cannot
     start, unless ``allow_insecure`` is True (then a plain subprocess with
     rlimits runs and the result is labelled ``backend="rlimit-only"``).
+    ``seccomp=True`` requests the built-in filter: it fails closed when
+    unavailable and ``allow_insecure`` never bypasses a requested filter.
     """
     if not isinstance(argv, (list, tuple)) or not argv or not all(isinstance(a, str) and a for a in argv):
         raise ValueError("argv must be a non-empty list of strings")
@@ -582,6 +748,11 @@ def run_sandboxed(
         raise ValueError("max_output_bytes must be positive")
     clean_env = _base_env(env)
     argv_list = list(argv)
+    if seccomp and not seccomp_available():
+        raise SandboxUnavailable(
+            "SECCOMP_UNAVAILABLE",
+            "seccomp-bpf profile is not available for this host or architecture",
+        )
     try:
         return _run_unshare_sandbox(
             argv_list,
@@ -595,11 +766,12 @@ def run_sandboxed(
             max_memory_mb=int(max_memory_mb),
             max_cpu_seconds=int(max_cpu_seconds),
             max_pids=int(max_pids),
+            seccomp=bool(seccomp),
         )
     except SandboxError:
         raise
     except SandboxUnavailable:
-        if not allow_insecure:
+        if not allow_insecure or seccomp:
             raise
         return _run_insecure_fallback(
             argv_list,
@@ -649,6 +821,34 @@ def probe_sandbox() -> dict:
 # ---------------------------------------------------------------------------
 # Optional Docker backend (not verified when docker is absent)
 # ---------------------------------------------------------------------------
+
+
+def _prepare_container_work_copy(cwd: str | Path) -> tuple[Path, Path]:
+    """Copy a source tree to a disposable directory for writable containers.
+
+    Symlinks are skipped (never copied) and the original tree is never mounted
+    read-write.  Returns ``(work_copy, host_workdir)``.
+    """
+    work_copy = Path(tempfile.mkdtemp(prefix="aegis-container-work-"))
+    host_workdir = work_copy / "work"
+    src = Path(cwd).resolve()
+
+    def _skip_symlinks(directory: str, names: list[str]) -> list[str]:
+        return [name for name in names if (Path(directory) / name).is_symlink()]
+
+    shutil.copytree(src, host_workdir, symlinks=False, ignore=_skip_symlinks)
+    # The container runs as uid 65534; make the disposable copy writable.
+    for root, dirs, files in os.walk(host_workdir):
+        try:
+            os.chmod(root, 0o777)
+        except OSError:
+            pass
+        for name in files:
+            try:
+                os.chmod(os.path.join(root, name), 0o666)
+            except OSError:
+                pass
+    return work_copy, host_workdir
 
 
 def build_docker_command(
@@ -738,25 +938,7 @@ def run_docker_sandboxed(
     if writable:
         # The host cwd is never mounted read-write: copy it to a disposable
         # directory (skipping symlinks) and mount that copy instead.
-        work_copy = Path(tempfile.mkdtemp(prefix="aegis-docker-work-"))
-        host_workdir = work_copy / "work"
-        src = Path(cwd).resolve()
-
-        def _skip_symlinks(directory: str, names: list[str]) -> list[str]:
-            return [name for name in names if (Path(directory) / name).is_symlink()]
-
-        shutil.copytree(src, host_workdir, symlinks=False, ignore=_skip_symlinks)
-        # The container runs as uid 65534; make the disposable copy writable.
-        for root, dirs, files in os.walk(host_workdir):
-            try:
-                os.chmod(root, 0o777)
-            except OSError:
-                pass
-            for name in files:
-                try:
-                    os.chmod(os.path.join(root, name), 0o666)
-                except OSError:
-                    pass
+        work_copy, host_workdir = _prepare_container_work_copy(cwd)
     try:
         cmd = build_docker_command(
             list(argv),
@@ -795,12 +977,161 @@ def run_docker_sandboxed(
             shutil.rmtree(work_copy, ignore_errors=True)
 
 
+# ---------------------------------------------------------------------------
+# Optional rootless container / gVisor backend (not verified in this VM)
+# ---------------------------------------------------------------------------
+
+
+def build_rootless_command(
+    argv: list[str],
+    *,
+    image: str,
+    cwd: str | Path,
+    env: dict | None = None,
+    network: str = "none",
+    writable: bool = False,
+    host_workdir: str | Path | None = None,
+    gvisor: bool = False,
+    max_memory_mb: int = 256,
+    max_pids: int = 64,
+) -> list[str]:
+    """Build a rootless ``podman run`` command, optionally under gVisor.
+
+    Rootless mode requires ``podman`` (the daemonless rootless engine).  The
+    rootful ``docker`` backend is never silently substituted.  Loopback-only
+    networking cannot be enforced by a plain container network namespace, so
+    ``network="loopback"`` is rejected.  ``gvisor=True`` adds
+    ``--runtime runsc``; the binary must be installed for execution.
+    """
+    if not isinstance(image, str) or not image.strip():
+        raise ValueError("image is required")
+    if network == "loopback":
+        raise SandboxUnavailable(
+            "CONTAINER_LOOPBACK_UNSUPPORTED",
+            "rootless container backend cannot enforce loopback-only networking",
+        )
+    if network != "none":
+        raise ValueError("network must be 'none' or 'loopback'")
+    if writable:
+        if host_workdir is None:
+            raise ValueError("writable rootless mode requires a copied host_workdir")
+        workdir = Path(host_workdir).resolve()
+        mode = "rw"
+    else:
+        workdir = Path(cwd).resolve()
+        mode = "ro"
+    cmd = [
+        "podman", "run", "--rm",
+        "--read-only",
+        "--network", "none",
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges",
+        "--pids-limit", str(int(max_pids)),
+        "--memory", f"{int(max_memory_mb)}m",
+        "--cpus", "1",
+        "--user", "65534:65534",
+    ]
+    if gvisor:
+        cmd.extend(["--runtime", "runsc"])
+    cmd.extend([
+        "-v", f"{workdir}:/work:{mode}",
+        "-w", "/work",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
+    ])
+    for key, value in _base_env(env).items():
+        cmd.extend(["-e", f"{key}={value}"])
+    cmd.append(image)
+    cmd.extend(argv)
+    return cmd
+
+
+def run_rootless_sandboxed(
+    argv: list[str],
+    *,
+    image: str,
+    cwd: str | Path,
+    env: dict | None = None,
+    stdin: bytes | None = None,
+    timeout_seconds: float = 30,
+    network: str = "none",
+    writable: bool = False,
+    max_output_bytes: int = 65536,
+    max_memory_mb: int = 256,
+    max_pids: int = 64,
+    gvisor: bool = False,
+) -> SandboxResult:
+    """Run in rootless podman (optionally gVisor).  Fail closed when absent.
+
+    Not verified in this environment: podman and runsc are not installed.
+    """
+    if not isinstance(argv, (list, tuple)) or not argv or not all(isinstance(a, str) and a for a in argv):
+        raise ValueError("argv must be a non-empty list of strings")
+    if network == "loopback":
+        raise SandboxUnavailable(
+            "CONTAINER_LOOPBACK_UNSUPPORTED",
+            "rootless container backend cannot enforce loopback-only networking",
+        )
+    if network != "none":
+        raise ValueError("network must be 'none' or 'loopback'")
+    if gvisor and not shutil.which("runsc"):
+        raise SandboxUnavailable("GVISOR_UNAVAILABLE", "runsc binary not found")
+    if not shutil.which("podman"):
+        raise SandboxUnavailable(
+            "CONTAINER_RUNTIME_UNAVAILABLE",
+            "rootless container backend requires podman; refusing to substitute rootful docker",
+        )
+    work_copy: Path | None = None
+    host_workdir: Path | None = None
+    if writable:
+        work_copy, host_workdir = _prepare_container_work_copy(cwd)
+    try:
+        cmd = build_rootless_command(
+            list(argv),
+            image=image,
+            cwd=cwd,
+            env=env,
+            network=network,
+            writable=writable,
+            host_workdir=host_workdir,
+            gvisor=gvisor,
+            max_memory_mb=max_memory_mb,
+            max_pids=max_pids,
+        )
+        started = time.monotonic()
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        out, err, truncated, timed_out = _read_capped(proc, timeout_seconds, max_output_bytes)
+        return SandboxResult(
+            exit_code=int(proc.returncode if proc.returncode is not None else -1),
+            stdout=out,
+            stderr=err,
+            timed_out=timed_out,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            backend="rootless-gvisor" if gvisor else "rootless-podman",
+            network=network,
+            truncated=truncated,
+            cleanup="destroyed",
+        )
+    finally:
+        if work_copy is not None:
+            shutil.rmtree(work_copy, ignore_errors=True)
+
+
 __all__ = [
+    "SECCOMP_PROFILE",
     "SandboxError",
     "SandboxResult",
     "SandboxUnavailable",
     "build_docker_command",
+    "build_rootless_command",
     "probe_sandbox",
     "run_docker_sandboxed",
+    "run_rootless_sandboxed",
     "run_sandboxed",
+    "seccomp_available",
 ]

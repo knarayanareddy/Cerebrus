@@ -16,6 +16,7 @@ from typing import Any
 from aegis import __version__
 from aegis.broker import ActionBroker
 from aegis.crypto import (
+    CryptoError,
     SigningKey,
     aead_decrypt,
     derive_key,
@@ -164,7 +165,32 @@ def _build_parser() -> argparse.ArgumentParser:
     p_verify = evidence_sub.add_parser("verify", help="verify an evidence bundle offline", epilog=AUTHORIZED_USE)
     p_verify.add_argument("--bundle", required=True, help="path to the evidence-bundle directory")
     p_verify.add_argument("--key", default=None, help="operator key file to check the manifest signature")
+    p_verify.add_argument(
+        "--previous-key", action="append", default=[], dest="previous_keys",
+        help="previous operator key file(s) for evidence encrypted before key rotation (repeatable)",
+    )
     p_verify.add_argument("--decrypt-to", default=None, help="optional directory for decrypted plaintext copies (reviewer use)")
+    p_rekey = evidence_sub.add_parser(
+        "rekey",
+        help="re-encrypt stored evidence under a new key",
+        description=(
+            "Re-encrypt every artifact in an evidence store directory under the cipher key derived from "
+            "--new-key. Artifacts still protected by an old key are read with --key/--previous-key first. "
+            "Pass --store or --store-dsn to also update persisted evidence records in the run store and "
+            "avoid legacy records failing with ENCRYPTION_LABEL_MISMATCH. Run this after switching the "
+            "operator key; keep the old key only until rotation completes."
+        ),
+        epilog=AUTHORIZED_USE,
+    )
+    p_rekey.add_argument("--dir", required=True, help="evidence store directory (contains <engagement>/raw, redacted, meta)")
+    p_rekey.add_argument("--key", required=True, help="operator key file that can decrypt the current evidence")
+    p_rekey.add_argument("--new-key", required=True, help="operator key file whose derived cipher key encrypts the evidence")
+    p_rekey.add_argument(
+        "--previous-key", action="append", default=[], dest="previous_keys",
+        help="earlier operator key file(s) that may still decrypt artifacts (repeatable)",
+    )
+    p_rekey.add_argument("--store", default=None, help="SQLite run-store path whose evidence records to update")
+    p_rekey.add_argument("--store-dsn", default=None, help="PostgreSQL run-store DSN whose evidence records to update (needs psycopg)")
 
     # ---- view --------------------------------------------------------------
     p_view = sub.add_parser("view", help="serve a loopback-only, token-protected run viewer", epilog=AUTHORIZED_USE)
@@ -675,7 +701,7 @@ def _cmd_control(args: argparse.Namespace, state: str) -> int:
     return 0
 
 
-def _decrypt_bundle(bundle_dir: Path, dest: Path, cipher_key: bytes) -> dict:
+def _decrypt_bundle(bundle_dir: Path, dest: Path, cipher_keys: list[bytes]) -> dict:
     manifest = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
     if not isinstance(manifest, dict):
         raise ValueError("manifest is not an object")
@@ -697,7 +723,15 @@ def _decrypt_bundle(bundle_dir: Path, dest: Path, cipher_key: bytes) -> dict:
                 continue
             source = bundle_dir / "artifacts" / part / sha
             stored = source.read_bytes()
-            plain = aead_decrypt(cipher_key, stored, aad=f"aegis-evidence:{part}".encode("ascii"))
+            plain: bytes | None = None
+            for candidate in cipher_keys:
+                try:
+                    plain = aead_decrypt(candidate, stored, aad=f"aegis-evidence:{part}".encode("ascii"))
+                    break
+                except CryptoError:
+                    plain = None
+            if plain is None:
+                raise ValueError("DECRYPT_FAILED")
             target = dest / f"{part}-{evidence_id}.bin"
             fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
@@ -708,21 +742,35 @@ def _decrypt_bundle(bundle_dir: Path, dest: Path, cipher_key: bytes) -> dict:
     return {"dir": str(dest), "files": files_written}
 
 
+def _previous_cipher_keys(paths: list[str] | None) -> list[bytes]:
+    keys: list[bytes] = []
+    for path in paths or []:
+        derived = _key_cipher(_load_key_file(path))
+        if derived not in keys:
+            keys.append(derived)
+    return keys
+
+
 def _cmd_evidence_verify(args: argparse.Namespace) -> int:
     key = None
     cipher = None
-    if args.key:
-        try:
+    previous: list[bytes] = []
+    try:
+        if args.key:
             key = _load_key_file(args.key)
             cipher = _key_cipher(key)
-        except (OSError, ValueError) as exc:
-            return _fail(str(exc), EXIT_INVALID)
-    result = EvidenceStore.verify_bundle(args.bundle, key=key, cipher_key=cipher)
+        previous = _previous_cipher_keys(getattr(args, "previous_keys", None))
+    except (OSError, ValueError) as exc:
+        return _fail(str(exc), EXIT_INVALID)
+    result = EvidenceStore.verify_bundle(
+        args.bundle, key=key, cipher_key=cipher, previous_cipher_keys=previous or None
+    )
     if getattr(args, "decrypt_to", None):
         if key is None or cipher is None:
             return _fail("--decrypt-to requires --key", EXIT_INVALID)
+        usable = [cipher] + [candidate for candidate in previous if candidate != cipher]
         try:
-            result["decrypted"] = _decrypt_bundle(Path(args.bundle), Path(args.decrypt_to), cipher)
+            result["decrypted"] = _decrypt_bundle(Path(args.bundle), Path(args.decrypt_to), usable)
         except Exception as exc:
             result["valid"] = False
             result.setdefault("errors", []).append(f"DECRYPT_FAILED: {type(exc).__name__}")
@@ -730,6 +778,67 @@ def _cmd_evidence_verify(args: argparse.Namespace) -> int:
     if result.get("valid") and result.get("signature_valid") is not False:
         return 0
     return 1
+
+
+def _cmd_evidence_rekey(args: argparse.Namespace) -> int:
+    from aegis.evidence import EvidenceArtifact, EvidenceError
+
+    try:
+        old_cipher = _key_cipher(_load_key_file(args.key))
+        new_cipher = _key_cipher(_load_key_file(args.new_key))
+        previous = _previous_cipher_keys(getattr(args, "previous_keys", None))
+    except (OSError, ValueError) as exc:
+        return _fail(str(exc), EXIT_INVALID)
+    root = Path(args.dir)
+    if not root.is_dir():
+        return _fail(f"evidence store directory not found: {args.dir}", EXIT_INVALID)
+    artifacts: list[EvidenceArtifact] = []
+    for meta_file in sorted(root.glob("*/meta/*.json")):
+        try:
+            data = json.loads(meta_file.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("meta is not an object")
+            artifacts.append(EvidenceArtifact.from_dict(data))
+        except (OSError, ValueError, KeyError) as exc:
+            return _fail(f"artifact metadata unreadable: {meta_file.name}: {exc}", EXIT_INVALID)
+    if not artifacts:
+        return _fail("no evidence artifacts found in store", EXIT_INVALID)
+    run_store: Any = None
+    opened_store = False
+    if getattr(args, "store_dsn", None):
+        try:
+            from aegis.pgstore import PostgresStore  # lazy optional dependency
+        except Exception as exc:
+            return _fail(f"PostgreSQL store unavailable: {exc}", EXIT_INVALID)
+        try:
+            run_store = PostgresStore(args.store_dsn)
+        except Exception as exc:
+            return _fail(f"cannot open PostgreSQL store: {type(exc).__name__}", EXIT_INVALID)
+    elif getattr(args, "store", None):
+        try:
+            run_store = Store(args.store)
+            opened_store = True
+        except (OSError, ValueError) as exc:
+            return _fail(f"cannot open store: {exc}", EXIT_INVALID)
+    try:
+        store = EvidenceStore(root, cipher_key=old_cipher, previous_cipher_keys=previous or None)
+        updated = store.rekey(artifacts, new_cipher, store=run_store)
+    except (EvidenceError, CryptoError, OSError, ValueError) as exc:
+        return _fail(f"rekey failed: {exc}", EXIT_INVALID)
+    finally:
+        if run_store is not None and (opened_store or not getattr(args, "store_dsn", None)):
+            try:
+                run_store.close()
+            except Exception:
+                pass
+    labels = sorted({artifact.encryption for artifact in updated})
+    _emit({
+        "dir": str(root),
+        "rekeyed": len(updated),
+        "encryption_labels": labels,
+        "store_updated": run_store is not None,
+    })
+    return 0
 
 
 def _cmd_view(args: argparse.Namespace) -> int:
@@ -1428,6 +1537,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "evidence":
             if args.evidence_command == "verify":
                 return _cmd_evidence_verify(args)
+            if args.evidence_command == "rekey":
+                return _cmd_evidence_rekey(args)
             parser.parse_args(["evidence", "--help"])
             return EXIT_INVALID
         if args.command == "view":

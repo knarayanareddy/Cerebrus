@@ -89,6 +89,7 @@ type Job struct {
 	StartedAt      *time.Time
 	FinishedAt     *time.Time
 	LeaseExpiresAt *time.Time
+	FenceToken     int64
 	Error          string
 }
 

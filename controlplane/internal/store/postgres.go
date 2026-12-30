@@ -365,10 +365,12 @@ func (p *PostgresStore) GetJob(ctx context.Context, id string) (Job, error) {
 	err := p.pool.QueryRow(ctx,
 		`SELECT job_id, kind, COALESCE(tenant_id,''), COALESCE(engagement_id,''), payload, status,
 		        COALESCE(worker_id,''), attempts, created_at, started_at, finished_at, COALESCE(error,''),
-		        (to_jsonb(jobs)->>'lease_expires_at')::timestamptz
+		        (to_jsonb(jobs)->>'lease_expires_at')::timestamptz,
+		        COALESCE((to_jsonb(jobs)->>'fence_token')::bigint, 0)
 		 FROM jobs WHERE job_id = $1`, id).Scan(
 		&j.JobID, &j.Kind, &j.TenantID, &j.EngagementID, &raw, &j.Status,
-		&j.WorkerID, &j.Attempts, &j.CreatedAt, &j.StartedAt, &j.FinishedAt, &j.Error, &j.LeaseExpiresAt)
+		&j.WorkerID, &j.Attempts, &j.CreatedAt, &j.StartedAt, &j.FinishedAt, &j.Error, &j.LeaseExpiresAt,
+		&j.FenceToken)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Job{}, ErrNotFound
 	}
@@ -384,17 +386,24 @@ func (p *PostgresStore) GetJob(ctx context.Context, id string) (Job, error) {
 // RetryJob requeues a FAILED job. The update is conditional on status so two
 // concurrent retries cannot both succeed.
 func (p *PostgresStore) RetryJob(ctx context.Context, id string) (Job, error) {
-	var hasLease bool
+	var hasLease, hasFence bool
 	if err := p.pool.QueryRow(ctx,
 		`SELECT EXISTS (SELECT 1 FROM information_schema.columns
-		 WHERE table_schema = current_schema() AND table_name = 'jobs' AND column_name = 'lease_expires_at')`,
-	).Scan(&hasLease); err != nil {
+		 WHERE table_schema = current_schema() AND table_name = 'jobs' AND column_name = 'lease_expires_at'),
+		        EXISTS (SELECT 1 FROM information_schema.columns
+		 WHERE table_schema = current_schema() AND table_name = 'jobs' AND column_name = 'fence_token')`,
+	).Scan(&hasLease, &hasFence); err != nil {
 		return Job{}, err
 	}
 	q := `UPDATE jobs SET status = 'QUEUED', attempts = 0, worker_id = NULL,
 	        started_at = NULL, finished_at = NULL, error = NULL`
 	if hasLease {
 		q += `, lease_expires_at = NULL`
+	}
+	if hasFence {
+		// Bump the fence token so any late worker from the failed attempt can
+		// no longer finish or write state for this job.
+		q += `, fence_token = fence_token + 1`
 	}
 	q += ` WHERE job_id = $1 AND status = 'FAILED'`
 	tag, err := p.pool.Exec(ctx, q, id)

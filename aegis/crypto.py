@@ -1,10 +1,31 @@
-"""Pure-Python cryptography for AEGIS: Ed25519, ChaCha20-Poly1305 and HKDF-SHA256.
+"""Cryptography for AEGIS: Ed25519, ChaCha20-Poly1305 and HKDF-SHA256.
 
-Standard library only.  The primitives follow RFC 8032 (Ed25519), RFC 8439
-(ChaCha20-Poly1305 AEAD) and RFC 5869 (HKDF-SHA256).  They exist so the
-operator key can be asymmetric and evidence can be encrypted at rest without
-adding dependencies.  They are small, audited-by-test implementations, not a
-replacement for a vetted native library in high-assurance deployments.
+The core is standard library only.  Pure-Python implementations follow RFC 8032
+(Ed25519), RFC 8439 (ChaCha20-Poly1305 AEAD) and RFC 5869 (HKDF-SHA256).  They
+exist so the operator key can be asymmetric and evidence can be encrypted at
+rest without dependencies.  They are small, audited-by-test implementations,
+not a replacement for a vetted native library in high-assurance deployments.
+
+Optional native backend: when the ``cryptography`` package is installed, the
+same functions can use its Ed25519 and ChaCha20-Poly1305 implementations.  The
+backend is selected by trusted local code (``backend="auto"`` prefers native,
+``backend="pure"`` forces the stdlib path, ``backend="native"`` fails closed
+when the package is absent).  Job payloads, model output, and tool parameters
+never select the backend.  Algorithm labels are versioned:
+
+- Ed25519 signatures keep the wire format ``ed25519:<hex>`` because the RFC
+  8032 bytes are identical for both backends.  The versioned label is recorded
+  on ``SigningKey.algorithm`` and in new key files:
+  ``ed25519:v1:pure`` or ``ed25519:v1:native``.
+- AEAD blobs: new encryptions write ``AEGIS2`` with an explicit
+  length-prefixed label (``chacha20-poly1305:v2:pure`` or
+  ``chacha20-poly1305:v2:native``) followed by the 12-byte nonce, ciphertext
+  and 16-byte tag.  ``AEGIS1`` is the legacy header with implicit label
+  ``chacha20-poly1305``: it is still read and verified, and is written only
+  when a caller explicitly asks for ``algorithm="chacha20-poly1305"``.
+  Decryption dispatches on the header and label and fails closed on unknown
+  labels.  Legacy ``AEGIS1`` data and signatures produced before labels
+  existed still verify.
 """
 from __future__ import annotations
 
@@ -16,13 +37,21 @@ import stat
 import struct
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 __all__ = [
+    "AEAD_LABEL_LEGACY",
+    "AEAD_LABEL_V2_NATIVE",
+    "AEAD_LABEL_V2_PURE",
     "CryptoError",
+    "ED25519_LABEL_NATIVE",
+    "ED25519_LABEL_PURE",
     "SigningKey",
+    "aead_algorithm_label",
     "aead_decrypt",
     "aead_encrypt",
     "coerce_signing_key",
+    "crypto_info",
     "derive_key",
     "ed25519_generate",
     "ed25519_public_key",
@@ -31,11 +60,115 @@ __all__ = [
     "generate_signing_key",
     "is_encrypted",
     "load_signing_key",
+    "native_available",
     "save_signing_key",
 ]
 
 AEAD_MAGIC = b"AEGIS1"
+AEAD_MAGIC_V2 = b"AEGIS2"
 ENC_SCHEME = "chacha20-poly1305"
+AEAD_LABEL_LEGACY = "chacha20-poly1305"
+AEAD_LABEL_V2_PURE = "chacha20-poly1305:v2:pure"
+AEAD_LABEL_V2_NATIVE = "chacha20-poly1305:v2:native"
+ED25519_LABEL_PURE = "ed25519:v1:pure"
+ED25519_LABEL_NATIVE = "ed25519:v1:native"
+SUPPORTED_AEAD_LABELS = frozenset({AEAD_LABEL_LEGACY, AEAD_LABEL_V2_PURE, AEAD_LABEL_V2_NATIVE})
+SUPPORTED_ED25519_LABELS = frozenset({ED25519_LABEL_PURE, ED25519_LABEL_NATIVE})
+SUPPORTED_BACKENDS = ("auto", "pure", "native")
+
+
+# ---------------------------------------------------------------------------
+# Optional native backend (lazy import; never required)
+# ---------------------------------------------------------------------------
+
+_NATIVE_CACHE: dict[str, Any] = {}
+
+
+def _load_native_ed25519():
+    """Import the optional cryptography Ed25519 primitives, or return None."""
+    if "ed25519" in _NATIVE_CACHE:
+        return _NATIVE_CACHE["ed25519"]
+    loaded = None
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+            Ed25519PrivateKey,
+            Ed25519PublicKey,
+        )
+
+        loaded = (Ed25519PrivateKey, Ed25519PublicKey, serialization)
+    except Exception:
+        loaded = None
+    _NATIVE_CACHE["ed25519"] = loaded
+    return loaded
+
+
+def _load_native_aead():
+    """Import the optional cryptography ChaCha20Poly1305 class, or return None."""
+    if "aead" in _NATIVE_CACHE:
+        return _NATIVE_CACHE["aead"]
+    loaded = None
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
+        loaded = ChaCha20Poly1305
+    except Exception:
+        loaded = None
+    _NATIVE_CACHE["aead"] = loaded
+    return loaded
+
+
+def native_available(kind: str | None = None) -> bool:
+    """True when the optional ``cryptography`` backend can be used.
+
+    ``kind`` is ``"ed25519"``, ``"aead"`` or None (both available).
+    """
+    if kind == "ed25519":
+        return _load_native_ed25519() is not None
+    if kind == "aead":
+        return _load_native_aead() is not None
+    if kind is None:
+        return _load_native_ed25519() is not None and _load_native_aead() is not None
+    raise CryptoError("UNKNOWN_BACKEND", "kind must be ed25519, aead or None")
+
+
+def _resolve_backend(backend: str, kind: str) -> str:
+    """Resolve ``auto``/``pure``/``native`` for one primitive.  Fail closed."""
+    if backend not in SUPPORTED_BACKENDS:
+        raise CryptoError("UNKNOWN_BACKEND", str(backend))
+    if backend == "pure":
+        return "pure"
+    available = _load_native_ed25519() is not None if kind == "ed25519" else _load_native_aead() is not None
+    if backend == "native":
+        if not available:
+            raise CryptoError("NATIVE_BACKEND_UNAVAILABLE", kind)
+        return "native"
+    return "native" if available else "pure"
+
+
+def crypto_info() -> dict:
+    """Report backend availability and versioned algorithm labels (no secrets)."""
+    ed_backend = _resolve_backend("auto", "ed25519")
+    aead_backend = _resolve_backend("auto", "aead")
+    return {
+        "ed25519": {
+            "active_backend": ed_backend,
+            "native_available": _load_native_ed25519() is not None,
+            "active_label": ED25519_LABEL_NATIVE if ed_backend == "native" else ED25519_LABEL_PURE,
+            "labels": sorted(SUPPORTED_ED25519_LABELS),
+            "wire_format": "ed25519:<hex>",
+        },
+        "aead": {
+            "active_backend": aead_backend,
+            "native_available": _load_native_aead() is not None,
+            "active_label": AEAD_LABEL_V2_NATIVE if aead_backend == "native" else AEAD_LABEL_V2_PURE,
+            "labels": sorted(SUPPORTED_AEAD_LABELS),
+            "legacy_header": "AEGIS1",
+            "versioned_header": "AEGIS2",
+        },
+        "hkdf": {"label": "hkdf-sha256"},
+        "hmac": {"label": "hmac-sha256"},
+    }
 
 
 class CryptoError(ValueError):
@@ -165,27 +298,54 @@ def _validate_seed(seed: bytes) -> bytes:
     return bytes(seed)
 
 
-def ed25519_generate() -> tuple[bytes, bytes]:
+def ed25519_generate(backend: str = "auto") -> tuple[bytes, bytes]:
     """Return a fresh ``(seed, public_key)`` pair (32 bytes each)."""
     seed = os.urandom(32)
-    return seed, ed25519_public_key(seed)
+    return seed, ed25519_public_key(seed, backend=backend)
 
 
-def ed25519_public_key(seed: bytes) -> bytes:
+def ed25519_public_key(seed: bytes, backend: str = "auto") -> bytes:
     """Derive the 32-byte public key from a 32-byte seed."""
     seed = _validate_seed(seed)
+    resolved = _resolve_backend(backend, "ed25519")
+    if resolved == "native":
+        native = _load_native_ed25519()
+        if native is None:  # pragma: no cover - guarded by _resolve_backend
+            raise CryptoError("NATIVE_BACKEND_UNAVAILABLE", "ed25519")
+        Ed25519PrivateKey, _Ed25519PublicKey, serialization = native
+        try:
+            key = Ed25519PrivateKey.from_private_bytes(seed)
+            return key.public_key().public_bytes(
+                serialization.Encoding.Raw, serialization.PublicFormat.Raw
+            )
+        except Exception as exc:
+            raise CryptoError("KEY_INVALID") from exc
     scalar, _ = _secret_expand(seed)
     return _encode_point(_scalar_mult(_BASE, scalar))
 
 
-def ed25519_sign(seed: bytes, message: bytes) -> bytes:
+def ed25519_sign(seed: bytes, message: bytes, backend: str = "auto") -> bytes:
     """Return a 64-byte Ed25519 signature over ``message``."""
     seed = _validate_seed(seed)
     if not isinstance(message, (bytes, bytearray)):
         raise CryptoError("INVALID_MESSAGE")
     message = bytes(message)
+    resolved = _resolve_backend(backend, "ed25519")
+    if resolved == "native":
+        native = _load_native_ed25519()
+        if native is None:  # pragma: no cover - guarded by _resolve_backend
+            raise CryptoError("NATIVE_BACKEND_UNAVAILABLE", "ed25519")
+        Ed25519PrivateKey, _Ed25519PublicKey, _serialization = native
+        try:
+            key = Ed25519PrivateKey.from_private_bytes(seed)
+            signature = key.sign(message)
+        except Exception as exc:
+            raise CryptoError("SIGNING_FAILED") from exc
+        if not isinstance(signature, (bytes, bytearray)) or len(signature) != 64:
+            raise CryptoError("SIGNING_FAILED")
+        return bytes(signature)
     scalar, prefix = _secret_expand(seed)
-    public = ed25519_public_key(seed)
+    public = ed25519_public_key(seed, backend="pure")
     r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % _L
     r_encoded = _encode_point(_scalar_mult(_BASE, r))
     k = int.from_bytes(hashlib.sha512(r_encoded + public + message).digest(), "little") % _L
@@ -193,7 +353,7 @@ def ed25519_sign(seed: bytes, message: bytes) -> bytes:
     return r_encoded + s.to_bytes(32, "little")
 
 
-def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
+def ed25519_verify(public_key: bytes, message: bytes, signature: bytes, backend: str = "auto") -> bool:
     """Strict Ed25519 verification.  Never raises; False on any problem."""
     try:
         if not isinstance(public_key, (bytes, bytearray)) or len(public_key) != 32:
@@ -202,12 +362,28 @@ def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
             return False
         if not isinstance(message, (bytes, bytearray)):
             return False
+        if backend not in ("auto", "native"):
+            # Explicit pure verification uses the pure path below; anything else
+            # is an unknown backend and fails closed.
+            if backend != "pure":
+                return False
         message = bytes(message)
         sig = bytes(signature)
         r_bytes = sig[:32]
         s = int.from_bytes(sig[32:], "little")
         if s >= _L:
             return False
+        if backend != "pure" and _load_native_ed25519() is not None:
+            native = _load_native_ed25519()
+            if native is None:  # pragma: no cover
+                return False
+            _Ed25519PrivateKey, Ed25519PublicKey, _serialization = native
+            try:
+                verifier = Ed25519PublicKey.from_public_bytes(bytes(public_key))
+                verifier.verify(sig, message)
+                return True
+            except Exception:
+                return False
         a_point = _decode_point(bytes(public_key))
         r_point = _decode_point(r_bytes)
         if a_point is None or r_point is None:
@@ -353,15 +529,120 @@ def _aead_open_with_nonce(key: bytes, nonce: bytes, ciphertext: bytes, tag: byte
     return _chacha20_xor(key, 1, nonce, ciphertext)
 
 
-def aead_encrypt(key: bytes, plaintext: bytes, aad: bytes = b"") -> bytes:
+def _aead_label_for(backend: str, legacy: bool) -> str:
+    if legacy:
+        return AEAD_LABEL_LEGACY
+    return AEAD_LABEL_V2_NATIVE if backend == "native" else AEAD_LABEL_V2_PURE
+
+
+def _aead_encrypt_v2_native(key: bytes, nonce: bytes, plaintext: bytes, aad: bytes) -> tuple[bytes, bytes]:
+    native = _load_native_aead()
+    if native is None:
+        raise CryptoError("NATIVE_BACKEND_UNAVAILABLE", "aead")
+    if not isinstance(plaintext, (bytes, bytearray)) or not isinstance(aad, (bytes, bytearray)):
+        raise CryptoError("INVALID_INPUT")
+    try:
+        sealed = native(key).encrypt(nonce, bytes(plaintext), bytes(aad))
+    except Exception as exc:
+        raise CryptoError("ENCRYPT_FAILED") from exc
+    if not isinstance(sealed, (bytes, bytearray)) or len(sealed) < 16:
+        raise CryptoError("ENCRYPT_FAILED")
+    raw = bytes(sealed)
+    return raw[:-16], raw[-16:]
+
+
+def _aead_open_v2_native(key: bytes, nonce: bytes, ciphertext: bytes, tag: bytes, aad: bytes) -> bytes | None:
+    """Native decrypt when available; None means the caller may use pure."""
+    native = _load_native_aead()
+    if native is None:
+        return None
+    try:
+        return native(key).decrypt(nonce, ciphertext + tag, aad)
+    except Exception as exc:
+        raise CryptoError("DECRYPT_FAILED") from exc
+
+
+def _encode_aegis2(label: str, nonce: bytes, ciphertext: bytes, tag: bytes) -> bytes:
+    label_bytes = label.encode("ascii")
+    if len(label_bytes) == 0 or len(label_bytes) > 255:  # pragma: no cover - labels are constants
+        raise CryptoError("UNSUPPORTED_ALGORITHM", label)
+    return AEAD_MAGIC_V2 + bytes([len(label_bytes)]) + label_bytes + nonce + ciphertext + tag
+
+
+def _parse_aead_blob(raw: bytes) -> tuple[str, bytes, bytes, bytes]:
+    """Return ``(label, nonce, ciphertext, tag)``; fail closed on bad input."""
+    if raw.startswith(AEAD_MAGIC):
+        if len(raw) < len(AEAD_MAGIC) + 12 + 16:
+            raise CryptoError("DECRYPT_FAILED")
+        start = len(AEAD_MAGIC)
+        return AEAD_LABEL_LEGACY, raw[start : start + 12], raw[start + 12 : -16], raw[-16:]
+    if raw.startswith(AEAD_MAGIC_V2):
+        if len(raw) < len(AEAD_MAGIC_V2) + 1:
+            raise CryptoError("DECRYPT_FAILED")
+        label_len = raw[len(AEAD_MAGIC_V2)]
+        header = len(AEAD_MAGIC_V2) + 1 + label_len
+        if label_len == 0 or len(raw) < header + 12 + 16:
+            raise CryptoError("DECRYPT_FAILED")
+        try:
+            label = raw[len(AEAD_MAGIC_V2) + 1 : header].decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise CryptoError("UNSUPPORTED_ALGORITHM") from exc
+        if label not in SUPPORTED_AEAD_LABELS:
+            raise CryptoError("UNSUPPORTED_ALGORITHM", label)
+        return label, raw[header : header + 12], raw[header + 12 : -16], raw[-16:]
+    raise CryptoError("DECRYPT_FAILED")
+
+
+def aead_encrypt(
+    key: bytes,
+    plaintext: bytes,
+    aad: bytes = b"",
+    *,
+    backend: str = "auto",
+    algorithm: str | None = None,
+) -> bytes:
     """Encrypt with ChaCha20-Poly1305 using a random 12-byte nonce.
 
-    Output: ``b"AEGIS1" + nonce(12) + ciphertext + tag(16)``.
+    New encryptions always write the versioned ``AEGIS2`` header: label
+    ``chacha20-poly1305:v2:native`` when the optional native backend is active,
+    otherwise ``chacha20-poly1305:v2:pure``.  ``algorithm`` may name an explicit
+    supported label; ``algorithm="chacha20-poly1305"`` emits the legacy
+    ``b"AEGIS1" + nonce(12) + ciphertext + tag(16)`` format only when a caller
+    explicitly needs it.  Unknown backends or labels fail closed.
     """
     key = _validate_aead_key(key)
+    if not isinstance(plaintext, (bytes, bytearray)) or not isinstance(aad, (bytes, bytearray)):
+        raise CryptoError("INVALID_INPUT")
     nonce = os.urandom(12)
+    if algorithm is not None:
+        if algorithm not in SUPPORTED_AEAD_LABELS:
+            raise CryptoError("UNSUPPORTED_ALGORITHM", str(algorithm))
+        if algorithm == AEAD_LABEL_LEGACY:
+            ciphertext, tag = _aead_seal_with_nonce(key, nonce, plaintext, aad)
+            return AEAD_MAGIC + nonce + ciphertext + tag
+        if algorithm == AEAD_LABEL_V2_PURE:
+            ciphertext, tag = _aead_seal_with_nonce(key, nonce, plaintext, aad)
+            return _encode_aegis2(algorithm, nonce, ciphertext, tag)
+        ciphertext, tag = _aead_encrypt_v2_native(key, nonce, plaintext, aad)
+        return _encode_aegis2(algorithm, nonce, ciphertext, tag)
+    resolved = _resolve_backend(backend, "aead")
+    if resolved == "native":
+        ciphertext, tag = _aead_encrypt_v2_native(key, nonce, plaintext, aad)
+        return _encode_aegis2(AEAD_LABEL_V2_NATIVE, nonce, ciphertext, tag)
     ciphertext, tag = _aead_seal_with_nonce(key, nonce, plaintext, aad)
-    return AEAD_MAGIC + nonce + ciphertext + tag
+    return _encode_aegis2(AEAD_LABEL_V2_PURE, nonce, ciphertext, tag)
+
+
+def aead_algorithm_label(blob: bytes) -> str:
+    """Return the versioned algorithm label of an encrypted blob.
+
+    Raises ``CryptoError("DECRYPT_FAILED")`` for non-AEGIS input and
+    ``CryptoError("UNSUPPORTED_ALGORITHM")`` for an unknown label.
+    """
+    if not isinstance(blob, (bytes, bytearray)):
+        raise CryptoError("DECRYPT_FAILED")
+    label, _nonce, _ciphertext, _tag = _parse_aead_blob(bytes(blob))
+    return label
 
 
 def aead_decrypt(key: bytes, blob: bytes, aad: bytes = b"") -> bytes:
@@ -371,11 +652,15 @@ def aead_decrypt(key: bytes, blob: bytes, aad: bytes = b"") -> bytes:
         if not isinstance(blob, (bytes, bytearray)):
             raise CryptoError("DECRYPT_FAILED")
         raw = bytes(blob)
-        if len(raw) < len(AEAD_MAGIC) + 12 + 16 or not raw.startswith(AEAD_MAGIC):
-            raise CryptoError("DECRYPT_FAILED")
-        nonce = raw[len(AEAD_MAGIC) : len(AEAD_MAGIC) + 12]
-        tag = raw[-16:]
-        ciphertext = raw[len(AEAD_MAGIC) + 12 : -16]
+        label, nonce, ciphertext, tag = _parse_aead_blob(raw)
+        if label == AEAD_LABEL_V2_NATIVE:
+            # RFC 8439 ciphertext is backend-independent: prefer the native
+            # open when present, otherwise verify with the pure implementation
+            # so offline bundle checks work without the optional package.
+            opened = _aead_open_v2_native(key, nonce, ciphertext, tag, aad)
+            if opened is not None:
+                return opened
+            return _aead_open_with_nonce(key, nonce, ciphertext, tag, aad)
         return _aead_open_with_nonce(key, nonce, ciphertext, tag, aad)
     except CryptoError:
         raise
@@ -384,8 +669,10 @@ def aead_decrypt(key: bytes, blob: bytes, aad: bytes = b"") -> bytes:
 
 
 def is_encrypted(blob: bytes) -> bool:
-    """Return True when ``blob`` carries the AEGIS AEAD magic prefix."""
-    return isinstance(blob, (bytes, bytearray)) and bytes(blob).startswith(AEAD_MAGIC)
+    """Return True when ``blob`` carries a supported AEGIS AEAD header."""
+    return isinstance(blob, (bytes, bytearray)) and (
+        bytes(blob).startswith(AEAD_MAGIC) or bytes(blob).startswith(AEAD_MAGIC_V2)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -439,13 +726,23 @@ def _hex_lower(value: str, expected_bytes: int | None = None) -> bytes | None:
     return raw
 
 
+HMAC_ALGORITHM_LABEL = "hmac-sha256:v1"
+
+
 @dataclass(frozen=True)
 class SigningKey:
-    """A signing key with scheme-tagged signatures (HMAC or Ed25519)."""
+    """A signing key with scheme-tagged signatures (HMAC or Ed25519).
+
+    ``algorithm`` records the versioned label used to create the key
+    (``ed25519:v1:pure`` or ``ed25519:v1:native``).  It can be set explicitly to
+    force one backend; an unavailable native backend fails closed.  Wire
+    signatures stay ``ed25519:<hex>`` because RFC 8032 bytes are identical.
+    """
 
     scheme: str
     material: bytes
     public: bytes | None = None
+    algorithm: str = ""
 
     def __post_init__(self) -> None:
         if self.scheme not in (HMAC_SCHEME, ED25519_SCHEME):
@@ -459,10 +756,22 @@ class SigningKey:
                 raise CryptoError("KEY_INVALID")
             if self.public is not None:
                 raise CryptoError("KEY_INVALID")
+            if self.algorithm not in ("", HMAC_ALGORITHM_LABEL):
+                raise CryptoError("UNKNOWN_ALGORITHM", str(self.algorithm))
+            object.__setattr__(self, "algorithm", HMAC_ALGORITHM_LABEL)
         else:
             if len(material) != 32:
                 raise CryptoError("KEY_INVALID")
-            derived = ed25519_public_key(material)
+            if self.algorithm == "":
+                resolved = _resolve_backend("auto", "ed25519")
+                label = ED25519_LABEL_NATIVE if resolved == "native" else ED25519_LABEL_PURE
+                object.__setattr__(self, "algorithm", label)
+            elif self.algorithm == ED25519_LABEL_NATIVE and _load_native_ed25519() is None:
+                raise CryptoError("NATIVE_BACKEND_UNAVAILABLE", "ed25519")
+            elif self.algorithm not in SUPPORTED_ED25519_LABELS:
+                raise CryptoError("UNKNOWN_ALGORITHM", str(self.algorithm))
+            backend = "native" if self.algorithm == ED25519_LABEL_NATIVE else "pure"
+            derived = ed25519_public_key(material, backend=backend)
             if self.public is None:
                 object.__setattr__(self, "public", derived)
             else:
@@ -488,7 +797,8 @@ class SigningKey:
         message = bytes(message)
         if self.scheme == HMAC_SCHEME:
             return HMAC_SCHEME + ":" + hmac.new(self.material, message, hashlib.sha256).hexdigest()
-        return ED25519_SCHEME + ":" + ed25519_sign(self.material, message).hex()
+        backend = "native" if self.algorithm == ED25519_LABEL_NATIVE else "pure"
+        return ED25519_SCHEME + ":" + ed25519_sign(self.material, message, backend=backend).hex()
 
     def verify(self, message: bytes, signature: object) -> bool:
         """Verify a scheme-tagged signature.  Never raises."""
@@ -525,13 +835,20 @@ def coerce_signing_key(key: bytes | bytearray | SigningKey) -> SigningKey:
     raise ValueError("KEY_INVALID")
 
 
-def generate_signing_key(scheme: str = ED25519_SCHEME) -> SigningKey:
-    """Create a new signing key.  Default scheme is Ed25519."""
+def generate_signing_key(scheme: str = ED25519_SCHEME, backend: str = "auto") -> SigningKey:
+    """Create a new signing key.  Default scheme is Ed25519.
+
+    ``backend`` selects the local crypto backend; it is not accepted from job
+    payloads or model output.  ``backend="native"`` fails closed when the
+    optional package is absent.
+    """
     if scheme == HMAC_SCHEME:
         return SigningKey(HMAC_SCHEME, os.urandom(32))
     if scheme == ED25519_SCHEME:
-        seed, public = ed25519_generate()
-        return SigningKey(ED25519_SCHEME, seed, public)
+        resolved = _resolve_backend(backend, "ed25519")
+        label = ED25519_LABEL_NATIVE if resolved == "native" else ED25519_LABEL_PURE
+        seed, public = ed25519_generate(backend=resolved)
+        return SigningKey(ED25519_SCHEME, seed, public, algorithm=label)
     raise CryptoError("UNKNOWN_SCHEME")
 
 
@@ -547,6 +864,7 @@ def save_signing_key(path: str | Path, key: SigningKey | bytes) -> None:
             "scheme": ED25519_SCHEME,
             "private_key": signing.material.hex(),
             "public_key": (signing.public_key() or b"").hex(),
+            "algorithm": signing.algorithm,
             "version": 1,
         }
         payload = (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
@@ -592,7 +910,20 @@ def load_signing_key(path: str | Path) -> SigningKey:
             raise ValueError("KEY_INVALID") from exc
         if derived != public:
             raise ValueError("KEY_INVALID")
-        return SigningKey(ED25519_SCHEME, private, public)
+        algorithm = document.get("algorithm", "")
+        if not isinstance(algorithm, str):
+            raise ValueError("KEY_INVALID")
+        if algorithm == ED25519_LABEL_NATIVE and _load_native_ed25519() is None:
+            # A key created with the native backend still loads on a pure-only
+            # host: the RFC 8032 key material is identical.  Record the pure
+            # label when the native backend is not available here.
+            algorithm = ED25519_LABEL_PURE
+        elif algorithm not in ("",) + tuple(SUPPORTED_ED25519_LABELS):
+            raise ValueError("KEY_INVALID")
+        try:
+            return SigningKey(ED25519_SCHEME, private, public, algorithm=algorithm)
+        except CryptoError as exc:
+            raise ValueError("KEY_INVALID") from exc
     raw = _hex_lower(text)
     if raw is None or len(raw) < 32:
         raise ValueError("KEY_INVALID")

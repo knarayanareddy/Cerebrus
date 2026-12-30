@@ -89,7 +89,7 @@ LIMITATIONS = [
     "R0/R1 tools run in-process; R2/R3 tools use the OS namespace sandbox when available and fail closed otherwise",
     "rule-based defaults need no LLM; optional LLM specialists are never authoritative",
     "proof max REPRODUCED in the default scan; IMPACT_DEMONSTRATED only via an explicit R3 proof with strong approvals",
-    "host scope only, no port scope",
+    "scope is host/CIDR/repo by default; optional signed-RoE entries add port, protocol and HTTP-method limits",
     "remediation opens draft pull requests only; a human owns review, merge and deployment",
     "raw evidence may contain secrets; reports use redacted copies; evidence encryption at rest is optional",
     "operator key may be HMAC-SHA256 or Ed25519; HMAC shares one key between approver and verifier",
@@ -563,6 +563,7 @@ def _write_outputs(
     report_objective: dict | None = None,
     baseline: dict | None = None,
     encryption: str | None = None,
+    lease_check: Any | None = None,
 ) -> dict:
     """Write report.md, findings.json, findings.sarif, bundle, and run-manifest.json.
 
@@ -663,6 +664,8 @@ def _write_outputs(
         )
 
         # Publish: replace report files and the bundle, then the manifest.
+        if lease_check is not None:
+            lease_check()
         for name in ("report.md", "findings.json", "findings.sarif"):
             os.replace(stage_dir / name, out_dir / name)
         target_bundle = out_dir / "evidence-bundle"
@@ -670,10 +673,20 @@ def _write_outputs(
             shutil.rmtree(target_bundle)
         os.replace(staged_bundle, target_bundle)
         shutil.rmtree(stage_dir, ignore_errors=True)
+        if lease_check is not None:
+            lease_check()
         _write_atomic(out_dir / "run-manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
     except Exception as exc:
         if stage_dir.exists():
             shutil.rmtree(stage_dir, ignore_errors=True)
+        lease_exc: BaseException | None = None
+        if lease_check is not None:
+            try:
+                lease_check()
+            except BaseException as le:
+                lease_exc = le
+        if lease_exc is not None:
+            raise lease_exc from exc
         safe_error = f"{type(exc).__name__}: {exc}"[:300]
         failed_manifest = dict(manifest)
         failed_manifest.update(
@@ -730,8 +743,20 @@ def run_scan(
     telemetry: Any | None = None,
     control_file: str | Path | None = None,
     evidence_root: str | Path | None = None,
+    lease_check: Any | None = None,
 ) -> RunResult:
     """Run one authorized single-agent scan.  See module docstring for exit codes."""
+    lease_lost = False
+
+    def _leased() -> None:
+        nonlocal lease_lost
+        if lease_check is not None:
+            try:
+                lease_check()
+            except BaseException:
+                lease_lost = True
+                raise
+
     # ---- input validation (exit 5, no state written) -----------------------
     if not isinstance(roe, RoE):
         return RunResult(
@@ -841,6 +866,7 @@ def run_scan(
         return contextlib.nullcontext()
 
     def _denied(reason: str, *, persist: bool = True) -> RunResult:
+        _leased()
         try:
             _event(store, engagement_id=roe.engagement_id, tenant_id=tenant, type_="run.failed",
                    payload={"run_id": chosen_run_id, "reason": reason, "exit_code": EXIT_POLICY})
@@ -937,7 +963,8 @@ def run_scan(
     if target_url is not None:
         if canonical_target is None:
             return _denied("MALFORMED_TARGET")
-        egress_decision = egress.check_url(canonical_target)
+        # The passive target pre-flight uses the default http.observe method (GET).
+        egress_decision = egress.check_url(canonical_target, method="GET")
         if not egress_decision.allowed:
             return _denied(egress_decision.reason_code or "OUT_OF_SCOPE")
         parsed = parse_url(canonical_target)
@@ -1134,6 +1161,7 @@ def run_scan(
         parameters = {"source_asset": source_asset, "target_url": canonical_target, "fail_on": fail_on}
 
         def _finalize(status: str, exit_code: int, *, report_done: bool = False) -> RunResult:
+            _leased()
             finished = utc_now()
             # Make sure every expected direction has a terminal state before final output.
             _ensure_coverage_terminal()
@@ -1150,6 +1178,7 @@ def run_scan(
                     report_objective=by_role.get("report") if report_done else None,
                     baseline=baseline,
                     encryption="chacha20-poly1305" if encrypt_evidence else "none",
+                    lease_check=_leased,
                 )
             if telemetry is not None and hasattr(telemetry, "record_metric"):
                 try:
@@ -1212,6 +1241,7 @@ def run_scan(
 
         # ---- agent objectives ----------------------------------------------
         for role in AGENT_ROLES:
+            _leased()
             doc = by_role.get(role)
             if doc is None or doc.get("status") in (ObjectiveStatus.DONE.value, ObjectiveStatus.SKIPPED.value):
                 continue
@@ -1261,6 +1291,7 @@ def run_scan(
                 source_asset=source_asset,
                 target_url=canonical_target,
                 environment_digest=environment_digest,
+                lease_check=_leased,
             )
             agent = _agent_for(role)
             with _tel_span("agent.run", agent=role, run_id=chosen_run_id, engagement_id=roe.engagement_id):
@@ -1316,6 +1347,12 @@ def run_scan(
         return _finalize(RunStatus.COMPLETED.value, exit_code, report_done=True)
 
     except Exception as exc:  # infrastructure failure: never report a green result
+        if lease_lost:
+            return RunResult(
+                run_id=chosen_run_id, engagement_id=roe.engagement_id,
+                status=RunStatus.FAILED.value, exit_code=EXIT_INFRA,
+                out_dir=str(out_path), error="STALE_FENCE_TOKEN",
+            )
         safe_error = f"{type(exc).__name__}: {exc}"[:300]
         try:
             finished = utc_now()
