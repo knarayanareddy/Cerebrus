@@ -46,23 +46,6 @@ def _require_tools(names: tuple[str, ...]) -> None:
         raise RuntimeError(f"missing required tools: {', '.join(missing)}")
 
 
-def _diagnostics() -> str:
-    chunks: list[str] = []
-    proc = _run(
-        ["kubectl", "-n", NAMESPACE, "get", "pods,deploy,statefulset,pvc", "-o", "wide"],
-        check=False,
-    )
-    chunks.append((proc.stdout + proc.stderr).strip())
-    pods = _run(["kubectl", "-n", NAMESPACE, "get", "pods", "-o", "name"], check=False).stdout.split()
-    for pod in pods[:6]:
-        proc = _run(
-            ["kubectl", "-n", NAMESPACE, "logs", pod, "--all-containers=true", "--tail=80"],
-            check=False,
-        )
-        chunks.append(f"--- logs {pod} ---\n{(proc.stdout + proc.stderr).strip()}")
-    return "\n".join(chunks)[-4000:]
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cluster", default="aegis-ci")
@@ -127,13 +110,10 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError(f"kubectl apply kustomize failed: {applied.stderr[-1200:]}")
 
         for deployment in ("aegis-controlplane", "aegis-worker"):
-            try:
-                _run(
-                    ["kubectl", "-n", NAMESPACE, "rollout", "status", f"deployment/{deployment}",
-                     f"--timeout={int(args.timeout)}s"]
-                )
-            except RuntimeError as exc:
-                raise RuntimeError(f"{exc}\n{_diagnostics()}") from exc
+            _run(
+                ["kubectl", "-n", NAMESPACE, "rollout", "status", f"deployment/{deployment}",
+                 f"--timeout={int(args.timeout)}s"]
+            )
 
         port_forward = subprocess.Popen(
             ["kubectl", "-n", NAMESPACE, "port-forward", "svc/aegis-controlplane", f"{args.port}:80"],
