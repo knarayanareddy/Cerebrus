@@ -1,6 +1,6 @@
 # AGENTS.md — rules for coding agents in this repo
 
-This repository is **Cerebrus — AEGIS v1.0**, an authorized, evidence-first red-team tool.
+This repository is **Cerebrus — AEGIS v1.0**, an authorized, evidence-first assessment platform/tool.
 Read `docs/PRODUCT_CHARTER.md`, `docs/THREAT_MODEL.md`, `docs/ARCHITECTURE_MVP.md` with its
 `docs/ARCHITECTURE_MVP_ADDENDUM.md`, and the binding v1.0 contract `docs/ARCHITECTURE_V1.md`
 before you change code.

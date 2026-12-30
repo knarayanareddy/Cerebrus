@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from aegis.coverage import record_scan_accounting
 from aegis.findings import FindingError
 from aegis.models import (
     Action,
@@ -24,6 +25,7 @@ from aegis.models import (
 )
 from aegis.redaction import redact_structure, redact_text, truncate_text
 from aegis.scope import extract_host, parse_url
+from aegis.tools import MAX_SOURCE_FILE_BYTES, MAX_SOURCE_LIST_DEPTH, MAX_SOURCE_LIST_ENTRIES
 
 CODE_EXTENSIONS = frozenset(
     {
@@ -257,6 +259,34 @@ def _record_coverage(
         pass
 
 
+def _record_accounting(
+    ctx: AgentContext,
+    engine: str,
+    counts: dict,
+    reasons: list[str],
+    incomplete: bool,
+) -> None:
+    """Persist file/rule coverage counts so caps cannot look like a clean scan."""
+    if not ctx.source_asset:
+        return
+    try:
+        record_scan_accounting(
+            ctx.store,
+            engagement_id=ctx.engagement_id,
+            tenant_id=ctx.tenant_id,
+            run_id=ctx.run_id,
+            asset=ctx.source_asset,
+            engine=engine,
+            counts=counts,
+            reasons=reasons,
+            incomplete=incomplete,
+        )
+    except Exception:
+        # Accounting errors are surfaced by the runner's coverage check; the
+        # agent must not crash on an auxiliary write.
+        pass
+
+
 # ---------------------------------------------------------------------------
 # HTTP condition catalogue (shared by WebTester and Verifier)
 # ---------------------------------------------------------------------------
@@ -423,14 +453,82 @@ class ReconAgent:
             if result["terminated"]:
                 return result
             if exec_res is not None and exec_res.status == "executed" and exec_res.output is not None and action is not None:
-                files = list(exec_res.output.get("files") or [])
+                output = exec_res.output
+                files = list(output.get("files") or [])
+                raw_counts = output.get("counts") if isinstance(output.get("counts"), dict) else {}
+                list_truncated = bool(output.get("truncated"))
+                list_unscanned = int(output.get("unscanned", raw_counts.get("unscanned", 0)) or 0)
+                raw_skipped = raw_counts.get("skipped") if isinstance(raw_counts.get("skipped"), dict) else {}
+                skip_counts = {
+                    "too_large": int(raw_skipped.get("too_large", 0) or 0),
+                    "unreadable": int(raw_skipped.get("unreadable", 0) or 0),
+                    "max_depth": int(raw_skipped.get("max_depth", 0) or 0),
+                    "symlink": int(raw_skipped.get("symlink", 0) or 0),
+                    "walk_budget": int(raw_skipped.get("walk_budget", 0) or 0),
+                    "cap": int(raw_skipped.get("cap", list_unscanned) or 0),
+                }
+                discovered = int(raw_counts.get("discovered", len(files) + list_unscanned) or 0)
+                eligible = int(raw_counts.get("selected", len(files) + list_unscanned) or 0)
+                reasons: list[str] = []
+                if skip_counts["cap"]:
+                    reasons.append(
+                        f"source.list cap {MAX_SOURCE_LIST_ENTRIES}: listed {len(files)} of {eligible} eligible file(s); "
+                        f"{skip_counts['cap']} file(s) not listed"
+                    )
+                elif list_truncated or list_unscanned:
+                    reasons.append(
+                        f"source.list cap {MAX_SOURCE_LIST_ENTRIES}: listed {len(files)} of {eligible} eligible file(s); "
+                        f"{list_unscanned} item(s) not listed"
+                    )
+                if skip_counts["too_large"]:
+                    reasons.append(
+                        f"{skip_counts['too_large']} file(s) over size cap {MAX_SOURCE_FILE_BYTES} bytes were not listed"
+                    )
+                if skip_counts["unreadable"]:
+                    reasons.append(f"{skip_counts['unreadable']} unreadable file(s) were not listed")
+                if skip_counts["max_depth"]:
+                    reasons.append(
+                        f"{skip_counts['max_depth']} director(y/ies) at depth limit {MAX_SOURCE_LIST_DEPTH} were pruned; "
+                        "their subtrees were not walked"
+                    )
+                if skip_counts["symlink"]:
+                    reasons.append(f"{skip_counts['symlink']} symlinked file(s)/director(y/ies) were not followed or listed")
+                if skip_counts["walk_budget"]:
+                    reasons.append(
+                        f"source walk budget reached after {raw_counts.get('walk_entries', '?')} entries; "
+                        "remaining tree was not walked"
+                    )
+                incomplete = bool(reasons)
+                truncated = bool(list_truncated or list_unscanned or incomplete)
+                counts = {
+                    "discovered": discovered,
+                    "selected": eligible,
+                    "scanned": len(files),
+                    "unscanned": list_unscanned,
+                    "truncated": truncated,
+                    "walk_budget_hit": bool(raw_counts.get("walk_budget_hit")),
+                    "skipped": skip_counts,
+                }
+                _record_accounting(ctx, "source.list", counts, reasons, incomplete)
+                note = "source listing complete"
+                if reasons:
+                    note = "source listing incomplete: " + "; ".join(reasons)
                 obs = _observe(
                     ctx,
                     action.id,
                     ctx.source_asset,
                     "recon.source_files",
                     f"Listed {len(files)} source files for {ctx.source_asset}",
-                    {"asset": ctx.source_asset, "files": files[:200], "truncated": bool(exec_res.output.get("truncated"))},
+                    {
+                        "asset": ctx.source_asset,
+                        "files": files[:200],
+                        "truncated": truncated,
+                        "unscanned": list_unscanned,
+                        "discovered": discovered,
+                        "eligible": eligible,
+                        "skipped": skip_counts,
+                        "reasons": reasons,
+                    },
                     [exec_res.evidence_id] if exec_res.evidence_id else [],
                 )
                 result["observations"].append(obs.observation_id)
@@ -439,7 +537,7 @@ class ReconAgent:
                     ctx.source_asset,
                     "source_review",
                     "attempted",
-                    note="source listing complete",
+                    note=note,
                     evidence_refs=[exec_res.evidence_id] if exec_res.evidence_id else None,
                 )
             else:
@@ -525,27 +623,82 @@ class CodeAuditorAgent:
             )
             _guard(ctx, result)
             return result
-        files = list((recon.get("data") or {}).get("files") or [])
+        recon_data = recon.get("data") if isinstance(recon.get("data"), dict) else {}
+        files = list(recon_data.get("files") or [])
+        list_truncated = bool(recon_data.get("truncated"))
+        list_unscanned = int(recon_data.get("unscanned", 0) or 0)
+        list_discovered = int(recon_data.get("discovered", len(files) + list_unscanned) or 0)
+        list_eligible = int(recon_data.get("eligible", len(files) + list_unscanned) or 0)
+        list_skipped = recon_data.get("skipped") if isinstance(recon_data.get("skipped"), dict) else {}
+        list_cap = int(list_skipped.get("cap", 0) or 0)
+        if not list_cap and list_unscanned:
+            list_cap = list_unscanned
+        list_reasons = [str(reason) for reason in (recon_data.get("reasons") or []) if str(reason)]
         candidates = [path for path in files if os.path.splitext(str(path))[1].lower() in CODE_EXTENSIONS]
+        non_code = len(files) - len(candidates)
         try:
             limit = max(0, int(ctx.max_files))
         except (TypeError, ValueError):
             limit = 50
-        candidates = candidates[:limit]
+        selected = candidates[:limit]
+        max_files_skipped = len(candidates) - len(selected)
+        candidates = selected
+
+        def _list_reason() -> list[str]:
+            if list_reasons:
+                return list(list_reasons)
+            if not (list_truncated or list_unscanned):
+                return []
+            return [
+                f"source.list returned {len(files)} file(s) with {list_unscanned} eligible file(s) not listed; "
+                "unlisted files were not scanned"
+            ]
 
         if not candidates:
-            _record_coverage(
-                ctx,
-                ctx.source_asset,
-                "source_review",
-                "skipped",
-                note="no code-like files returned by source.list",
-            )
+            reasons = _list_reason()
+            counts = {
+                "discovered": list_discovered,
+                "eligible": list_eligible,
+                "listed": len(files),
+                "selected": 0,
+                "scanned": 0,
+                "unscanned": list_unscanned,
+                "truncated": bool(list_truncated or list_unscanned or reasons),
+                "skipped": {
+                    "non_code": non_code,
+                    "max_files_cap": 0,
+                    "binary": 0,
+                    "over_size_cap": 0,
+                    "failed": 0,
+                    "source_list_cap": list_cap,
+                    "source_list_skipped": list_unscanned,
+                },
+            }
+            _record_accounting(ctx, "code.scan", counts, reasons, bool(reasons))
+            if reasons:
+                _record_coverage(
+                    ctx,
+                    ctx.source_asset,
+                    "source_review",
+                    "blocked",
+                    note="no code-like files selected; " + "; ".join(reasons),
+                )
+            else:
+                _record_coverage(
+                    ctx,
+                    ctx.source_asset,
+                    "source_review",
+                    "skipped",
+                    note="no code-like files returned by source.list",
+                )
             _guard(ctx, result)
             return result
 
         scanned_evidence: list[str] = []
         failures: list[str] = []
+        full_scanned = 0
+        binary_files = 0
+        oversize_files = 0
         for path in candidates:
             exec_res, action = _perform(ctx, "code.scan", {"asset": ctx.source_asset, "path": path}, result)
             if result["terminated"]:
@@ -557,7 +710,14 @@ class CodeAuditorAgent:
                 continue
             if exec_res.evidence_id:
                 scanned_evidence.append(exec_res.evidence_id)
-            for hit in exec_res.output.get("findings") or []:
+            output = exec_res.output if isinstance(exec_res.output, dict) else {}
+            if output.get("binary"):
+                binary_files += 1
+            elif output.get("truncated"):
+                oversize_files += 1
+            else:
+                full_scanned += 1
+            for hit in output.get("findings") or []:
                 if not isinstance(hit, dict):
                     continue
                 location = {
@@ -590,6 +750,44 @@ class CodeAuditorAgent:
                 if finding.finding_id not in findings_list:
                     findings_list.append(finding.finding_id)
 
+        reasons = _list_reason()
+        if max_files_skipped:
+            reasons.append(
+                f"agent max_files cap ({limit}) skipped {max_files_skipped} of {len(candidates) + max_files_skipped} code-like file(s)"
+            )
+        if oversize_files:
+            reasons.append(
+                f"{oversize_files} file(s) exceeded {MAX_SOURCE_FILE_BYTES} bytes; only the first {MAX_SOURCE_FILE_BYTES} bytes were scanned"
+            )
+        if binary_files:
+            reasons.append(f"{binary_files} binary file(s) could not be rule-scanned")
+        if failures:
+            reasons.append(f"{len(failures)} file(s) failed to scan")
+        truncated = bool(
+            list_truncated or list_unscanned or list_reasons or max_files_skipped or oversize_files
+        )
+        incomplete_scan = truncated or binary_files > 0 or bool(failures)
+        unscanned = max_files_skipped + binary_files + oversize_files + len(failures) + list_unscanned
+        counts = {
+            "discovered": list_discovered,
+            "eligible": list_eligible,
+            "listed": len(files),
+            "selected": len(candidates),
+            "scanned": full_scanned,
+            "unscanned": unscanned,
+            "truncated": truncated,
+            "skipped": {
+                "non_code": non_code,
+                "max_files_cap": max_files_skipped,
+                "binary": binary_files,
+                "over_size_cap": oversize_files,
+                "failed": len(failures),
+                "source_list_cap": list_cap,
+                "source_list_skipped": list_unscanned,
+            },
+        }
+        _record_accounting(ctx, "code.scan", counts, reasons, incomplete_scan)
+
         if not result["terminated"]:
             _guard(ctx, result)
 
@@ -597,14 +795,23 @@ class CodeAuditorAgent:
             note = f"supervisor terminated scan: {result['termination_reason']}"
             if failures:
                 note += f"; failures: {'; '.join(failures[:3])}"
+            if reasons:
+                note += "; " + "; ".join(reasons)
             _record_coverage(ctx, ctx.source_asset, "source_review", "blocked", note=note, evidence_refs=scanned_evidence[:10])
-        elif failures:
+        elif failures or incomplete_scan:
+            note_parts: list[str] = []
+            if failures:
+                note_parts.append(
+                    f"partial scan: {len(scanned_evidence)}/{len(candidates)} files scanned; failures: {'; '.join(failures[:3])}"
+                )
+            if reasons:
+                note_parts.append("truncated scan: " + "; ".join(reasons))
             _record_coverage(
                 ctx,
                 ctx.source_asset,
                 "source_review",
                 "blocked",
-                note=f"partial scan: {len(scanned_evidence)}/{len(candidates)} files scanned; failures: {'; '.join(failures[:3])}",
+                note="; ".join(note_parts),
                 evidence_refs=scanned_evidence[:10],
             )
         elif scanned_evidence:

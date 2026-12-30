@@ -17,6 +17,7 @@ import os
 import platform
 import shutil
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -32,7 +33,12 @@ from aegis.agents import (
     WebTesterAgent,
 )
 from aegis.broker import ActionBroker
-from aegis.coverage import CoverageLedger
+from aegis.coverage import (
+    CoverageLedger,
+    record_scan_accounting,
+    scan_accounting,
+    truncation_reasons,
+)
 from aegis.egress import EgressGuard
 from aegis.evidence import EvidenceStore
 from aegis.findings import FindingService
@@ -246,33 +252,90 @@ def _write_atomic(path: Path, data: str | bytes, mode: int = 0o600) -> None:
     os.replace(tmp, path)
 
 
-def _source_digest(root: Path, max_files: int = 500, max_bytes: int = 20_000_000) -> str:
-    """Stable digest of the mounted source tree (paths + file content hashes)."""
+SOURCE_DIGEST_MAX_WALK_ENTRIES = 50_000
+SOURCE_DIGEST_MAX_WALK_SECONDS = 10.0
+
+
+def _source_digest_with_details(
+    root: Path | None,
+    max_files: int = 500,
+    max_bytes: int = 20_000_000,
+    max_walk_entries: int = SOURCE_DIGEST_MAX_WALK_ENTRIES,
+    max_walk_seconds: float = SOURCE_DIGEST_MAX_WALK_SECONDS,
+) -> tuple[str, dict]:
+    """Stable digest of the mounted source tree plus visible cap accounting.
+
+    The digest value is unchanged for any tree.  The returned details record
+    files that were skipped because of size, total-byte, unreadable, file-count
+    or walk-budget caps so a truncated digest cannot look complete.  The walk
+    is bounded so a huge or slow tree cannot stall the runner.
+    """
+    details: dict = {
+        "discovered": 0,
+        "hashed": 0,
+        "unscanned": 0,
+        "truncated": False,
+        "walk_budget_hit": False,
+        "skipped": {
+            "over_file_size_cap": 0,
+            "over_total_byte_cap": 0,
+            "max_files_cap": 0,
+            "unreadable": 0,
+            "walk_budget": 0,
+        },
+    }
     if root is None or not root.is_dir():
-        return ""
+        return "", details
     entries: list[str] = []
     total = 0
+    visited = 0
+    skipped = details["skipped"]
+    deadline = time.monotonic() + max_walk_seconds if max_walk_seconds and max_walk_seconds > 0 else None
     for current, dirs, files in os.walk(root, followlinks=False):
+        visited += len(dirs) + len(files)
+        if visited > max_walk_entries or (deadline is not None and time.monotonic() > deadline):
+            # Remaining entries/directories were not walked.
+            skipped["walk_budget"] += 1
+            details["walk_budget_hit"] = True
+            break
         dirs[:] = sorted(d for d in dirs if d not in CODE_DIR_EXCLUDES and not (Path(current) / d).is_symlink())
         for name in sorted(files):
             file_path = Path(current) / name
             if file_path.is_symlink() or not file_path.is_file():
                 continue
+            details["discovered"] += 1
             try:
                 size = file_path.stat().st_size
-                if size > 1_000_000 or total + size > max_bytes:
-                    continue
+            except OSError:
+                skipped["unreadable"] += 1
+                continue
+            if size > 1_000_000:
+                skipped["over_file_size_cap"] += 1
+                continue
+            if total + size > max_bytes:
+                skipped["over_total_byte_cap"] += 1
+                continue
+            if len(entries) >= max_files:
+                skipped["max_files_cap"] += 1
+                continue
+            try:
                 data = file_path.read_bytes()
             except OSError:
+                skipped["unreadable"] += 1
                 continue
             total += size
             rel = file_path.relative_to(root).as_posix()
             entries.append(f"{rel}:{sha256_hex(data)}")
-            if len(entries) >= max_files:
-                break
-        if len(entries) >= max_files:
-            break
-    return sha256_prefixed(canonical_json(entries))
+    details["hashed"] = len(entries)
+    details["unscanned"] = sum(int(value) for value in skipped.values())
+    details["truncated"] = details["unscanned"] > 0
+    return sha256_prefixed(canonical_json(entries)), details
+
+
+def _source_digest(root: Path, max_files: int = 500, max_bytes: int = 20_000_000) -> str:
+    """Stable digest of the mounted source tree (paths + file content hashes)."""
+    digest, _details = _source_digest_with_details(root, max_files=max_files, max_bytes=max_bytes)
+    return digest
 
 
 # ---------------------------------------------------------------------------
@@ -516,6 +579,13 @@ def _write_outputs(
     coverage = ledger.summary(engagement_id, tenant_id=tenant_id)
     roe_h = roe_hash(roe)
 
+    accounting_docs = scan_accounting(store, engagement_id, tenant_id=tenant_id, run_id=run_id)
+    accounting_reasons = truncation_reasons(accounting_docs)
+    incomplete_all = list(incomplete_reasons)
+    for reason in accounting_reasons:
+        if reason not in incomplete_all:
+            incomplete_all.append(reason)
+
     manifest: dict = {
         "schema_version": "1.0",
         "run_id": run_id,
@@ -538,7 +608,9 @@ def _write_outputs(
         "expected_coverage": {asset: list(dirs) for asset, dirs in expected_coverage.items()},
         "coverage": coverage,
         "coverage_unaccounted": unaccounted,
-        "incomplete_reasons": list(incomplete_reasons),
+        "coverage_accounting": accounting_docs,
+        "truncation_reasons": accounting_reasons,
+        "incomplete_reasons": incomplete_all,
         "denied_actions": list(denied_actions),
         "pending_approvals": list(pending_approvals),
         "limitations": list(LIMITATIONS),
@@ -555,13 +627,17 @@ def _write_outputs(
             baseline=baseline,
         )
         findings_doc = build_findings_json(
-            kept_findings, engagement_id=engagement_id, run_id=run_id, carried_over=carried
+            kept_findings, engagement_id=engagement_id, run_id=run_id, carried_over=carried,
+            incomplete_reasons=incomplete_all, coverage_accounting=accounting_docs, exit_code=exit_code,
         )
         findings_doc["baseline_suppressed"] = [
             {"finding_id": f.finding_id, "dedup_key": f.dedup_key, "status": f.status}
             for f in suppressed_findings
         ]
-        sarif_doc = build_sarif(run_findings, tool_version=__version__, run_id=run_id, baseline=baseline)
+        sarif_doc = build_sarif(
+            run_findings, tool_version=__version__, run_id=run_id, baseline=baseline,
+            incomplete_reasons=incomplete_all, coverage_accounting=accounting_docs, exit_code=exit_code,
+        )
         _write_atomic(stage_dir / "report.md", report_md)
         _write_atomic(stage_dir / "findings.json", json.dumps(findings_doc, indent=2, ensure_ascii=False) + "\n")
         _write_atomic(stage_dir / "findings.sarif", json.dumps(sarif_doc, indent=2, ensure_ascii=False) + "\n")
@@ -813,6 +889,8 @@ def run_scan(
             "expected_coverage": {},
             "coverage": {},
             "coverage_unaccounted": [],
+            "coverage_accounting": [],
+            "truncation_reasons": [],
             "incomplete_reasons": [],
             "denied_actions": [],
             "pending_approvals": [],
@@ -872,10 +950,15 @@ def run_scan(
                          exit_code=EXIT_INVALID, error="NOTHING_TO_TEST: provide source_asset and/or target_url")
 
     # ---- environment + resume checks ---------------------------------------
+    digest_info: dict = {}
+    if source_asset and source_root:
+        source_digest_value, digest_info = _source_digest_with_details(Path(source_root))
+    else:
+        source_digest_value = ""
     environment = {
         "asset": source_asset,
         "target_url": canonical_target,
-        "source_digest": _source_digest(Path(source_root)) if source_asset and source_root else "",
+        "source_digest": source_digest_value,
         "tool_versions": {m.name: m.version for m in registry.manifests()},
     }
     environment_digest = sha256_prefixed(canonical_json(environment))
@@ -1025,6 +1108,28 @@ def run_scan(
         denied_actions: dict[str, dict] = {}
         pending_approvals: dict[str, dict] = {}
         incomplete_reasons: list[str] = []
+        if source_asset and digest_info.get("truncated"):
+            skipped_digest = digest_info.get("skipped") or {}
+            detail = ", ".join(f"{key}={value}" for key, value in sorted(skipped_digest.items()) if value)
+            digest_reason = (
+                f"source tree digest cap reached ({digest_info.get('hashed', 0)} files hashed, "
+                f"{digest_info.get('unscanned', 0)} skipped: {detail or 'see details'})"
+            )
+            try:
+                record_scan_accounting(
+                    store,
+                    engagement_id=roe.engagement_id,
+                    tenant_id=tenant,
+                    run_id=chosen_run_id,
+                    asset=source_asset,
+                    engine="source_digest",
+                    counts=digest_info,
+                    reasons=[digest_reason],
+                    incomplete=True,
+                )
+            except Exception:
+                if digest_reason not in incomplete_reasons:
+                    incomplete_reasons.append(digest_reason)
         tools_info = [{"name": m.name, "version": m.version, "risk_tier": m.risk_tier} for m in registry.manifests()]
         parameters = {"source_asset": source_asset, "target_url": canonical_target, "fail_on": fail_on}
 
@@ -1178,6 +1283,10 @@ def run_scan(
                     pass
 
         # ---- coverage completeness + incomplete reasons --------------------
+        accounting_docs = scan_accounting(store, roe.engagement_id, tenant_id=tenant, run_id=chosen_run_id)
+        for reason in truncation_reasons(accounting_docs):
+            if reason not in incomplete_reasons:
+                incomplete_reasons.append(reason)
         if pending_approvals:
             incomplete_reasons.append(
                 f"pending approvals: {len(pending_approvals)} action(s) require approval before execution"

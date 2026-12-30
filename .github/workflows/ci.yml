@@ -29,6 +29,8 @@ jobs:
             || echo "user namespaces are not adjustable here; sandbox tests will skip"
       - name: Run Python test suite
         run: python3 -m unittest discover -s tests -t .
+      - name: Run deterministic evaluation smoke
+        run: python3 benchmarks/run_benchmark.py --out /tmp/aegis-benchmark.json
 
   postgres:
     name: PostgreSQL tests

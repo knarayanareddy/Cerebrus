@@ -23,6 +23,8 @@
     "expected_coverage",
     "coverage",
     "coverage_unaccounted",
+    "coverage_accounting",
+    "truncation_reasons",
     "incomplete_reasons",
     "denied_actions",
     "pending_approvals",
@@ -249,6 +251,108 @@
             "type": "string"
           }
         }
+      }
+    },
+    "coverage_accounting": {
+      "type": "array",
+      "description": "Per-asset, per-engine file/rule scan accounting; caps and truncation are listed here.",
+      "items": {
+        "type": "object",
+        "required": [
+          "run_id",
+          "engagement_id",
+          "tenant_id",
+          "asset",
+          "engines",
+          "incomplete",
+          "reasons"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "engagement_id": {
+            "type": "string"
+          },
+          "tenant_id": {
+            "type": "string"
+          },
+          "asset": {
+            "type": "string"
+          },
+          "engines": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "required": [
+                "incomplete",
+                "reasons"
+              ],
+              "properties": {
+                "incomplete": {
+                  "type": "boolean"
+                },
+                "truncated": {
+                  "type": "boolean"
+                },
+                "discovered": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "selected": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "scanned": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "unscanned": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "hashed": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "skipped": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "reasons": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          "incomplete": {
+            "type": "boolean"
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "truncation_reasons": {
+      "type": "array",
+      "items": {
+        "type": "string"
       }
     },
     "incomplete_reasons": {

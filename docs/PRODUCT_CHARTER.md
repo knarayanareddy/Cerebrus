@@ -6,12 +6,23 @@ this release is `docs/ARCHITECTURE_V1.md` on top of `docs/ARCHITECTURE_MVP.md` a
 
 ## 1. Product statement
 
-Cerebrus is an open-source, self-hosted red-team tool for **authorized** testing of
-applications, APIs and source repositories. It combines patterns from Decepticon, PentAGI,
-ARTEX and Strix: a signed Rules of Engagement (RoE), one deterministic admission gate,
-hash-bound evidence, independent verification of findings, a constrained fix-and-retest loop,
-and portable reports (SARIF, JSON, Markdown), with an optional Go/PostgreSQL/React control
-plane.
+Cerebrus is an open-source, self-hosted, **evidence-first authorized assessment
+platform** for testing applications, APIs and source repositories that you own or have
+explicit written authorization to assess. It is inspired by patterns from Decepticon,
+PentAGI, ARTEX and Strix: a signed Rules of Engagement (RoE), one deterministic admission
+gate, hash-bound evidence, independent verification of findings, a constrained fix-and-retest
+loop, and portable reports (SARIF, JSON, Markdown), with an optional Go/PostgreSQL/React
+control plane.
+
+The default v1.0 scanner is deterministic: a fixed four-role sequence, nine line-oriented
+regex rules, passive HTTP observation, one bounded active reflection probe, and proof on
+one SHA-256-pinned lab fixture. LLM specialists, the memory/graph adapters, the control
+plane, and the console are optional layers, not the default scan loop. v1.0 does **not**
+run autonomous LLM attack loops, ships **no browser driver**, has **no MITM traffic
+recorder**, and has **no general dynamic proof** outside the pinned lab. It is not
+production ready and does not claim parity with the four references. The ordered v2 plan
+is `docs/ROADMAP_V2.md`; the pinned baselines and capability matrix are in
+`docs/UPSTREAM_MAPPING.md`.
 
 **Use this tool only on systems you own or have explicit written authorization to assess.**
 It is not an "autonomous hacking agent". It does not attack arbitrary internet targets.
@@ -99,7 +110,7 @@ It is not an "autonomous hacking agent". It does not attack arbitrary internet t
 
 | Gate | Brief meaning | v1.0 status |
 |---|---|---|
-| G0 | Charter, threat model, licence route, pinned sources | Partial: documents updated for v1.0 and third-party notices added; upstream commits remain UNPINNED (no upstream code imported); legal review still required before a public release. |
+| G0 | Charter, threat model, licence route, pinned sources | Partial: documents updated for v1.0 and third-party notices added; upstream snapshots are pinned by commit SHA in `docs/pinned-sources.lock` (observed 2026-12-29; no upstream code imported); the product wording is now "evidence-first authorized assessment platform"; legal review and packaged releases are still required before a public release. |
 | G1 | Architecture spine and canonical contracts | Partial/met: Python core contracts, OpenAPI 3.1, JSON Schemas, ADRs 0001–0013; still no protobuf. |
 | G2 | Signed RoE and deterministic admission control | Met in-process for the shipped CLI/API path: Ed25519/HMAC, deterministic gate, signed approvals, tenant binding, atomic consumption on PostgreSQL. No external IdP/MFA. |
 | G3 | Ephemeral sandbox and tool broker | Partial: OS namespace sandbox for R2/R3 tools and remediation tests, fail-closed; no seccomp/AppArmor, no separate network sidecar, no container-per-run orchestrator; R0/R1 in-process. |
@@ -109,7 +120,7 @@ It is not an "autonomous hacking agent". It does not attack arbitrary internet t
 | G7 | Independent validation and proof strength | Partial/met for lab: independent Verifier, proof levels up to REPRODUCED, explicit R3 two-action lab proof for IMPACT_DEMONSTRATED; no real-data impact demo. |
 | G8 | Remediation, PRs and retest | Implemented for the supported deterministic rules: constrained patch, regression test, draft PR, clean retest with explicit comparison and fresh evidence. Not general-purpose autofix; unsupported rules are rejected honestly. |
 | G9 | Developer platform, CI and integrations | Partial: SARIF + baseline, JSON, exit codes, headless CLI, MCP adapters, signed skill packs, watch mode; no issue-tracker/chat webhooks. |
-| G10 | Evaluation, adversarial hardening, observability | Partial: 700+ tests, sandbox probes, review loop, OTLP exporter (Python) and Prometheus metrics (Go), dashboards/alerts config; no benchmark corpus or chaos harness. |
+| G10 | Evaluation, adversarial hardening, observability | Partial: 700+ tests, sandbox probes, review loop, a deterministic smoke evaluation contract (`docs/EVALUATION.md`, `benchmarks/`), OTLP exporter (Python) and Prometheus metrics (Go), dashboards/alerts config; no public benchmark corpus, comparative results, or chaos harness yet. |
 | G11 | Staged rollout and continuous assurance | Not started: deployable manifests exist and are structurally validated, but no rollout tier, incident runbook or backup/restore drill has been run. |
 
 ## 7. Known limitations of v1.0

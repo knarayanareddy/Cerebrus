@@ -1,15 +1,27 @@
 # pinned-sources.lock
 # AEGIS / Cerebrus v1.0 — upstream sources reviewed
-# Reviewed on: 2026-12-28
+# Reviewed on: 2026-12-28 (v0.1/v1.0 design notes)
+# SHAs observed on: 2026-12-29T23:17:26Z (UTC; all four re-observed together)
 # Route: clean-room; patterns and public documentation only. No code imported.
-# IMPORTANT: commit SHAs were NOT resolved while writing v0.1/v1.0. Resolve and replace
-# every UNPINNED entry before any code, prompt, or skill text is copied.
+# Pinning method: `git ls-remote <url>.git HEAD refs/heads/main` from this workspace.
+# These SHAs pin the upstream snapshots compared in docs/UPSTREAM_MAPPING.md. They are
+# not a claim that the full upstream tree at that commit was reviewed; the paths listed
+# in `reviewed` are the documents used. Any future code, prompt, or skill copy must
+# resolve and record the exact commit and licence in docs/PROVENANCE.md.
+# Snapshot rule: the default branch is a moving ref. The SHAs below are a snapshot of
+# the observed default branch, not a claim that the branch never moves. Re-check for
+# drift with `python3 scripts/check_pin_drift.py` (reports differences; never rewrites
+# this file). ARTEX's default branch moved several times on 2026-12-29; earlier
+# observations were replaced by the snapshot below.
 
 [[source]]
 name = "Decepticon"
 url = "https://github.com/BitterSecurity/Decepticon"
 license = "Apache-2.0"
-commit = "UNPINNED — must resolve before any code import"
+commit = "4a2fe170dc0569b2229fe95cee30b06531297c57"
+branch = "main"
+observed = "2026-12-29T23:17:26Z"
+method = "git ls-remote HEAD refs/heads/main (both returned this SHA)"
 reviewed = ["README", "docs/architecture.md", "docs/agents.md", "docs/models.md", "docs/setup-guide.md"]
 use = "patterns only: OPPLAN, fresh-context specialists, tiered model routing, persistent terminals (deferred)"
 
@@ -17,7 +29,10 @@ use = "patterns only: OPPLAN, fresh-context specialists, tiered model routing, p
 name = "PentAGI"
 url = "https://github.com/vxcontrol/pentagi"
 license = "MIT + separate EULA (EULA.md reviewed and not relied on)"
-commit = "UNPINNED — must resolve before any code import"
+commit = "bfe9bf15a5748c71d265cad6c1ef8eab293ce98b"
+branch = "main"
+observed = "2026-12-29T23:17:26Z"
+method = "git ls-remote HEAD refs/heads/main (both returned this SHA; refs/remotes/origin/HEAD also reported 0b8d114f7badc214aa36b0f4eba1cfcdd24bf9c3, not pinned here)"
 reviewed = ["README.md", "backend/docs/flow_execution.md", "backend/docs/docker.md", "EULA.md"]
 use = "patterns only: durable workers, mentor/reflector supervision, provider abstraction, observability"
 
@@ -25,7 +40,10 @@ use = "patterns only: durable workers, mentor/reflector supervision, provider ab
 name = "ARTEX"
 url = "https://github.com/BaaRai/ARTEX"
 license = "AGPL-3.0"
-commit = "UNPINNED — must resolve before any code import"
+commit = "8afbb505330a84359592dc36db253a7f0a88dfcf"
+branch = "main"
+observed = "2026-12-29T23:17:26Z"
+method = "git ls-remote HEAD refs/heads/main (both returned this SHA)"
 reviewed = ["README.md", "docs/ARCHITECTURE.md", "docs/SANDBOX.md"]
 use = "clean-room semantics only: admission gate, scoped egress, evidence bundles, finding lifecycle, coverage ledger. No AGPL code copied."
 
@@ -33,9 +51,14 @@ use = "clean-room semantics only: admission gate, scoped egress, evidence bundle
 name = "Strix"
 url = "https://github.com/usestrix/strix"
 license = "Apache-2.0"
-commit = "UNPINNED — must resolve before any code import"
+commit = "0477eb6ddb73f99919953f5784063da18a910fef"
+branch = "main"
+observed = "2026-12-29T23:17:26Z"
+method = "git ls-remote HEAD refs/heads/main (both returned this SHA)"
 reviewed = ["README.md", "AGENTS.md", "docs/llm-providers/overview.mdx", "docs/llm-providers/local.mdx"]
 use = "patterns only: CLI developer loop, SARIF/JSON outputs, headless exit codes, loopback viewer, agent-tree UX (deferred)"
 
 # Rule: any new upstream file that is read or copied must be added here with a
 # resolved commit SHA, its licence, and the date it was reviewed.
+# A pinned SHA is a reference snapshot, not a licence to copy code. ARTEX is AGPL-3.0;
+# keep it semantics-only unless a deliberate licence decision changes that.

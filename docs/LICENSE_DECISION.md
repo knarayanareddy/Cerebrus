@@ -45,8 +45,9 @@ obligations with counsel before distributing worker images.
 ## Provenance rules
 
 1. Every module lists its inspiration in `docs/PROVENANCE.md`.
-2. Upstream commits that were reviewed must be pinned in `docs/pinned-sources.lock`. They
-   remain UNPINNED because no upstream code was imported; resolve them before any code import.
+2. Upstream commits that were reviewed are pinned in `docs/pinned-sources.lock`. They are
+   reference snapshots, not code reuse; no upstream code was imported. Resolve and record
+   any new commit before copying code.
 3. If future work copies code or text from an Apache-2.0 or MIT project, add the file to
    `docs/PROVENANCE.md` with the source URL, commit SHA, licence, and modifications, and add
    the required attribution.

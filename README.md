@@ -1,24 +1,20 @@
 # Cerebrus — AEGIS v1.0
 
-**Authorized, evidence-first red-team tool.** v1.0 extends the v0.1 core with remediation, an OS sandbox, R2/R3 validation, a Go/PostgreSQL control plane, and a React console.
+**Evidence-first authorized assessment platform.** v1.0 extends the v0.1 core with a constrained fix-and-retest loop, an OS sandbox, R2/R3 lab validation, a Go/PostgreSQL control plane, and a React console. It is inspired by patterns from Decepticon, PentAGI, ARTEX and Strix. It is **not** a drop-in replacement for them, is **not** production ready, and does **not** claim to be better than all four. Pinned baselines and the capability matrix are in [docs/UPSTREAM_MAPPING.md](docs/UPSTREAM_MAPPING.md).
 
 > Use only on systems you own or have explicit written authorization to assess. Built for local labs and loopback targets. Do not point it at third-party systems.
 
-## What this is
+## What this is (three layers, kept separate)
 
-Cerebrus implements patterns from four open-source red-team projects — Decepticon, PentAGI, ARTEX and Strix — as one small, auditable platform. See [docs/UPSTREAM_MAPPING.md](docs/UPSTREAM_MAPPING.md) for what is adopted, partial, deferred or rejected. It does not replace any of them.
+**(a) Default deterministic scanner — runs today, no LLM.** Signed scope (RoE) with **Ed25519** (default for new keys) or HMAC-SHA256, deterministic admission gate, and signed single-use approvals. A fixed four-role sequence (`recon`, `code_audit`, `web_test`, `verify`) runs R0/R1 tools (`source.list`, `source.read`, `code.scan` with nine line regexes, passive `http.observe` with GET/HEAD), R2 `http.active_probe` and sandbox terminal/Python sessions, and R3 `proof.lab_demo` in an **OS namespace sandbox**. It includes a finding lifecycle, reports (SARIF, JSON, Markdown), constrained deterministic remediation for four rules, and a clean-retest loop with `FIX_READY` → `RETEST_REQUIRED` → `FIXED`. `IMPACT_DEMONSTRATED` is produced only by the explicit two-action R3 lab proof with two signed strong approvals, for the pinned lab fixture only. Host scope only; **no port scope**.
 
-v1.0 is the v0.1 core plus the v1.0 extension described in [docs/ARCHITECTURE_V1.md](docs/ARCHITECTURE_V1.md):
+**(b) Optional adapters — present, not on the default scan path.** LLM gateway and untrusted specialists (`plan --llm`, `triage --llm`; OpenAI-compatible, Anthropic, Ollama; tested against loopback fakes, no live provider tested here), advisory memory (`aegis memory add/search`; SQLite or optional pgvector, 64-dim hashed bag-of-words), graph export and optional Neo4j sync (fake-tested), `browser.session` (needs an external `BROWSER_DRIVER`; none is shipped, so it returns `BROWSER_UNAVAILABLE`), the **Go control plane** with **PostgreSQL 16 + pgvector**, REST/SSE, read-only GraphQL, job queue and Python worker, the **React console**, **MCP** server/client adapters, signed **skill packs**, **SARIF baseline suppression**, **watch mode**, **multi-user auth/RBAC**, opt-in **evidence encryption at rest**, **CLI pause/cancel**, and OTLP telemetry export. Docker/Compose/Kubernetes manifests are structurally validated only.
 
-- signed scope (RoE) with **Ed25519** (default for new keys) or HMAC-SHA256, deterministic admission gate, and signed single-use approvals;
-- R0/R1 tools in-process, **R2 active tools and R3 lab proof tools** in an **OS namespace sandbox**;
-- **Phase 08 remediation**: constrained deterministic patches, a generated regression test, local or GitHub **draft** pull requests (never merged or deployed), and a clean-retest loop with `FIX_READY` → `RETEST_REQUIRED` → `FIXED`;
-- **optional LLM specialists** and tiered provider routing (OpenAI-compatible, Anthropic, Ollama), with the signed RoE data policy enforced;
-- **semantic memory** (SQLite fallback, optional pgvector) and a graph adapter (JSON export, optional Neo4j sync);
-- **Go control plane**, **PostgreSQL 16 + pgvector**, transactional outbox, REST/SSE, read-only GraphQL, **React console**, job queue and Python worker;
-- **MCP** server/client adapters, signed **skill packs**, **SARIF baseline suppression**, **watch mode**, **multi-user auth/RBAC**, opt-in **evidence encryption at rest**, **CLI pause/cancel**, and OTLP telemetry export.
+**(c) Roadmap — not built.** An autonomous LLM planner–worker loop, a recording MITM proxy and shipped Playwright driver, persistent PTY/tmux sessions, real security tools (Nuclei, sqlmap, Semgrep, nmap), general dynamic proof beyond the lab fixture, real semantic embeddings and an active dual graph, native constant-time crypto, seccomp/container isolation, job fencing, port scope, public benchmarks, and signed releases. See [docs/ROADMAP_V2.md](docs/ROADMAP_V2.md) and [docs/EXPERTS_V2.md](docs/EXPERTS_V2.md).
 
-Deterministic built-in agents still need **no LLM**. The tool still does not run autonomous exploitation, persistence, credential dumping, destructive actions or real-data exfiltration. Proof above `REPRODUCED` (`IMPACT_DEMONSTRATED`) is produced only by the explicit two-action R3 lab proof with two signed strong approvals. Host scope only; **no port scope**.
+**What v1.0 does not do.** It does not run autonomous LLM attack loops. It has no shipped browser driver, no MITM traffic recorder, and no general dynamic proof. It does not run persistence, C2, lateral movement, credential dumping, destructive actions, or real-data exfiltration; those stay rejected by [docs/PRODUCT_CHARTER.md](docs/PRODUCT_CHARTER.md).
+
+v1.0 is the v0.1 core plus the v1.0 extension described in [docs/ARCHITECTURE_V1.md](docs/ARCHITECTURE_V1.md).
 
 ## Verification status (read this first)
 
@@ -26,7 +22,7 @@ Tested in this VM on 2026-12-29 (Linux, no Docker daemon, no Kubernetes cluster,
 
 | Area | Status |
 |---|---|
-| Python core, CLI, runner, policy, evidence, findings, remediation, retest, proof, MCP, skills, baseline, watch, telemetry | Tested: 702 Python tests OK (8 PostgreSQL-only tests skipped without the test venv) |
+| Python core, CLI, runner, policy, evidence, findings, remediation, retest, proof, MCP, skills, baseline, watch, telemetry | Tested: 750 Python tests OK (9 skipped: PostgreSQL-only tests without the test venv and the console build check without `console/dist`; count includes Wave 1 and fix-round tests) |
 | PostgreSQL store, outbox, pgvector memory, atomic approvals, job leases | Tested against real PostgreSQL 16.2 + pgvector 0.6.2 via `pgserver`: 43 tests OK |
 | OS sandbox (`unshare` user/mount/PID/net/IPC/UTS namespaces) | Tested on this VM: host files hidden, no host network, read-only work copy, timeout/cleanup |
 | Go control plane (auth/RBAC, REST, SSE, GraphQL, jobs, static console) | `go test ./...`, `go vet`, `go build` OK; full-stack smoke against real PostgreSQL OK |
@@ -37,6 +33,8 @@ Tested in this VM on 2026-12-29 (Linux, no Docker daemon, no Kubernetes cluster,
 | Docker images, Docker Compose, Kubernetes manifests | Validated structurally only (24 tests); **never built or deployed here** |
 | Evidence encryption at rest | Implemented and tested; **opt-in** (`--encrypt-evidence`), not the default |
 | Browser sessions | Tool exists but returns `BROWSER_UNAVAILABLE` unless `BROWSER_DRIVER` is configured; **no browser driver is shipped** |
+
+Evaluation contract and contract smoke check: `python3 benchmarks/run_benchmark.py --out /tmp/aegis-benchmark.json` validates the result schema and evidence for the local lab fixture only; see [docs/EVALUATION.md](docs/EVALUATION.md). It is a contract smoke test, not an effectiveness benchmark. No public benchmark results, comparative runs, or XBOW scores exist yet.
 
 ## Quickstart 1 — lab scan, encrypted evidence, viewer
 
@@ -206,7 +204,7 @@ New command exit notes (also in each command's `--help`): `remediate` returns `0
 
 ## Exit codes (scan)
 
-Precedence when several apply: `1 > 3 > 4 > 7 > 6 > 2 > 0`.
+Precedence when several apply: `1 > 3 > 4 > 7 > 6 > 2 > 0`. Incomplete (`6`) takes precedence over findings (`2`): a run with findings and any cap/truncation or unaccounted coverage exits `6`, not `2`.
 
 | Code | Meaning |
 |---|---|
@@ -216,17 +214,17 @@ Precedence when several apply: `1 > 3 > 4 > 7 > 6 > 2 > 0`.
 | `3` | Policy denial: bad/tampered/revoked/unapproved RoE, outside window, out-of-scope target, changed RoE revision on resume |
 | `4` | Cancelled by the operator (`RunControl` API or `aegis cancel`); a cancelled run cannot resume |
 | `5` | Invalid input (bad arguments, missing files, bad `--fail-on`, missing source root, bad signed baseline) |
-| `6` | Incomplete: blocked/unaccounted coverage, blocked objective, supervisor termination, or pending approvals |
+| `6` | Incomplete: blocked/unaccounted coverage, blocked objective, supervisor termination, pending approvals, or any scan cap/truncation — source-list cap (200 entries / depth 12), agent `max_files` cap (50), source-digest cap (500 files / 20 MB), source-list/digest walk budget, skipped symlinks/oversized/unreadable/binary files, or remediation `SOURCE_TREE_TRUNCATED` |
 | `7` | Paused by the operator (`RunControl` API or `aegis pause`); resume with the same `--run-id`/`--out` and `aegis resume` |
 
 Pause/cancel markers are `<out>/.control.json` (or `--control-file`), written atomically with mode `0600`. A missing or corrupt marker means `run`.
 
 ## Outputs in a run directory
 
-- `run-manifest.json` — run metadata: RoE revision/hash, status, exit code, tool versions, budget, counts, expected/actual coverage, unaccounted coverage, incomplete reasons, denied actions, pending approvals, limitations, optional `baseline` and `encryption` fields.
-- `findings.json` — this run's findings and status; earlier findings under `carried_over` are counted separately. Baselined findings are listed separately.
-- `findings.sarif` — SARIF 2.1.0 with this run's confirmed findings; baselined results carry `suppressions` matched only by `partialFingerprints.aegisDedupKey`.
-- `report.md` — human report with escaping for untrusted text and a separate baselined/carried-over/unverified listing.
+- `run-manifest.json` — run metadata: RoE revision/hash, status, exit code, tool versions, budget, counts, expected/actual coverage, unaccounted coverage, incomplete reasons, denied actions, pending approvals, limitations, optional `baseline` and `encryption` fields, plus `coverage_accounting` (per-engine counts, skipped reasons, `incomplete`) and `truncation_reasons`.
+- `findings.json` — this run's findings and status; earlier findings under `carried_over` are counted separately. Baselined findings are listed separately. Also carries `exit_code`, `incomplete`, `incomplete_reasons`, and `coverage_accounting`; an incomplete run must not be read as clean even with an empty findings list.
+- `findings.sarif` — SARIF 2.1.0 with this run's confirmed findings; baselined results carry `suppressions` matched only by `partialFingerprints.aegisDedupKey`. Adds `runs[0].properties` (`aegisIncomplete`, `aegisIncompleteReasons`, `aegisTruncatedEngines`) and `runs[0].invocations` (`executionSuccessful: false`, `exitCode`).
+- `report.md` — human report with escaping for untrusted text, a file/rule coverage accounting table, truncation or cap reasons, and a separate baselined/carried-over/unverified listing.
 - `evidence-bundle/` — raw/redacted artifacts, metadata, and a signed manifest (HMAC or Ed25519; encrypted artifacts stay ciphertext). Verify with `evidence verify`.
 - `aegis.db` — SQLite store (unless `--store`, `--store-dsn` or the worker's PostgreSQL is used). Evidence defaults to `<out>/evidence-store` even with PostgreSQL; the worker uses one shared `<out-root>/evidence-store` via `evidence_root`.
 - `evidence-store/` — content-addressed evidence. Raw files may contain secrets; use redacted copies. With `--encrypt-evidence`, files are ChaCha20-Poly1305 ciphertext (`AEGIS1` magic) under a key derived from the operator key; metadata is not encrypted.

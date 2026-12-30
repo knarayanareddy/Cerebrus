@@ -152,12 +152,15 @@ def build_findings_json(
     run_id: str,
     generated_at: str | None = None,
     carried_over: list[Any] | None = None,
+    incomplete_reasons: list[str] | None = None,
+    coverage_accounting: list[dict] | None = None,
+    exit_code: int | None = None,
 ) -> dict:
     """Stable machine-readable export for this run.  Carried-over findings are
     listed separately and never counted."""
     items = _normalize_findings(findings)
     carried = _normalize_findings(carried_over or [])
-    return {
+    doc: dict[str, Any] = {
         "schema_version": "1.0",
         "engagement_id": engagement_id,
         "run_id": run_id,
@@ -166,6 +169,14 @@ def build_findings_json(
         "findings": [f.to_dict() for f in items],
         "carried_over": [_carried_summary(f) for f in carried],
     }
+    if exit_code is not None:
+        doc["exit_code"] = exit_code
+    if incomplete_reasons is not None:
+        doc["incomplete"] = bool(incomplete_reasons)
+        doc["incomplete_reasons"] = [strip_control(reason)[:500] for reason in incomplete_reasons]
+    if coverage_accounting is not None:
+        doc["coverage_accounting"] = coverage_accounting
+    return doc
 
 
 # ---------------------------------------------------------------------------
@@ -199,6 +210,9 @@ def build_sarif(
     tool_version: str | None = None,
     run_id: str | None = None,
     baseline: dict | None = None,
+    incomplete_reasons: list[str] | None = None,
+    coverage_accounting: list[dict] | None = None,
+    exit_code: int | None = None,
 ) -> dict:
     """SARIF 2.1.0 document.  Confirmed findings only."""
     items = confirmed_findings(findings)
@@ -251,6 +265,28 @@ def build_sarif(
     }
     if run_id:
         run["automationDetails"] = {"id": run_id}
+    if incomplete_reasons is not None or coverage_accounting is not None:
+        props: dict[str, Any] = {}
+        if incomplete_reasons is not None:
+            props["aegisIncomplete"] = bool(incomplete_reasons)
+            props["aegisIncompleteReasons"] = [strip_control(reason)[:500] for reason in incomplete_reasons]
+        if coverage_accounting is not None:
+            truncated: list[str] = []
+            for accounting in coverage_accounting:
+                if not isinstance(accounting, dict):
+                    continue
+                engines = accounting.get("engines") if isinstance(accounting.get("engines"), dict) else {}
+                for engine_name in sorted(engines):
+                    engine = engines.get(engine_name)
+                    if isinstance(engine, dict) and engine.get("incomplete"):
+                        truncated.append(f"{accounting.get('asset')}/{engine_name}")
+            props["aegisTruncatedEngines"] = truncated
+        run["properties"] = props
+        if incomplete_reasons is not None:
+            invocation: dict[str, Any] = {"executionSuccessful": not bool(incomplete_reasons)}
+            if isinstance(exit_code, int):
+                invocation["exitCode"] = exit_code
+            run["invocations"] = [invocation]
     doc = {
         "$schema": SARIF_SCHEMA,
         "version": "2.1.0",
@@ -297,6 +333,7 @@ def build_report_md(
     runs are listed separately as carried over.
     """
     manifest = dict(manifest or {})
+    incomplete = manifest.get("incomplete_reasons") or []
     if store is not None:
         raw_findings = store.list("findings", engagement_id=engagement_id, tenant_id=tenant_id)
     else:
@@ -333,6 +370,8 @@ def build_report_md(
         lines.append("|---|---|")
         for severity in ("critical", "high", "medium", "low", "info"):
             lines.append(f"| {severity} | {counts['by_severity_confirmed'].get(severity, 0)} |")
+    elif incomplete:
+        lines.append("No confirmed findings in this run. **This run is incomplete; an empty result must not be read as clean.**")
     else:
         lines.append("No confirmed findings in this run.")
     lines.append("")
@@ -372,7 +411,55 @@ def build_report_md(
             else:
                 lines.append(f"- {md_inline(item)}")
         lines.append("")
-    incomplete = manifest.get("incomplete_reasons") or []
+    accounting = manifest.get("coverage_accounting") or []
+    if accounting:
+        lines.append("**File and rule coverage accounting:**")
+        lines.append("")
+        lines.append("| Asset | Engine | Discovered | Selected | Scanned | Unscanned | Truncated | Skipped |")
+        lines.append("|---|---|---|---|---|---|---|---|")
+        for doc in accounting:
+            if not isinstance(doc, dict):
+                continue
+            engines = doc.get("engines") if isinstance(doc.get("engines"), dict) else {}
+            for engine_name in sorted(engines):
+                entry = engines.get(engine_name)
+                if not isinstance(entry, dict):
+                    continue
+                skipped = entry.get("skipped") if isinstance(entry.get("skipped"), dict) else {}
+                skipped_text = ", ".join(
+                    f"{key}={value}" for key, value in sorted(skipped.items()) if value
+                ) or "none"
+                lines.append(
+                    f"| {md_inline(doc.get('asset'))} | {md_inline(engine_name)} | "
+                    f"{md_inline(entry.get('discovered', '?'))} | {md_inline(entry.get('selected', entry.get('hashed', '?')))} | "
+                    f"{md_inline(entry.get('scanned', entry.get('hashed', '?')))} | {md_inline(entry.get('unscanned', 0))} | "
+                    f"{md_inline('yes' if entry.get('truncated') else 'no')} | {md_inline(skipped_text)} |"
+                )
+        lines.append("")
+        lines.append(
+            "Skipped counts include cap, depth, symlink, size and walk-budget entries; "
+            "non-code files are listed but not rule-scanned and do not by themselves make a run incomplete."
+        )
+        lines.append("")
+        engine_reasons: list[str] = []
+        for doc in accounting:
+            if not isinstance(doc, dict):
+                continue
+            engines = doc.get("engines") if isinstance(doc.get("engines"), dict) else {}
+            for engine_name in sorted(engines):
+                entry = engines.get(engine_name)
+                if not isinstance(entry, dict):
+                    continue
+                for reason in entry.get("reasons") or []:
+                    text = f"{doc.get('asset')}/{engine_name}: {reason}"
+                    if text not in engine_reasons:
+                        engine_reasons.append(text)
+        if engine_reasons:
+            lines.append("**Truncation or cap reasons:**")
+            lines.append("")
+            for reason in engine_reasons:
+                lines.append(f"- {md_inline(reason)}")
+            lines.append("")
     if incomplete:
         lines.append("**Incomplete run reasons:**")
         lines.append("")

@@ -102,33 +102,74 @@ class _FixResult:
     residual_risk: str = ""
 
 
-def source_tree_digest(root: str | Path, max_files: int = 500, max_bytes: int = 20_000_000) -> str:
-    """Stable digest of a source tree (same rules as the runner)."""
+def source_tree_digest(
+    root: str | Path,
+    max_files: int = 500,
+    max_bytes: int = 20_000_000,
+    *,
+    details: dict | None = None,
+) -> str:
+    """Stable digest of a source tree (same rules as the runner).
+
+    When ``details`` is given, it is filled with cap/skip accounting so callers
+    can see when the digest covers only part of a tree.
+    """
+    info: dict = {
+        "discovered": 0,
+        "hashed": 0,
+        "unscanned": 0,
+        "truncated": False,
+        "skipped": {
+            "over_file_size_cap": 0,
+            "over_total_byte_cap": 0,
+            "max_files_cap": 0,
+            "unreadable": 0,
+        },
+    }
     base = Path(root)
     if not base.is_dir():
+        if details is not None:
+            details.clear()
+            details.update(info)
         return ""
     entries: list[str] = []
     total = 0
+    skipped = info["skipped"]
     for current, dirs, files in os.walk(base, followlinks=False):
         dirs[:] = sorted(d for d in dirs if d not in SOURCE_TREE_EXCLUDES and not (Path(current) / d).is_symlink())
         for name in sorted(files):
             candidate = Path(current) / name
             if candidate.is_symlink() or not candidate.is_file():
                 continue
+            info["discovered"] += 1
             try:
                 size = candidate.stat().st_size
-                if size > 1_000_000 or total + size > max_bytes:
-                    continue
+            except OSError:
+                skipped["unreadable"] += 1
+                continue
+            if size > 1_000_000:
+                skipped["over_file_size_cap"] += 1
+                continue
+            if total + size > max_bytes:
+                skipped["over_total_byte_cap"] += 1
+                continue
+            if len(entries) >= max_files:
+                skipped["max_files_cap"] += 1
+                continue
+            try:
                 data = candidate.read_bytes()
             except OSError:
+                skipped["unreadable"] += 1
                 continue
             total += size
             rel = candidate.relative_to(base).as_posix()
             entries.append(f"{rel}:{sha256_hex(data)}")
-            if len(entries) >= max_files:
-                break
-        if len(entries) >= max_files:
-            break
+    info["hashed"] = len(entries)
+    info["unscanned"] = sum(int(value) for value in skipped.values())
+    info["truncated"] = info["unscanned"] > 0
+    if details is not None:
+        details.clear()
+        details.update(info)
     return sha256_prefixed(canonical_json(entries))
 
 
@@ -623,6 +664,7 @@ class RemediationWorker:
         now = self._now()
         original_bytes = source_file.read_bytes()
         base_sha = sha256_hex(original_bytes)
+        digest_details: dict = {}
         record: dict = {
             "remediation_id": remediation_id,
             "finding_id": finding.finding_id,
@@ -631,7 +673,8 @@ class RemediationWorker:
             "rule_id": rule_id,
             "source_asset": source_asset,
             "source_file": rel_path,
-            "source_root_digest": source_tree_digest(root),
+            "source_root_digest": source_tree_digest(root, details=digest_details),
+            "source_digest_accounting": digest_details,
             "base_sha256": base_sha,
             "status": "DRAFT",
             "reason": "",
@@ -667,6 +710,13 @@ class RemediationWorker:
             return self._reject(record, finding, "FINDING_NOT_REPRODUCIBLE", actor=actor)
         if rule_id not in SUPPORTED_RULES:
             return self._reject(record, finding, "UNSUPPORTED_RULE", actor=actor)
+        if digest_details.get("truncated"):
+            # A digest of only part of the tree cannot prove the retest compares
+            # the same inputs; reject instead of producing FIX_READY.
+            return self._reject(
+                record, finding, "SOURCE_TREE_TRUNCATED", actor=actor,
+                verification={"source_digest_accounting": digest_details},
+            )
 
         worktree = self._worktree_path(remediation_id)
         if worktree.exists():

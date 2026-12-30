@@ -12,6 +12,7 @@ import os
 import re
 import socket
 import ssl
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -23,6 +24,8 @@ from aegis.scope import ParsedURL, parse_url, validate_relative_path
 
 MAX_SOURCE_LIST_ENTRIES = 200
 MAX_SOURCE_LIST_DEPTH = 12
+MAX_SOURCE_WALK_ENTRIES = 50_000
+MAX_SOURCE_WALK_SECONDS = 10.0
 MAX_SOURCE_FILE_BYTES = 1_048_576
 SOURCE_READ_DEFAULT = 262_144
 SOURCE_READ_CAP = 262_144
@@ -147,48 +150,115 @@ def _read_source_file(context: ToolContext, asset: str, rel_path: str, max_bytes
 # ---------------------------------------------------------------------------
 
 
-def _source_list(context: ToolContext, parameters: dict) -> dict:
-    params = _check_params(parameters, {"asset": str})
-    asset = params["asset"]
-    root = _asset_root(context, asset)
-    entries: list[str] = []
-    truncated = False
+def list_source_tree(
+    root: Path,
+    *,
+    max_entries: int = MAX_SOURCE_LIST_ENTRIES,
+    max_depth: int = MAX_SOURCE_LIST_DEPTH,
+    max_file_bytes: int = MAX_SOURCE_FILE_BYTES,
+    max_walk_entries: int = MAX_SOURCE_WALK_ENTRIES,
+    max_walk_seconds: float = MAX_SOURCE_WALK_SECONDS,
+) -> dict:
+    """List source files under ``root`` with explicit skipped-scope accounting.
+
+    Every non-zero skip class (cap, too_large, unreadable, max_depth, symlink,
+    walk_budget) means part of the tree was not listed and must make the scan
+    incomplete.  ``MAX_SOURCE_WALK_ENTRIES``/``MAX_SOURCE_WALK_SECONDS`` bound the
+    full-tree walk so a huge or slow tree cannot stall the in-process R0 tool.
+    Non-code files are listed like other files; the code-scan agent counts them as
+    ``non_code`` and they do not by themselves make a scan incomplete.
+    Excluded directories (VCS, dependencies, build output) are not part of the
+    source surface and are not counted as skips.
+    """
+    eligible: list[str] = []
+    skipped = {
+        "symlink": 0,
+        "too_large": 0,
+        "unreadable": 0,
+        "max_depth": 0,
+        "cap": 0,
+        "walk_budget": 0,
+    }
+    discovered = 0
+    visited = 0
+    walk_budget_hit = False
+    deadline = time.monotonic() + max_walk_seconds if max_walk_seconds and max_walk_seconds > 0 else None
     for current_dir, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
         current = Path(current_dir)
         rel_dir = current.relative_to(root)
         depth = 0 if rel_dir == Path(".") else len(rel_dir.parts)
+        visited += len(dirnames) + len(filenames)
+        if visited > max_walk_entries or (deadline is not None and time.monotonic() > deadline):
+            # The rest of this directory and the rest of the tree are not walked.
+            skipped["walk_budget"] += 1
+            walk_budget_hit = True
+            break
         pruned: list[str] = []
         for name in sorted(dirnames):
             if name in EXCLUDED_DIRS:
                 continue
             candidate = current / name
             if candidate.is_symlink():
+                skipped["symlink"] += 1
                 continue
-            if depth >= MAX_SOURCE_LIST_DEPTH:
+            if depth >= max_depth:
+                # The directory entry is counted as skipped; its whole subtree is
+                # not walked, so it is unscanned scope.
+                skipped["max_depth"] += 1
                 continue
             pruned.append(name)
         dirnames[:] = pruned
         for name in sorted(filenames):
             candidate = current / name
             if candidate.is_symlink():
+                skipped["symlink"] += 1
                 continue
+            discovered += 1
             try:
-                if candidate.stat().st_size > MAX_SOURCE_FILE_BYTES:
+                if candidate.stat().st_size > max_file_bytes:
+                    skipped["too_large"] += 1
                     continue
             except OSError:
+                skipped["unreadable"] += 1
                 continue
-            rel = (current / name).relative_to(root).as_posix()
-            entries.append(rel)
-            if len(entries) > MAX_SOURCE_LIST_ENTRIES * 20:
-                truncated = True
-                break
-        if truncated:
-            break
-    entries.sort()
-    if len(entries) > MAX_SOURCE_LIST_ENTRIES:
-        entries = entries[:MAX_SOURCE_LIST_ENTRIES]
-        truncated = True
-    return {"asset": asset, "files": entries, "truncated": truncated}
+            eligible.append((current / name).relative_to(root).as_posix())
+    eligible.sort()
+    entries = eligible[:max_entries]
+    skipped["cap"] = len(eligible) - len(entries)
+    unscanned = sum(int(value) for value in skipped.values())
+    # ``truncated`` keeps its v1 meaning: the list cap cut eligible files.  Other
+    # skip classes (size, depth, symlink, walk budget) are reported separately in
+    # ``skipped`` and set ``incomplete``; callers must use both to fail closed.
+    truncated = skipped["cap"] > 0
+    incomplete = unscanned > 0
+    counts = {
+        "discovered": discovered,
+        "selected": len(eligible),
+        "scanned": len(entries),
+        "unscanned": unscanned,
+        "truncated": incomplete,
+        "incomplete": incomplete,
+        "walk_budget_hit": walk_budget_hit,
+        "walk_entries": visited,
+        "skipped": skipped,
+    }
+    return {
+        "files": entries,
+        "truncated": truncated,
+        "incomplete": incomplete,
+        "unscanned": unscanned,
+        "walk_budget_hit": walk_budget_hit,
+        "counts": counts,
+    }
+
+
+def _source_list(context: ToolContext, parameters: dict) -> dict:
+    params = _check_params(parameters, {"asset": str})
+    asset = params["asset"]
+    root = _asset_root(context, asset)
+    output = list_source_tree(root)
+    output["asset"] = asset
+    return output
 
 
 def _source_read(context: ToolContext, parameters: dict) -> dict:
@@ -504,15 +574,25 @@ def _code_scan(context: ToolContext, parameters: dict) -> dict:
     params = _check_params(parameters, {"asset": str, "path": str})
     asset = params["asset"]
     rel_path = params["path"]
-    data, _truncated, _ = _read_source_file(context, asset, rel_path, MAX_SOURCE_FILE_BYTES)
+    data, truncated, _ = _read_source_file(context, asset, rel_path, MAX_SOURCE_FILE_BYTES)
     if b"\x00" in data[:4096]:
-        return {"asset": asset, "path": rel_path, "findings": [], "binary": True}
+        return {
+            "asset": asset,
+            "path": rel_path,
+            "findings": [],
+            "binary": True,
+            "truncated": truncated,
+            "bytes": len(data),
+            "ruleset_version": "1.0",
+        }
     text = data.decode("utf-8", errors="replace")
     return {
         "asset": asset,
         "path": rel_path,
         "findings": scan_text(text),
         "binary": False,
+        "truncated": truncated,
+        "bytes": len(data),
         "ruleset_version": "1.0",
     }
 
@@ -781,7 +861,12 @@ def default_registry() -> ToolRegistry:
             ["fs.read"],
             {"type": "object", "required": ["asset"], "additionalProperties": False,
              "properties": {"asset": {"type": "string"}}},
-            {"max_entries": MAX_SOURCE_LIST_ENTRIES, "max_depth": MAX_SOURCE_LIST_DEPTH},
+            {
+                "max_entries": MAX_SOURCE_LIST_ENTRIES,
+                "max_depth": MAX_SOURCE_LIST_DEPTH,
+                "max_walk_entries": MAX_SOURCE_WALK_ENTRIES,
+                "max_walk_seconds": MAX_SOURCE_WALK_SECONDS,
+            },
         ),
         _source_list,
     )

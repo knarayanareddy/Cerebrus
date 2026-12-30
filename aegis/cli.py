@@ -56,7 +56,7 @@ class _Parser(argparse.ArgumentParser):
 def _build_parser() -> argparse.ArgumentParser:
     parser = _Parser(
         prog="python3 -m aegis",
-        description="AEGIS: authorized, evidence-first red-team tool.",
+        description="AEGIS: authorized, evidence-first assessment platform.",
         epilog=AUTHORIZED_USE,
     )
     parser.add_argument("--version", action="version", version=f"aegis {__version__}")
@@ -110,7 +110,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_action_approve.add_argument("--ttl", type=int, default=900, help="approval lifetime in seconds")
 
     # ---- run ---------------------------------------------------------------
-    p_run = sub.add_parser("run", help="run one authorized single-agent scan", epilog=AUTHORIZED_USE)
+    p_run = sub.add_parser(
+        "run",
+        help="run one authorized single-agent scan",
+        epilog=(
+            "Exit codes: 0 clean; 2 confirmed findings at or above --fail-on; "
+            "6 incomplete or truncated coverage (no clean result); 4 cancelled; 7 paused; "
+            "3 policy/RoE denial; 5 invalid input; 1 infrastructure failure. "
+            "Precedence: INFRA > POLICY > CANCELLED > PAUSED > INCOMPLETE > FINDINGS > CLEAN.\n\n"
+            + AUTHORIZED_USE
+        ),
+    )
     p_run.add_argument("--roe", required=True, help="approved RoE JSON")
     p_run.add_argument("--key", required=True, help="operator signing key file (HMAC or Ed25519)")
     p_run.add_argument("--out", required=True, help="output directory for reports and evidence")
@@ -632,9 +642,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
         summary["limitations"] = list(result.manifest.get("limitations") or [])
         summary["encryption"] = result.manifest.get("encryption", "none")
         summary["baseline"] = result.manifest.get("baseline")
+        summary["incomplete_reasons"] = list(result.manifest.get("incomplete_reasons") or [])
+        summary["truncation_reasons"] = list(result.manifest.get("truncation_reasons") or [])
+        summary["coverage_accounting"] = list(result.manifest.get("coverage_accounting") or [])
     _emit(summary)
     if result.error and result.exit_code != EXIT_INVALID:
         sys.stderr.write(f"run note: {result.error}\n")
+    if result.exit_code == EXIT_INCOMPLETE and not result.error:
+        sys.stderr.write("run note: coverage is incomplete or truncated; exit code 6 is not a clean result\n")
     return int(result.exit_code)
 
 
