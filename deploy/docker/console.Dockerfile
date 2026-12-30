@@ -12,7 +12,9 @@ RUN npm ci --no-audit --no-fund || npm install --no-audit --no-fund
 COPY console/ ./
 RUN npm run build
 
-FROM nginxinc/nginx-unprivileged:1.27-alpine AS runtime
+FROM nginxinc/nginx-unprivileged:1.31.7-alpine3.24 AS runtime
+USER root
+RUN apk upgrade --no-cache
 COPY deploy/docker/console-nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /src/dist /usr/share/nginx/html
 USER 101:101
