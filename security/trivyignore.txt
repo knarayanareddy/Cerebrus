@@ -1,0 +1,7 @@
+# Trivy image-scan ignore file (V2-14).
+# Governance: image-scan exceptions live in security/exception_registry.json with
+# id, rule (CVE/advisory id), path (image or component scope), reason, owner,
+# expires and scope="image-scan".  CI generates the active ignorefile with:
+#   python3 scripts/check_exceptions.py --trivy-ignore-out /tmp/trivyignore
+# No active image exceptions are recorded in this repository.  Do not add ad-hoc
+# lines here: expired/malformed registry entries fail the security workflow.

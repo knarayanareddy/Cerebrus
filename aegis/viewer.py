@@ -2,7 +2,9 @@
 
 Security properties:
 - binds 127.0.0.1 only (never a public interface)
-- requires a random token in the query string (constant-time compare)
+- never accepts a token in the URL query string; the operator submits the
+  random token through a POST login form (or sends ``Authorization: Bearer``)
+  and receives a short-lived HttpOnly SameSite=Strict session cookie
 - rejects requests whose Host header is not 127.0.0.1:<port> or localhost:<port>
 - escapes every dynamic value, sends a strict Content-Security-Policy
 - serves only run-manifest.json, findings.json, and report.md from the run
@@ -15,6 +17,7 @@ import html
 import json
 import secrets
 import threading
+import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,11 +26,18 @@ from urllib.parse import parse_qs, urlparse
 
 VIEWER_HEADERS = {
     "Content-Type": "text/html; charset=utf-8",
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+        "base-uri 'none'; frame-ancestors 'none'"
+    ),
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-store",
 }
+
+_COOKIE_NAME = "aegis_viewer_session"
+_SESSION_TTL_SECONDS = 8 * 3600
+_MAX_LOGIN_BODY = 4096
 
 _STYLE = (
     "body{font-family:system-ui,sans-serif;margin:2rem;max-width:1100px;color:#111;background:#f7f7f5}"
@@ -55,6 +65,22 @@ class ViewerHandle:
             self.server.shutdown()
         finally:
             self.server.server_close()
+
+
+def render_login_html() -> str:
+    """Build the token login form. No dynamic values are included."""
+    return (
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<title>AEGIS run viewer login</title>"
+        f"<style>{_STYLE}</style></head><body>"
+        "<h1>AEGIS run viewer</h1>"
+        "<p class=\"muted\">Local loopback view. Enter the access token printed by the CLI.</p>"
+        "<form method=\"post\" action=\"/login\">"
+        "<label for=\"token\">Access token</label> "
+        "<input id=\"token\" name=\"token\" type=\"password\" autocomplete=\"off\" required> "
+        "<button type=\"submit\">Open viewer</button>"
+        "</form></body></html>"
+    )
 
 
 def render_run_html(run_dir: Path) -> str:
@@ -145,19 +171,30 @@ def render_run_html(run_dir: Path) -> str:
 
 
 def _make_handler(run_dir: Path, token: str, bound_port_holder: dict):
+    sessions: dict[str, float] = {}
+    sessions_lock = threading.Lock()
+
     class ViewerHandler(BaseHTTPRequestHandler):
         server_version = "AegisViewer/0.1"
 
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
 
-        def _respond(self, status: int, body: bytes, content_type: str = "text/html; charset=utf-8") -> None:
+        def _respond(
+            self,
+            status: int,
+            body: bytes,
+            content_type: str = "text/html; charset=utf-8",
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             self.send_response(status)
             for key, value in VIEWER_HEADERS.items():
                 if key == "Content-Type":
                     self.send_header(key, content_type)
                 else:
                     self.send_header(key, value)
+            for key, value in (extra_headers or {}).items():
+                self.send_header(key, value)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             if self.command != "HEAD":
@@ -172,7 +209,35 @@ def _make_handler(run_dir: Path, token: str, bound_port_holder: dict):
             allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
             return host in allowed
 
-        def _handle(self) -> None:
+        def _token_matches(self, supplied: str) -> bool:
+            if not supplied:
+                return False
+            return hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8"))
+
+        def _cookie_session_valid(self) -> bool:
+            raw_cookie = self.headers.get("Cookie") or ""
+            supplied = ""
+            for part in raw_cookie.split(";"):
+                name, sep, value = part.strip().partition("=")
+                if sep and name == _COOKIE_NAME:
+                    supplied = value.strip()
+                    break
+            if not supplied:
+                return False
+            now = time.time()
+            with sessions_lock:
+                for sid, expires in list(sessions.items()):
+                    if expires <= now:
+                        sessions.pop(sid, None)
+                return supplied in sessions and sessions[supplied] > now
+
+        def _authenticated(self) -> bool:
+            auth_header = self.headers.get("Authorization") or ""
+            if len(auth_header) > 7 and auth_header[:7].lower() == "bearer ":
+                return self._token_matches(auth_header[7:].strip())
+            return self._cookie_session_valid()
+
+        def _handle_get(self) -> None:
             if not self._check_host():
                 self._reject(403, "forbidden: bad Host header")
                 return
@@ -180,9 +245,10 @@ def _make_handler(run_dir: Path, token: str, bound_port_holder: dict):
             if parsed.path != "/":
                 self._reject(404, "not found")
                 return
-            supplied = (parse_qs(parsed.query).get("token") or [""])[0]
-            if not supplied or not hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
-                self._reject(403, "forbidden: missing or invalid token")
+            # Tokens in the query string are never accepted. Unauthenticated
+            # callers only receive the login form, never run data.
+            if not self._authenticated():
+                self._respond(200, render_login_html().encode("utf-8"))
                 return
             try:
                 body = render_run_html(run_dir).encode("utf-8")
@@ -191,11 +257,50 @@ def _make_handler(run_dir: Path, token: str, bound_port_holder: dict):
                 return
             self._respond(200, body)
 
+        def _handle_post(self) -> None:
+            if not self._check_host():
+                self._reject(403, "forbidden: bad Host header")
+                return
+            parsed = urlparse(self.path)
+            if parsed.path != "/login":
+                self._reject(404, "not found")
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                length = 0
+            if length <= 0 or length > _MAX_LOGIN_BODY:
+                self._reject(400, "bad request")
+                return
+            raw = self.rfile.read(length)
+            form = parse_qs(raw.decode("utf-8", errors="replace"))
+            supplied = (form.get("token") or [""])[0]
+            if not self._token_matches(supplied):
+                self._reject(403, "forbidden: invalid token")
+                return
+            sid = secrets.token_urlsafe(24)
+            expires = time.time() + _SESSION_TTL_SECONDS
+            with sessions_lock:
+                sessions[sid] = expires
+            cookie = (
+                f"{_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict; Path=/; "
+                f"Max-Age={_SESSION_TTL_SECONDS}"
+            )
+            self._respond(
+                303,
+                b"",
+                "text/plain; charset=utf-8",
+                {"Location": "/", "Set-Cookie": cookie},
+            )
+
         def do_GET(self) -> None:  # noqa: N802
-            self._handle()
+            self._handle_get()
 
         def do_HEAD(self) -> None:  # noqa: N802
-            self._handle()
+            self._handle_get()
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._handle_post()
 
     return ViewerHandler
 
@@ -213,8 +318,8 @@ def start_viewer(run_dir: str | Path, *, port: int = 8765, token: str | None = N
     holder["port"] = bound_port
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     thread.start()
-    url = f"http://127.0.0.1:{bound_port}/?token={chosen_token}"
+    url = f"http://127.0.0.1:{bound_port}/"
     return ViewerHandle(server=server, thread=thread, port=bound_port, token=chosen_token, url=url)
 
 
-__all__ = ["VIEWER_HEADERS", "ViewerHandle", "render_run_html", "start_viewer"]
+__all__ = ["VIEWER_HEADERS", "ViewerHandle", "render_login_html", "render_run_html", "start_viewer"]

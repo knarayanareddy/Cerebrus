@@ -62,6 +62,34 @@ class LocalGitForgeTests(unittest.TestCase):
         ).split()
         self.assertEqual(committed, ["app.py"])
 
+    def test_local_forge_retry_returns_same_pr_without_new_commit(self) -> None:
+        (self.worktree / "app.py").write_text("fixed line\n", encoding="utf-8")
+        forge = self._forge()
+        first = forge.create_draft_pr(
+            remediation_id="rem_local_retry", worktree_dir=self.worktree, files=["app.py"],
+            branch_name="aegis/fix-rem_local_retry", title="Fix XSS", body="body",
+        )
+        head_before = subprocess.check_output(
+            ["git", "-C", str(self.worktree), "rev-parse", "HEAD"], text=True
+        ).strip()
+        commits_before = subprocess.check_output(
+            ["git", "-C", str(self.worktree), "rev-list", "--count", "HEAD"], text=True
+        ).strip()
+        second = forge.create_draft_pr(
+            remediation_id="rem_local_retry", worktree_dir=self.worktree, files=["app.py"],
+            branch_name="aegis/fix-rem_local_retry", title="Fix XSS", body="body",
+        )
+        self.assertEqual(first["commit"], second["commit"])
+        self.assertTrue(second.get("replayed"))
+        self.assertEqual(subprocess.check_output(
+            ["git", "-C", str(self.worktree), "rev-parse", "HEAD"], text=True
+        ).strip(), head_before)
+        self.assertEqual(subprocess.check_output(
+            ["git", "-C", str(self.worktree), "rev-list", "--count", "HEAD"], text=True
+        ).strip(), commits_before)
+        self.assertFalse(second["merged"])
+        self.assertFalse(second["pushed"])
+
     def test_existing_base_branch_is_not_modified(self) -> None:
         env = {"PATH": "/usr/bin:/bin", "HOME": str(self.root)}
         subprocess.run(["git", "-C", str(self.worktree), "init", "-q", "-b", "main"], check=True, env=env)
@@ -119,6 +147,7 @@ class FakeTransport:
         self.calls: list[dict] = []
         self.draft_in_response = draft_in_response
         self.fail_on = fail_on
+        self.prs: list[dict] = []
 
     def __call__(self, method: str, url: str, headers: dict, body: bytes | None):
         payload = json.loads(body.decode("utf-8")) if body else None
@@ -140,10 +169,20 @@ class FakeTransport:
             return 201, {}, json.dumps({"sha": "new_commit_1"}).encode("utf-8")
         if method == "PATCH" and "/git/refs/heads/" in path:
             return 200, {}, json.dumps({"ref": path}).encode("utf-8")
+        if method == "GET" and "/pulls" in path and "?" in path:
+            return 200, {}, json.dumps(self.prs).encode("utf-8")
         if method == "POST" and path.endswith("/pulls"):
-            return 201, {}, json.dumps({
+            pr = {
                 "number": 42, "html_url": "https://github.example/owner/repo/pull/42",
-                "draft": self.draft_in_response, "merged": False,
+                "draft": self.draft_in_response, "merged": False, "state": "open",
+                "head": {"ref": payload.get("head"), "sha": "new_commit_1"},
+                "base": {"ref": payload.get("base")},
+            }
+            if self.draft_in_response:
+                self.prs.append(pr)
+            return 201, {}, json.dumps({
+                "number": pr["number"], "html_url": pr["html_url"],
+                "draft": pr["draft"], "merged": pr["merged"],
             }).encode("utf-8")
         if method == "DELETE" and "/git/refs/heads/" in path:
             return 204, {}, b""
@@ -213,6 +252,49 @@ class GitHubDraftForgeTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "GITHUB_API_ERROR")
         self.assertNotIn(self.token, str(ctx.exception))
         self.assertNotIn(self.token, repr(forge))
+
+    def test_retry_returns_same_draft_pr_without_duplicate_create(self) -> None:
+        transport = FakeTransport()
+        forge = self._forge(transport)
+        first = forge.create_draft_pr(
+            remediation_id="rem_retry", worktree_dir=self.worktree, files=["app.py"],
+            title="t", body="b",
+        )
+        second = forge.create_draft_pr(
+            remediation_id="rem_retry", worktree_dir=self.worktree, files=["app.py"],
+            title="t", body="b",
+        )
+        self.assertEqual(first["pr_number"], second["pr_number"])
+        self.assertTrue(second.get("replayed"))
+        create_calls = [
+            call for call in transport.calls
+            if call["method"] == "POST" and call["url"].endswith("/pulls")
+        ]
+        self.assertEqual(len(create_calls), 1)
+        self.assertFalse(any("/merge" in call["url"] for call in transport.calls))
+
+    def test_existing_closed_or_non_draft_pr_is_refused(self) -> None:
+        transport = FakeTransport()
+        forge = self._forge(transport)
+        forge.create_draft_pr(
+            remediation_id="rem_state", worktree_dir=self.worktree, files=["app.py"],
+            title="t", body="b",
+        )
+        transport.prs[0]["state"] = "closed"
+        with self.assertRaises(ForgeError) as ctx:
+            forge.create_draft_pr(
+                remediation_id="rem_state", worktree_dir=self.worktree, files=["app.py"],
+                title="t", body="b",
+            )
+        self.assertEqual(ctx.exception.code, "PR_CLOSED")
+        transport.prs[0]["state"] = "open"
+        transport.prs[0]["draft"] = False
+        with self.assertRaises(ForgeError) as ctx2:
+            forge.create_draft_pr(
+                remediation_id="rem_state", worktree_dir=self.worktree, files=["app.py"],
+                title="t", body="b",
+            )
+        self.assertEqual(ctx2.exception.code, "NOT_DRAFT")
 
     def test_rejects_protected_head_and_bad_repo(self) -> None:
         transport = FakeTransport()

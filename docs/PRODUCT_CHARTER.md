@@ -27,6 +27,14 @@ is `docs/ROADMAP_V2.md`; the pinned baselines and capability matrix are in
 **Use this tool only on systems you own or have explicit written authorization to assess.**
 It is not an "autonomous hacking agent". It does not attack arbitrary internet targets.
 
+**v2 Wave 4 note (2026-12-30):** the v1.0 sections below are the historical baseline.
+Waves 1-4 of `docs/ROADMAP_V2.md` are implemented with recorded caps (see
+`docs/ARCHITECTURE_V2.md`, `docs/ARCHITECTURE_V4.md`, `docs/OPERATIONS.md`,
+`docs/SUPPLY_CHAIN.md`, `docs/DRILLS.md`, `docs/BENCHMARKS.md`). No comparative
+reference/XBOW result, live CI/host verification or production-readiness claim exists;
+OIDC/SAML, multi-replica in-memory SSE/MFA state, live PostgreSQL multi-worker scale
+and real-host drills remain open caps.
+
 ## 2. First user and authorized use
 
 - First user: an internal security or platform engineer who tests company-owned web
@@ -123,8 +131,8 @@ It is not an "autonomous hacking agent". It does not attack arbitrary internet t
 | G7 | Independent validation and proof strength | Partial/met for lab: independent Verifier, proof levels up to REPRODUCED, explicit R3 two-action lab proof for IMPACT_DEMONSTRATED; no real-data impact demo. |
 | G8 | Remediation, PRs and retest | Implemented for the supported deterministic rules: constrained patch, regression test, draft PR, clean retest with explicit comparison and fresh evidence. Not general-purpose autofix; unsupported rules are rejected honestly. |
 | G9 | Developer platform, CI and integrations | Partial: SARIF + baseline, JSON, exit codes, headless CLI, MCP adapters, signed skill packs, watch mode; no issue-tracker/chat webhooks. |
-| G10 | Evaluation, adversarial hardening, observability | Partial: 700+ tests, sandbox probes, review loop, a deterministic smoke evaluation contract (`docs/EVALUATION.md`, `benchmarks/`), OTLP exporter (Python) and Prometheus metrics (Go), dashboards/alerts config; no public benchmark corpus, comparative results, or chaos harness yet. |
-| G11 | Staged rollout and continuous assurance | Not started: deployable manifests exist and are structurally validated, but no rollout tier, incident runbook or backup/restore drill has been run. |
+| G10 | Evaluation, adversarial hardening, observability | v1.0 baseline partial; **v2 Wave 4 update:** 1000+ tests, fuzz corpora/runner, frozen local smoke result publisher, v1 compatibility fixtures, race/coverage/secret/dependency/image CI gate definitions, local SQLite chaos/scale drills (`docs/DRILLS.md`, `docs/BENCHMARKS.md`); reference baselines/XBOW and CI runs remain unverified. |
+| G11 | Staged rollout and continuous assurance | v1.0 baseline not started; **v2 Wave 4 update:** operator runbooks for backup/restore, incident response/revocation, key rotation and TLS examples (`docs/OPERATIONS.md`, `deploy/tls/`) plus local SQLite recovery drills recorded; live PostgreSQL/Docker/Kubernetes/host drills and per-tag release drills remain unverified. |
 
 ## 7. Known limitations of v1.0
 

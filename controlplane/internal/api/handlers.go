@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -40,12 +39,14 @@ var findingTransitions = map[string]map[string]bool{
 	"ACCEPTED_RISK":   {},
 }
 
-func randomID(prefix string, n int) string {
+// randomID returns a cryptographically random identifier. It fails closed on
+// RNG failure instead of falling back to predictable time-based values.
+func randomID(prefix string, n int) (string, error) {
 	buf := make([]byte, n)
-	if _, err := rand.Read(buf); err != nil {
-		return fmt.Sprintf("%s%d", prefix, time.Now().UnixNano())
+	if _, err := randRead(buf); err != nil {
+		return "", err
 	}
-	return prefix + hex.EncodeToString(buf)
+	return prefix + hex.EncodeToString(buf), nil
 }
 
 // canSeeTenant enforces exact tenant matching. Documents without a tenant are
@@ -110,6 +111,10 @@ func promEscape(v string) string {
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeMetrics(r) {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "metrics require an admin token or configured metrics token")
+		return
+	}
 	stats, err := s.store.Stats(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "could not read metrics")
@@ -531,7 +536,12 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 	}
 	runID := strVal(req.RunID)
 	if runID == "" {
-		runID = randomID("run_", 10)
+		generated, err := randomID("run_", 10)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "could not allocate run id")
+			return
+		}
+		runID = generated
 	} else if !runIDRe.MatchString(runID) {
 		writeError(w, http.StatusBadRequest, "INVALID_INPUT", "run_id must be 4-80 letters, digits, dash, underscore")
 		return
@@ -566,8 +576,13 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 		"encrypt_evidence": req.EncryptEvidence,
 		"requested_by":     "user:" + p.Username,
 	}
+	jobID, err := randomID("job_", 12)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "could not allocate job id")
+		return
+	}
 	job := store.Job{
-		JobID:        randomID("job_", 12),
+		JobID:        jobID,
 		Kind:         "run",
 		TenantID:     tenant,
 		EngagementID: engID,
@@ -679,8 +694,13 @@ func (s *Server) handleRunControl(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "could not write control file")
 			return
 		}
+		jobID, err := randomID("job_", 12)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "could not allocate job id")
+			return
+		}
 		job := store.Job{
-			JobID: randomID("job_", 12), Kind: "resume", TenantID: doc.TenantID,
+			JobID: jobID, Kind: "resume", TenantID: doc.TenantID,
 			EngagementID: doc.EngagementID, Payload: payload, Status: "QUEUED", CreatedAt: s.now(),
 		}
 		if err := s.store.EnqueueJob(r.Context(), job); err != nil {
@@ -769,8 +789,13 @@ type transitionRequest struct {
 }
 
 func (s *Server) enqueue(w http.ResponseWriter, r *http.Request, kind, tenant, engagementID string, payload map[string]any) {
+	jobID, err := randomID("job_", 12)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "could not allocate job id")
+		return
+	}
 	job := store.Job{
-		JobID: randomID("job_", 12), Kind: kind, TenantID: tenant,
+		JobID: jobID, Kind: kind, TenantID: tenant,
 		EngagementID: engagementID, Payload: payload, Status: "QUEUED", CreatedAt: s.now(),
 	}
 	if err := s.store.EnqueueJob(r.Context(), job); err != nil {

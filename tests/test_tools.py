@@ -205,7 +205,11 @@ class StaticRuleTests(_Workdir):
         (self.root / "blob.bin").write_bytes(b"\x00\x01eval(x)")
         ctx = self.context()
         out = self.registry.execute("code.scan", ctx, {"asset": "repo:local/lab", "path": "app.py"})
-        self.assertEqual([h["rule_id"] for h in out["findings"]], ["AEGIS-CMD-001"])
+        self.assertEqual(
+            [h["rule_id"] for h in out["findings"]],
+            ["AEGIS-CMD-001", "AEGIS-AST-EVAL-001"],
+        )
+        self.assertEqual(out["ruleset_version"], "1.1")
         binary = self.registry.execute("code.scan", ctx, {"asset": "repo:local/lab", "path": "blob.bin"})
         self.assertEqual(binary["findings"], [])
         self.assertTrue(binary["binary"])

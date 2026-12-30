@@ -1,0 +1,32 @@
+{
+  "schema_version": "1.0",
+  "policy": {
+    "exception_registry_scopes": ["secret-scan", "image-scan"],
+    "fail_on_secret": "any",
+    "fail_on_python_dependency_vulnerability": "any known vulnerability (no bypass; fix or pin)",
+    "fail_on_go_dependency_vulnerability": "any reachable vulnerability (no bypass; fix or pin)",
+    "fail_on_image_severity": ["high", "critical"],
+    "exception_requires": ["id", "rule", "path", "reason", "owner", "expires", "scope"],
+    "expired_exception_behaviour": "fail closed; scripts/check_exceptions.py exits non-zero"
+  },
+  "exceptions": [
+    {
+      "id": "SEC-001",
+      "scope": "secret-scan",
+      "rule": "private-key",
+      "path": "tests/test_redaction.py",
+      "reason": "Synthetic PEM header string used only to test redaction; contains no key material.",
+      "owner": "security",
+      "expires": "2027-12-31"
+    },
+    {
+      "id": "SEC-002",
+      "scope": "secret-scan",
+      "rule": "generic-secret-assignment",
+      "path": "docs/reviews/v2-wave-4-round-1-security.md",
+      "reason": "Round 1 security review quotes a synthetic reproduction string in prose (not a live credential).",
+      "owner": "security",
+      "expires": "2027-12-31"
+    }
+  ]
+}

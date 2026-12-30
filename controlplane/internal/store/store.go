@@ -52,6 +52,9 @@ type User struct {
 	PasswordHash string
 	CreatedAt    time.Time
 	Disabled     bool
+	MFAEnabled   bool
+	MFASecret    string
+	MFALastStep  int64
 }
 
 // Session is an opaque login session (only the token hash is stored).
@@ -120,6 +123,8 @@ type Store interface {
 	GetUserByUsername(ctx context.Context, username string) (User, error)
 	GetUserByID(ctx context.Context, id string) (User, error)
 	ListUsers(ctx context.Context) ([]User, error)
+	SetUserMFA(ctx context.Context, userID, secret string, enabled bool, lastStep int64) error
+	AdvanceUserMFAStep(ctx context.Context, userID string, step int64) (bool, error)
 
 	CreateSession(ctx context.Context, s Session) error
 	GetSession(ctx context.Context, tokenHash string) (Session, User, error)

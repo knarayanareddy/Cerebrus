@@ -831,6 +831,37 @@ class FindingService:
             canary = payload.get("canary")
             if not isinstance(canary, str) or not canary:
                 raise TransitionError("PROOF_EVIDENCE_INVALID", f"{ref}: canary missing")
+            source_tool = str((artifact.get("source") or {}).get("tool") or "")
+            if source_tool == "proof.harness":
+                from aegis.proof_harnesses import (
+                    proof_plugin,
+                    proof_plugin_allows_finding,
+                    verify_harness_payload,
+                )
+
+                ok, reason = verify_harness_payload(payload)
+                if not ok:
+                    raise TransitionError("PROOF_EVIDENCE_INVALID", f"{ref}: {reason}")
+                plugin = proof_plugin(str(payload.get("plugin") or ""))
+                finding_class = str(getattr(finding, "vulnerability_class", "") or "")
+                if plugin is None or plugin.tool != "proof.harness":
+                    raise TransitionError("PROOF_EVIDENCE_INVALID", f"{ref}: PROOF_PLUGIN_UNKNOWN")
+                if not proof_plugin_allows_finding(plugin, expected_rule, finding_class):
+                    raise TransitionError(
+                        "PROOF_EVIDENCE_INVALID", f"{ref}: PROOF_PLUGIN_CLASS_MISMATCH"
+                    )
+            elif source_tool == "proof.lab_demo":
+                # Lab demo evidence is validated by the existing fields above;
+                # its declared contract and artifact hashes come from the trusted
+                # plugin declaration and the content-addressed artifact record.
+                if not isinstance(artifact.get("sha256"), str) or not artifact.get("sha256"):
+                    raise TransitionError("PROOF_EVIDENCE_INVALID", f"{ref}: artifact hash missing")
+                if not isinstance(artifact.get("redacted_sha256"), str) or not artifact.get("redacted_sha256"):
+                    raise TransitionError("PROOF_EVIDENCE_INVALID", f"{ref}: redacted artifact hash missing")
+            artifact_hashes = payload.get("artifact_hashes")
+            if isinstance(artifact_hashes, dict) and "evidence_sha256" in artifact_hashes:
+                if artifact_hashes.get("evidence_sha256") != artifact.get("sha256"):
+                    raise TransitionError("PROOF_EVIDENCE_INVALID", f"{ref}: evidence hash mismatch")
             validated_proof_actions.add(self._action_id(artifact))
         if len(validated_proof_actions) < 2:
             raise TransitionError(

@@ -1,0 +1,119 @@
+name: Security scans
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secret-scan:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - uses: actions/setup-python@f677139bbe7f9c59b41e40162b753c062f5d49a3  # v5.2.0
+        with:
+          python-version: "3.12"
+      - name: Validate exception registry (fail closed)
+        run: python3 scripts/check_exceptions.py --json /tmp/exceptions.json
+      - name: Scan repository for committed secrets
+        run: python3 scripts/scan_secrets.py --json /tmp/secret-scan.json
+
+  dependency-scan:
+    name: Dependency vulnerability scans
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - uses: actions/setup-python@f677139bbe7f9c59b41e40162b753c062f5d49a3  # v5.2.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5  # v5.5.0
+        with:
+          go-version-file: controlplane/go.mod
+          cache-dependency-path: controlplane/go.sum
+      - name: Validate exception registry (fail closed)
+        run: python3 scripts/check_exceptions.py --json /tmp/exceptions.json
+      - name: Audit pinned Python packages (fails on any known vulnerability)
+        run: |
+          python3 -m pip install "pip-audit==2.7.3"
+          pip-audit -r security/audit-requirements.txt
+      - name: Audit Go modules with govulncheck (pinned)
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          cd controlplane
+          "$(go env GOPATH)/bin/govulncheck" ./...
+
+  image-scan:
+    name: Container image scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - uses: actions/setup-python@f677139bbe7f9c59b41e40162b753c062f5d49a3  # v5.2.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5.0.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - name: Validate exception registry and generate image-scan ignorefile
+        run: python3 scripts/check_exceptions.py --trivy-ignore-out /tmp/trivyignore
+      - name: Build console (copied into the control-plane image)
+        working-directory: console
+        run: |
+          npm ci
+          npm run build
+      - name: Build every image
+        run: |
+          docker build -f deploy/docker/controlplane.Dockerfile -t aegis-controlplane:scan .
+          docker build -f deploy/docker/worker.Dockerfile -t aegis-worker:scan .
+          docker build -f deploy/docker/console.Dockerfile -t aegis-console:scan .
+      - name: Install pinned Trivy and scan images (HIGH/CRITICAL fail)
+        env:
+          TRIVY_VERSION: "0.58.2"
+        run: |
+          curl -fsSLo trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -fsSLo trivy.tar.gz.sha256 "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz.sha256"
+          sha256sum -c trivy.tar.gz.sha256
+          tar -xzf trivy.tar.gz trivy
+          sudo install -m 0755 trivy /usr/local/bin/trivy
+          rm -f trivy trivy.tar.gz trivy.tar.gz.sha256
+          trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile /tmp/trivyignore aegis-controlplane:scan
+          trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile /tmp/trivyignore aegis-worker:scan
+          trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile /tmp/trivyignore aegis-console:scan
+
+  fuzz-long:
+    name: Scheduled longer fuzz
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - uses: actions/setup-python@f677139bbe7f9c59b41e40162b753c062f5d49a3  # v5.2.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5  # v5.5.0
+        with:
+          go-version-file: controlplane/go.mod
+          cache-dependency-path: controlplane/go.sum
+      - name: Replay crash corpus and run longer Python fuzz
+        run: python3 fuzz/run_fuzz.py --seconds 300 --json /tmp/fuzz-long.json
+      - name: Run longer Go seed fuzzing
+        working-directory: controlplane
+        run: |
+          go test -run=^$ -fuzz='^FuzzEffectiveRole$' -fuzztime=60s ./internal/auth
+          go test -run=^$ -fuzz='^FuzzQueryDepth$' -fuzztime=60s ./internal/api
+          go test -run=^$ -fuzz='^FuzzGraphQLHandler$' -fuzztime=60s ./internal/api

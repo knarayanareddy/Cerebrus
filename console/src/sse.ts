@@ -48,11 +48,10 @@ export const EVENT_TYPES: readonly string[] = [
 export type StreamStatus = "off" | "connecting" | "open" | "error";
 
 /**
- * Subscribe to /api/v1/events/stream with a bearer token in the query string.
- * The browser EventSource reconnects automatically and sends Last-Event-ID
- * from the `id:` fields the server emits; the server replays missed events.
- * The token is a short-lived session token and is never written to storage
- * beyond sessionStorage.
+ * Subscribe to /api/v1/events/stream with a short-lived, single-use stream
+ * ticket. The bearer session token stays in the Authorization header of the
+ * ticket request and never appears in a URL. On a drop the hook fetches a new
+ * ticket and reconnects with after_seq so missed events are replayed.
  */
 export function useEventStream(
   token: string | null,
@@ -69,37 +68,120 @@ export function useEventStream(
       setStatus("off");
       return;
     }
-    setStatus("connecting");
-    const params = new URLSearchParams({ token });
-    if (engagementId) {
-      params.set("engagement_id", engagementId);
-    }
-    let source: EventSource;
-    try {
-      source = new EventSource(`/api/v1/events/stream?${params.toString()}`);
-    } catch {
-      setStatus("error");
-      return;
-    }
-    source.onopen = () => setStatus("open");
-    source.onerror = () => setStatus("error");
+    let cancelled = false;
+    let source: EventSource | null = null;
+    let retryTimer: number | null = null;
+    let reconnectDelay = 2000;
+    let lastSeq = 0;
 
-    const handle = (raw: MessageEvent<string>) => {
-      let data: Record<string, any> = {};
-      try {
-        data = JSON.parse(raw.data);
-      } catch {
-        data = { raw: raw.data };
+    const clearRetry = () => {
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
       }
-      const type = raw.type && raw.type !== "message" ? raw.type : String(data.type || "message");
-      callbackRef.current({ type, data });
     };
-    source.onmessage = handle;
-    for (const eventType of EVENT_TYPES) {
-      source.addEventListener(eventType, handle as EventListener);
-    }
+
+    const scheduleReconnect = () => {
+      if (cancelled) return;
+      setStatus("error");
+      clearRetry();
+      const delay = reconnectDelay;
+      reconnectDelay = Math.min(reconnectDelay * 2, 15000);
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        void connect();
+      }, delay);
+    };
+
+    const connect = async () => {
+      if (cancelled) return;
+      clearRetry();
+      setStatus("connecting");
+      let ticket = "";
+      try {
+        const response = await fetch("/api/v1/events/ticket", {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ engagement_id: engagementId || "" }),
+        });
+        if (!response.ok) {
+          scheduleReconnect();
+          return;
+        }
+        const payload = await response.json();
+        ticket = String(payload?.ticket || "");
+      } catch {
+        ticket = "";
+      }
+      if (cancelled) return;
+      if (!ticket) {
+        scheduleReconnect();
+        return;
+      }
+      const params = new URLSearchParams({ ticket });
+      if (engagementId) {
+        params.set("engagement_id", engagementId);
+      }
+      if (lastSeq > 0) {
+        params.set("after_seq", String(lastSeq));
+      }
+      let next: EventSource;
+      try {
+        next = new EventSource(`/api/v1/events/stream?${params.toString()}`);
+      } catch {
+        scheduleReconnect();
+        return;
+      }
+      source = next;
+      next.onopen = () => {
+        reconnectDelay = 2000;
+        setStatus("open");
+      };
+      next.onerror = () => {
+        if (cancelled) return;
+        next.close();
+        if (source === next) {
+          source = null;
+        }
+        scheduleReconnect();
+      };
+      const handle = (raw: MessageEvent<string>) => {
+        if (raw.lastEventId) {
+          const parsed = Number(raw.lastEventId);
+          if (Number.isFinite(parsed) && parsed > lastSeq) {
+            lastSeq = parsed;
+          }
+        }
+        let data: Record<string, any> = {};
+        try {
+          data = JSON.parse(raw.data);
+        } catch {
+          data = { raw: raw.data };
+        }
+        if (typeof data.seq === "number" && data.seq > lastSeq) {
+          lastSeq = data.seq;
+        }
+        const type = raw.type && raw.type !== "message" ? raw.type : String(data.type || "message");
+        callbackRef.current({ type, data });
+      };
+      next.onmessage = handle;
+      for (const eventType of EVENT_TYPES) {
+        next.addEventListener(eventType, handle as EventListener);
+      }
+    };
+
+    void connect();
     return () => {
-      source.close();
+      cancelled = true;
+      clearRetry();
+      if (source) {
+        source.close();
+        source = null;
+      }
       setStatus("off");
     };
   }, [token, engagementId, enabled]);

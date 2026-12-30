@@ -16,6 +16,11 @@ used. It does not produce an XBOW score or any parity claim.
 - `run_benchmark.py` — stdlib-only runner. Runs scans through `aegis.runner.run_scan`,
   writes the result JSON and per-case artifacts, and validates the result against the
   schema with a small built-in checker.
+- `publish_result.py` — stdlib-only publisher/verifier. Validates a result, checks
+  that each track summary matches its cases (unsupported/incomplete/error stay
+  visible) and writes an immutable copy plus `.sha256` under
+  `releases/benchmarks/<version>/`; refuses overwrite, unsafe paths and schema or
+  track mismatches. `--check` verifies an existing frozen result.
 
 ## Usage
 
@@ -63,9 +68,32 @@ top-level `tracks_requested`.
 - `summary` counts each outcome separately. The full track counts are visible; read
   `unsupported`, `incomplete`, and `error` before reading `passed`.
 
+## Publish a frozen result (V2-12)
+
+```bash
+python3 benchmarks/run_benchmark.py --out /tmp/aegis-benchmark.json
+python3 benchmarks/publish_result.py \
+  --result /tmp/aegis-benchmark.json \
+  --version v2.0.0-rc.1 \
+  --commit "$(git rev-parse --short=8 HEAD)"
+python3 benchmarks/publish_result.py --check \
+  releases/benchmarks/v2.0.0-rc.1/local-lab-smoke-<commit>.json
+```
+
+The published clean-tree local smoke result is under `releases/benchmarks/` for
+the Wave 4 commit (blind: 2 passed, 1 unsupported; hinted: 1 passed; 0
+failed/incomplete/error); see `releases/benchmarks/README.md` for the exact path,
+source commit and SHA-256. The publisher requires clean provenance and never
+overwrites an existing frozen file. See `docs/EVALUATION.md` section 12 for
+failure-list follow-ups and caps.
+
 ## Limits
 
 - Two runs on the same commit produce the same outcomes and rule sets, not identical
-  bytes: timestamps and the ephemeral loopback port change.
-- Full immutable results, multi-seed stochastic runs, reference baselines, and the
-  XBOW 104-challenge track are future work (V2-12). None exist yet.
+  bytes: timestamps, the ephemeral loopback port and artifact paths change. Each
+  result records `provenance` (source commit, dirty flag, runner/schema SHA-256,
+  scanner ruleset version); frozen publication with `benchmarks/publish_result.py`
+  refuses dirty or mismatched provenance.
+- Multi-seed stochastic runs, reference baselines, and the XBOW 104-challenge track
+  were not run (V2-12 cap). No comparative or XBOW score exists; published results
+  are deterministic local smoke results only.

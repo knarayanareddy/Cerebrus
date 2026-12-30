@@ -147,9 +147,9 @@ func (s *Server) graphqlSchema() (graphql.Schema, error) {
 					}
 				}
 				return map[string]any{
-					"engagement_id": engID,
-					"runs":          runCount,
-					"findings_total": len(findings),
+					"engagement_id":      engID,
+					"runs":               runCount,
+					"findings_total":     len(findings),
 					"findings_by_status": byStatus,
 				}, nil
 			},

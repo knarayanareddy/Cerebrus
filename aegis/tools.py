@@ -21,6 +21,9 @@ from urllib.parse import urljoin
 from aegis.models import RoE, ToolManifest
 from aegis.redaction import redact_text, truncate_text
 from aegis.scope import ParsedURL, parse_url, validate_relative_path
+from aegis.static_analysis import AST_RULESET_VERSION, scan_python_ast
+
+RULESET_VERSION = AST_RULESET_VERSION
 
 MAX_SOURCE_LIST_ENTRIES = 200
 MAX_SOURCE_LIST_DEPTH = 12
@@ -540,7 +543,12 @@ RULES: tuple[tuple[str, str, str, str, str, Callable[[int, str], list[tuple[str,
 
 
 def scan_text(text: str) -> list[dict]:
-    """Run the deterministic rule set over source text and return rule hits."""
+    """Run the deterministic rule set over source text and return rule hits.
+
+    Line/regex rules run first; the Python AST rules (``AEGIS-AST-*``) run on
+    parseable Python and use distinct rule IDs and sink fingerprints.  Results
+    are sorted by line with the original rule order as the stable tie-breaker.
+    """
     findings: list[dict] = []
     occurrence_counts: dict[tuple[str, str], int] = {}
     for line_no, line in enumerate(text.splitlines(), start=1):
@@ -567,6 +575,14 @@ def scan_text(text: str) -> list[dict]:
                         "proof_level": "OBSERVED",
                     }
                 )
+    for hit in scan_python_ast(text):
+        key = (str(hit["rule_id"]), str(hit["sink_fingerprint"]))
+        occurrence = occurrence_counts.get(key, 0)
+        occurrence_counts[key] = occurrence + 1
+        hit = dict(hit)
+        hit["occurrence"] = occurrence
+        findings.append(hit)
+    findings.sort(key=lambda item: int(item.get("line", 0) or 0))
     return findings
 
 
@@ -583,7 +599,7 @@ def _code_scan(context: ToolContext, parameters: dict) -> dict:
             "binary": True,
             "truncated": truncated,
             "bytes": len(data),
-            "ruleset_version": "1.0",
+            "ruleset_version": RULESET_VERSION,
         }
     text = data.decode("utf-8", errors="replace")
     return {
@@ -593,7 +609,7 @@ def _code_scan(context: ToolContext, parameters: dict) -> dict:
         "binary": False,
         "truncated": truncated,
         "bytes": len(data),
-        "ruleset_version": "1.0",
+        "ruleset_version": RULESET_VERSION,
     }
 
 
@@ -921,5 +937,6 @@ __all__ = [
     "default_registry",
     "scan_text",
     "RULES",
+    "RULESET_VERSION",
     "EXCLUDED_DIRS",
 ]

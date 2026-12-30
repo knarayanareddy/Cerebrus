@@ -1,0 +1,28 @@
+{
+  "schema_version": "1.0",
+  "finding_id": "fnd_compat_v1",
+  "tenant_id": "default",
+  "engagement_id": "eng_compat",
+  "title": "Legacy fixture finding",
+  "severity": "medium",
+  "status": "VALIDATED",
+  "vulnerability_class": "cross_site_scripting",
+  "asset": "repo:local/vulnlab",
+  "description": "v1.0 stored finding fixture for upgrade compatibility.",
+  "evidence_refs": ["ev_compat_v1"],
+  "proof_level": "REPRODUCED",
+  "created_by": "agent:scanner",
+  "created_at": "2026-12-29T00:00:00.000Z",
+  "updated_at": "2026-12-29T00:00:01.000Z",
+  "location": {"rule_id": "AEGIS-XSS-001", "line": 10},
+  "remediation": "Escape template output.",
+  "dedup_key": "AEGIS-XSS-001:repo:local/vulnlab:10",
+  "discovered_run_id": "run_compat_v1",
+  "validated_run_id": "run_compat_v1",
+  "validated_by": "agent:verifier",
+  "retest_run_id": null,
+  "verification_evidence_refs": ["ev_compat_v1"],
+  "history": [
+    {"at": "2026-12-29T00:00:01.000Z", "from": "TRIAGE", "to": "VALIDATED", "actor": "agent:verifier", "reason": "verified"}
+  ]
+}

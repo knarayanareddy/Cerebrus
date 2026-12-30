@@ -10,6 +10,7 @@ honestly; no broad rewrite or dependency install is attempted.
 """
 from __future__ import annotations
 
+import ast
 import difflib
 import json
 import os
@@ -266,6 +267,156 @@ def _normalize_line(line: str) -> str:
     return re.sub(r"\s+", " ", line.strip()).lower()
 
 
+def _apply_unified_diff(original_text: str, diff: str, rel_path: str) -> str | None:
+    """Strictly apply a single-file unified diff to ``original_text``.
+
+    Returns the patched text, or None when the diff is malformed, touches
+    another path, or does not apply cleanly.  No fuzz, no shell ``patch``
+    binary and no file writes happen here.
+    """
+    if not isinstance(diff, str) or not diff.strip():
+        return None
+    lines = diff.splitlines()
+    if len(lines) < 3:
+        return None
+    old_header = lines[0]
+    new_header = lines[1]
+    if not old_header.startswith("--- ") or not new_header.startswith("+++ "):
+        return None
+
+    def _header_path(line: str) -> str:
+        name = line[4:].strip().split("\t", 1)[0]
+        if name.startswith(("a/", "b/")):
+            name = name[2:]
+        return name
+
+    old_name = _header_path(old_header)
+    new_name = _header_path(new_header)
+    if old_name != new_name or old_name != rel_path:
+        return None
+    if old_name in ("", "/dev/null"):
+        return None
+    original_lines = original_text.splitlines()
+    result: list[str] = []
+    source_idx = 0
+    i = 2
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("\\"):
+            i += 1
+            continue
+        if not line.startswith("@@"):
+            return None
+        match = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
+        if not match:
+            return None
+        old_start = int(match.group(1))
+        old_count = int(match.group(2) or 1)
+        new_count = int(match.group(4) or 1)
+        start_idx = old_start - 1 if old_count > 0 else old_start
+        i += 1
+        old_block: list[str] = []
+        new_block: list[str] = []
+        old_seen = new_seen = 0
+        while i < len(lines) and not lines[i].startswith("@@"):
+            hunk_line = lines[i]
+            if hunk_line.startswith("\\"):
+                i += 1
+                continue
+            if hunk_line.startswith(" "):
+                old_block.append(hunk_line[1:])
+                new_block.append(hunk_line[1:])
+                old_seen += 1
+                new_seen += 1
+            elif hunk_line.startswith("-"):
+                old_block.append(hunk_line[1:])
+                old_seen += 1
+            elif hunk_line.startswith("+"):
+                new_block.append(hunk_line[1:])
+                new_seen += 1
+            else:
+                return None
+            i += 1
+        if old_seen != old_count or new_seen != new_count:
+            return None
+        if start_idx < source_idx or start_idx > len(original_lines):
+            return None
+        if original_lines[start_idx : start_idx + len(old_block)] != old_block:
+            return None
+        result.extend(original_lines[source_idx:start_idx])
+        result.extend(new_block)
+        source_idx = start_idx + len(old_block)
+    if i != len(lines):
+        return None
+    result.extend(original_lines[source_idx:])
+    trailing = "\n" if original_text.endswith("\n") else ""
+    return "\n".join(result) + trailing
+
+
+def _behavior_spec(rule_id: str, new_text: str, sink: str, fixed_norm: str) -> dict | None:
+    """Describe a small runtime behavior check for the patched source, if possible."""
+    try:
+        tree = ast.parse(new_text)
+    except SyntaxError:
+        return None
+    lines = new_text.splitlines()
+
+    def enclosing_function(line_no: int) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+        best: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            start = getattr(node, "lineno", 0)
+            end = getattr(node, "end_lineno", start)
+            if start <= line_no <= end:
+                if best is None or (end - start) < (getattr(best, "end_lineno", start) - getattr(best, "lineno", start)):
+                    best = node
+        return best
+
+    def one_arg_function(name: str) -> bool:
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+                positional = list(getattr(node.args, "posonlyargs", [])) + list(node.args.args)
+                defaults = len(node.args.defaults)
+                required = len(positional) - defaults
+                return len(positional) >= 1 and required <= 1
+        return False
+
+    if rule_id == "AEGIS-XSS-001" and "html.escape" in new_text:
+        for idx, line in enumerate(lines, start=1):
+            if "html.escape" in line:
+                fn = enclosing_function(idx)
+                if fn is not None and one_arg_function(fn.name):
+                    return {"kind": "xss", "func": fn.name}
+        return None
+    if rule_id == "AEGIS-SECRET-001":
+        for line in lines:
+            if "os.environ" not in line or "AEGIS_SECRET_" not in line:
+                continue
+            var_match = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
+            env_match = re.search(r"AEGIS_SECRET_[A-Za-z0-9_]+", line)
+            if var_match and env_match:
+                return {"kind": "secret", "var": var_match.group(1), "env": env_match.group(0)}
+        return None
+    if rule_id == "AEGIS-DEBUG-001":
+        for line in lines:
+            if _normalize_line(line) != fixed_norm:
+                continue
+            var_match = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
+            if var_match:
+                return {"kind": "debug", "var": var_match.group(1)}
+        return None
+    if rule_id == "AEGIS-TLS-001":
+        for idx, line in enumerate(lines, start=1):
+            if "verify=True" not in line:
+                continue
+            fn = enclosing_function(idx)
+            if fn is not None and one_arg_function(fn.name):
+                return {"kind": "tls", "func": fn.name}
+        return None
+    return None
+
+
 def _fix_secret(line: str, sink: str, rel_path: str) -> _FixResult | None:
     if not rel_path.endswith(".py"):
         return None
@@ -471,11 +622,13 @@ class RemediationWorker:
 
     def _review_specialist_proposal(
         self, finding: Any, original_text: str, rel_path: str, remediation_id: str,
+        *, worktree: Path | None = None,
     ) -> dict:
         """Ask PatchSpecialist for an advisory diff and check it against PatchConstraints.
 
-        The proposal is never applied: deterministic fixers stay authoritative.  Any
-        constraint failure records a rejection and the advisory diff is not kept.
+        An accepted advisory proposal is applied only to an isolated temporary
+        copy of the worktree and must pass sandbox compilation/tests there.  It
+        is never applied over the deterministic fixer, which remains authoritative.
         """
         result: dict = {"status": "REJECTED", "reasons": [], "applied": False}
         try:
@@ -508,8 +661,15 @@ class RemediationWorker:
                 removed += 1
         if not diff.strip():
             reasons.append("EMPTY_DIFF")
+        if not files:
+            reasons.append("DIFF_FILES_MISSING")
+        if len(files) > self.constraints.max_files:
+            reasons.append("TOO_MANY_FILES")
         if files and any(name != rel_path for name in files):
             reasons.append("SPECIALIST_TOO_MANY_FILES")
+        _redacted_diff, diff_changed = redact_text(diff)
+        if diff_changed:
+            reasons.append("SPECIALIST_SECRET_LEAK")
         if len(added_lines) > self.constraints.max_new_lines:
             reasons.append("TOO_MANY_NEW_LINES")
         if len(added_lines) + removed > self.constraints.max_changed_lines:
@@ -521,10 +681,54 @@ class RemediationWorker:
             result["reasons"] = sorted(set(reasons))
             result["root_cause"] = root_cause[:200]
             return result
+        candidate_text = _apply_unified_diff(original_text, diff, rel_path)
+        if candidate_text is None or candidate_text == original_text:
+            result["reasons"] = ["SPECIALIST_DIFF_APPLY_FAILED"]
+            result["root_cause"] = root_cause[:200]
+            return result
+        if worktree is None or not worktree.is_dir():
+            result["reasons"] = ["SPECIALIST_SANDBOX_UNAVAILABLE"]
+            result["root_cause"] = root_cause[:200]
+            return result
+        check_dir = Path(tempfile.mkdtemp(prefix="specialist-check-", dir=str(worktree.parent)))
+        try:
+            _copy_tree(worktree, check_dir)
+            target = check_dir / rel_path
+            if not target.is_file() or target.is_symlink() or not target.resolve().is_relative_to(check_dir.resolve()):
+                result["reasons"] = ["SPECIALIST_SANDBOX_TEST_FAILED"]
+                result["root_cause"] = root_cause[:200]
+                return result
+            target.write_text(candidate_text, encoding="utf-8")
+            sandbox_env = {"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8"}
+            commands: list[list[str]] = [["python3", "-m", "py_compile", rel_path]]
+            tests_dir = check_dir / "tests"
+            if tests_dir.is_dir() and any(tests_dir.glob("**/test_*.py")):
+                discover = ["python3", "-m", "unittest", "discover", "-s", "tests", "-t", "."]
+                if not (tests_dir / "__init__.py").is_file():
+                    discover = ["python3", "-m", "unittest", "discover", "-s", "tests"]
+                commands.append(discover)
+            for command in commands:
+                env = dict(sandbox_env)
+                if command[1] == "-m" and command[2] == "unittest":
+                    env["PYTHONPATH"] = str(check_dir)
+                try:
+                    proc = self._sandbox(command, cwd=check_dir, env=env, timeout_seconds=60)
+                except Exception as exc:
+                    code = getattr(exc, "code", "SPECIALIST_SANDBOX_TEST_FAILED")
+                    result["reasons"] = [code if code == "SANDBOX_UNAVAILABLE" else "SPECIALIST_SANDBOX_TEST_FAILED"]
+                    result["root_cause"] = root_cause[:200]
+                    return result
+                if int(getattr(proc, "exit_code", 1)) != 0 or bool(getattr(proc, "timed_out", False)):
+                    result["reasons"] = ["SPECIALIST_SANDBOX_TEST_FAILED"]
+                    result["root_cause"] = root_cause[:200]
+                    return result
+        finally:
+            shutil.rmtree(check_dir, ignore_errors=True)
         result["status"] = "ACCEPTED_ADVISORY"
         result["changed_lines"] = len(added_lines) + removed
         result["files"] = files
         result["root_cause"] = root_cause[:500]
+        result["sandbox_tested"] = True
         self._event(
             finding,
             "remediation.created",
@@ -634,10 +838,13 @@ class RemediationWorker:
         return None
 
     def _regression_test(self, *, remediation_id: str, finding: Finding, rel_path: str, sink: str,
-                         rule_id: str, fixed_norm: str, new_text: str) -> str:
+                         rule_id: str, fixed_norm: str, new_text: str,
+                         behavior_spec: dict | None = None) -> str:
         sink = _normalize_line(sink)
         lines = [
             '"""Generated regression test derived from AEGIS finding evidence."""',
+            "import importlib.util",
+            "import os",
             "import re",
             "import unittest",
             "from pathlib import Path",
@@ -658,6 +865,67 @@ class RemediationWorker:
             lines.append(f'        self.assertIn("AEGIS_SECRET_{env_name}", text)')
         elif rule_id == "AEGIS-XSS-001" and "html.escape" in new_text:
             lines.append('        self.assertIn("html.escape", text)')
+        if behavior_spec is not None:
+            lines += [
+                "",
+                "    def _load_target(self):",
+                "        spec = importlib.util.spec_from_file_location('aegis_target_under_test', SOURCE)",
+                "        module = importlib.util.module_from_spec(spec)",
+                "        spec.loader.exec_module(module)",
+                "        return module",
+                "",
+                "    def test_behavioral_fix(self) -> None:",
+            ]
+            kind = behavior_spec.get("kind")
+            if kind == "xss":
+                func = behavior_spec["func"]
+                lines += [
+                    "        module = self._load_target()",
+                    '        payload = "<script>alert(1)</script>"',
+                    f"        result = getattr(module, {func!r})(payload)",
+                    "        self.assertIsInstance(result, str)",
+                    "        self.assertNotIn(payload, result)",
+                    '        self.assertIn("&lt;script&gt;", result)',
+                ]
+            elif kind == "secret":
+                var = behavior_spec["var"]
+                env = behavior_spec["env"]
+                lines += [
+                    f"        env_name = {env!r}",
+                    f"        var_name = {var!r}",
+                    '        sentinel = "aegis-env-test-value"',
+                    "        prior = os.environ.get(env_name)",
+                    "        os.environ[env_name] = sentinel",
+                    "        try:",
+                    "            module = self._load_target()",
+                    "            self.assertEqual(getattr(module, var_name, None), sentinel)",
+                    "        finally:",
+                    "            if prior is None:",
+                    "                os.environ.pop(env_name, None)",
+                    "            else:",
+                    "                os.environ[env_name] = prior",
+                ]
+            elif kind == "debug":
+                var = behavior_spec["var"]
+                lines += [
+                    "        module = self._load_target()",
+                    f"        value = getattr(module, {var!r}, None)",
+                    '        self.assertIn(value, (False, 0, "0"))',
+                ]
+            elif kind == "tls":
+                func = behavior_spec["func"]
+                lines += [
+                    "        module = self._load_target()",
+                    "        calls = {}",
+                    "        class _FakeRequests:",
+                    "            @staticmethod",
+                    "            def get(*args, **kwargs):",
+                    "                calls.update(kwargs)",
+                    "                return kwargs",
+                    "        module.requests = _FakeRequests()",
+                    f"        getattr(module, {func!r})(\"http://example.invalid/\")",
+                    '        self.assertIs(calls.get("verify"), True)',
+                ]
         lines += [
             "",
             "",
@@ -807,7 +1075,7 @@ class RemediationWorker:
             return self._reject(record, finding, "FINDING_NOT_REPRODUCIBLE", actor=actor)
         if self.gateway is not None:
             record["patch_specialist"] = self._review_specialist_proposal(
-                finding, original_text, rel_path, remediation_id,
+                finding, original_text, rel_path, remediation_id, worktree=worktree,
             )
             self._save(record)
 
@@ -829,6 +1097,8 @@ class RemediationWorker:
         original_sink_removed = finding_key not in new_keys
         new_rule_hits = sorted(new_keys - old_keys)
 
+        fixed_norm = _normalize_line(fix.new_line)
+        behavior_spec = _behavior_spec(rule_id, new_text, sink, fixed_norm)
         test_rel = f"tests/test_aegis_regression_{remediation_id}.py"
         test_text = self._regression_test(
             remediation_id=remediation_id,
@@ -836,8 +1106,9 @@ class RemediationWorker:
             rel_path=rel_path,
             sink=sink,
             rule_id=rule_id,
-            fixed_norm=_normalize_line(fix.new_line),
+            fixed_norm=fixed_norm,
             new_text=new_text,
+            behavior_spec=behavior_spec,
         )
         test_path = worktree / test_rel
         test_path.parent.mkdir(parents=True, exist_ok=True)
@@ -876,7 +1147,12 @@ class RemediationWorker:
             "original_sink_removed": original_sink_removed,
             "no_new_rule_hits": not new_rule_hits,
             "new_rule_hits": [list(k) for k in new_rule_hits],
+            "regression_test_failed_on_original": False,
             "regression_test_passed": False,
+            "regression_test_behavioral": behavior_spec is not None,
+            "regression_test_behavioral_kind": (
+                behavior_spec.get("kind") if isinstance(behavior_spec, dict) else "source_assertion"
+            ),
             "project_tests_ran": False,
             "tests_passed": None,
             "success": False,
@@ -885,10 +1161,36 @@ class RemediationWorker:
         if failures:
             return self._reject(record, finding, failures[0], actor=actor, verification=verification)
 
+        sandbox_env = {"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8"}
+        # Behavioral regression test: it must fail on the unpatched clean copy
+        # for the same rule reason, then pass after the fix is applied.
+        try:
+            original_proc = self._sandbox(
+                ["python3", test_rel],
+                cwd=worktree,
+                env=sandbox_env,
+                timeout_seconds=60,
+            )
+        except RemediationError as exc:
+            return self._reject(record, finding, exc.code, actor=actor, verification=verification)
+        except Exception as exc:
+            if getattr(exc, "code", "") == "SANDBOX_UNAVAILABLE":
+                return self._reject(record, finding, "SANDBOX_UNAVAILABLE", actor=actor, verification=verification)
+            return self._reject(record, finding, "SANDBOX_FAILED", actor=actor, verification=verification)
+        original_failed = int(getattr(original_proc, "exit_code", 1)) != 0 and not bool(
+            getattr(original_proc, "timed_out", False)
+        )
+        verification["regression_test_failed_on_original"] = original_failed
+        if not original_failed:
+            failures.append("REGRESSION_TEST_PASSED_ON_ORIGINAL")
+            verification["failures"] = list(failures)
+            return self._reject(
+                record, finding, "REGRESSION_TEST_PASSED_ON_ORIGINAL", actor=actor, verification=verification
+            )
+
         work_file.write_text(new_text, encoding="utf-8")
 
         # Run the generated regression test and any existing project tests in the sandbox.
-        sandbox_env = {"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8"}
         try:
             regression_proc = self._sandbox(
                 ["python3", test_rel],

@@ -39,6 +39,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	cfg.ConsoleDir = filepath.Join(dir, "console")
 	cfg.SSEPollInterval = 15 * time.Millisecond
 	cfg.SSEHeartbeat = 40 * time.Millisecond
+	cfg.MFAKey = []byte("0123456789abcdef0123456789abcdef")
 	srv := New(st, cfg)
 	srv.SetLogger(log.New(io.Discard, "", 0))
 	// Bootstrap admin.
@@ -541,9 +542,15 @@ func TestSSEReplayAndLiveEvents(t *testing.T) {
 	env.seedEngagement("eng_lab")
 	first := env.st.AppendEvent(store.Event{TenantID: "default", EngagementID: "eng_lab", Type: "run.created", JSON: map[string]any{"event_id": "evt_1", "type": "run.created", "hello": "world"}})
 
+	ticketResp := env.do("POST", "/api/v1/events/ticket", env.token, map[string]any{"engagement_id": "eng_lab"})
+	ticketBody := decodeBody(t, ticketResp)
+	if ticketResp.StatusCode != 201 {
+		t.Fatalf("ticket mint: %d %v", ticketResp.StatusCode, ticketBody)
+	}
+	ticket := ticketBody["ticket"].(string)
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", env.http.URL+"/api/v1/events/stream?engagement_id=eng_lab&token="+env.token, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", env.http.URL+"/api/v1/events/stream?engagement_id=eng_lab&ticket="+ticket, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -592,7 +599,18 @@ func TestSSEReplayAndLiveEvents(t *testing.T) {
 	r2 := env.do("GET", "/api/v1/events/stream?engagement_id=eng_lab", "", nil)
 	decodeBody(t, r2)
 	if r2.StatusCode != 401 {
-		t.Fatalf("sse without token: %d", r2.StatusCode)
+		t.Fatalf("sse without ticket: %d", r2.StatusCode)
+	}
+	// Tokens in URLs are rejected; the same ticket cannot be reused.
+	r3 := env.do("GET", "/api/v1/events/stream?engagement_id=eng_lab&token="+env.token, "", nil)
+	r3Body := decodeBody(t, r3)
+	if r3.StatusCode != 401 || r3Body["error"].(map[string]any)["code"] != "TOKEN_IN_QUERY_FORBIDDEN" {
+		t.Fatalf("token query must be rejected: %d %v", r3.StatusCode, r3Body)
+	}
+	r4 := env.do("GET", "/api/v1/events/stream?engagement_id=eng_lab&ticket="+ticket, "", nil)
+	decodeBody(t, r4)
+	if r4.StatusCode != 401 {
+		t.Fatalf("reused ticket: %d", r4.StatusCode)
 	}
 }
 
@@ -707,6 +725,7 @@ func TestHealthReadyMetricsAndBootstrap(t *testing.T) {
 	st := store.NewMemoryStore()
 	cfg := DefaultConfig()
 	cfg.RunsDir = filepath.Join(t.TempDir(), "runs")
+	cfg.MetricsToken = "metrics-secret-token-123"
 	srv := New(st, cfg)
 	srv.SetLogger(log.New(io.Discard, "", 0))
 	ts := httptest.NewServer(srv.Handler())
@@ -725,9 +744,20 @@ func TestHealthReadyMetricsAndBootstrap(t *testing.T) {
 	resp.Body.Close()
 	st.FailPing = false
 	st.PutDoc("runs", "run_1", "default", "eng", map[string]any{"run_id": "run_1"})
+	// Metrics fail closed without the admin token or configured metrics token.
 	resp, _ = client.Get(ts.URL + "/metrics")
+	resp.Body.Close()
+	if resp.StatusCode != 401 {
+		t.Fatalf("anonymous metrics: %d", resp.StatusCode)
+	}
+	metricReq, _ := http.NewRequest("GET", ts.URL+"/metrics", nil)
+	metricReq.Header.Set("Authorization", "Bearer metrics-secret-token-123")
+	resp, _ = client.Do(metricReq)
 	raw, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("metrics with token: %d", resp.StatusCode)
+	}
 	text := string(raw)
 	for _, want := range []string{"aegis_runs_total 1", "aegis_queue_depth", "aegis_http_requests_total", "aegis_outbox_lag_seconds"} {
 		if !strings.Contains(text, want) {

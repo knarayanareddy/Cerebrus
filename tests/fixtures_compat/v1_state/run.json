@@ -1,0 +1,18 @@
+{
+  "schema_version": "1.0",
+  "run_id": "run_compat_v1",
+  "tenant_id": "default",
+  "engagement_id": "eng_compat",
+  "status": "COMPLETED",
+  "kind": "scan",
+  "engine": "deterministic",
+  "started_at": "2026-12-29T00:00:00.000Z",
+  "finished_at": "2026-12-29T00:00:02.000Z",
+  "roe_revision": 1,
+  "roe_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "exit_code": 2,
+  "counts": {"confirmed": 1, "candidates": 0},
+  "incomplete_reasons": [],
+  "coverage": {"repo:local/vulnlab": {"source": "covered", "web": "skipped"}},
+  "evidence_refs": ["ev_compat_v1"]
+}

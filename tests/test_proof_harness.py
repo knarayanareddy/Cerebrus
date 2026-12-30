@@ -16,9 +16,12 @@ from aegis.evidence import EvidenceStore
 from aegis.models import Action, BudgetState, PolicyRequest, RoE, new_id
 from aegis.policy import evaluate_action
 from aegis.proof_harnesses import (
+    PROOF_CONTRACT_VERSION,
     PROOF_HARNESS_TOOL,
     _HARNESS_SCRIPT,
+    proof_plugin,
     register_proof_harness_tools,
+    verify_harness_payload,
 )
 from aegis.roe import approve_roe
 from aegis.scope import ScopeMatcher
@@ -149,7 +152,20 @@ class ProofHarnessToolTests(unittest.TestCase):
             })
         self.assertEqual(ctx4.exception.code, "LAB_ONLY_TARGET")
 
+    def _put_finding(self, finding_id: str, rule_id: str, vuln_class: str = "access_control") -> None:
+        self.store.put(
+            "findings", finding_id,
+            {
+                "finding_id": finding_id, "tenant_id": "default", "engagement_id": "eng_p",
+                "asset": "repo:local/test", "status": "VALIDATED",
+                "vulnerability_class": vuln_class,
+                "location": {"rule_id": rule_id},
+            },
+            tenant_id="default", engagement_id="eng_p",
+        )
+
     def test_success_envelope_requires_cleanup_and_bounds_requests(self):
+        self._put_finding("fnd_idor", "AEGIS-IDOR-001")
         fake = SimpleNamespace(
             exit_code=0,
             stdout=json.dumps({"impact_demonstrated": True, "observations": ["probe_status=200;control_status=403"], "requests_made": 2}),
@@ -159,13 +175,19 @@ class ProofHarnessToolTests(unittest.TestCase):
             out = self.registry.execute(PROOF_HARNESS_TOOL, self.ctx, {
                 "asset": "repo:local/test", "url": "http://127.0.0.1:8080/probe",
                 "control_url": "http://127.0.0.1:8080/control", "harness": "auth_diff",
-                "finding_id": "fnd_1", "canary": "AEGISCANARY01",
+                "finding_id": "fnd_idor", "canary": "AEGISCANARY01",
             })
         self.assertTrue(out["impact_demonstrated"])
         self.assertEqual(out["proof_level"], "IMPACT_DEMONSTRATED")
         self.assertEqual(out["cleanup"], "sandbox_destroyed")
         self.assertEqual(out["harness"], "auth_diff")
-        self.assertEqual(out["rule_id"], "AEGIS-XSS-001")
+        self.assertEqual(out["rule_id"], "AEGIS-IDOR-001")
+        self.assertEqual(out["contract_version"], PROOF_CONTRACT_VERSION)
+        self.assertEqual(out["plugin"], "auth_diff")
+        self.assertEqual(out["impact_result"], "impact_demonstrated")
+        self.assertEqual(out["preconditions"], list(proof_plugin("auth_diff").preconditions))
+        self.assertRegex(out["artifact_hashes"]["observable_sha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(verify_harness_payload(out), (True, ""))
         self.assertEqual(runner.call_args.kwargs["network"], "loopback")
         self.assertFalse(runner.call_args.kwargs["allow_insecure"])
 
@@ -195,6 +217,8 @@ class ProofHarnessToolTests(unittest.TestCase):
                                   env=env, capture_output=True, text=True, timeout=15)
             result = json.loads(proc.stdout.strip().splitlines()[-1])
             self.assertTrue(result["impact_demonstrated"])
+            self.assertEqual(result["impact_result"], "impact_demonstrated")
+            self.assertIn("control_result", result)
             env.update({
                 "AEGIS_HARNESS": "auth_diff",
                 "AEGIS_URL": f"http://127.0.0.1:{port}/probe",
@@ -204,6 +228,8 @@ class ProofHarnessToolTests(unittest.TestCase):
                                    env=env, capture_output=True, text=True, timeout=15)
             result2 = json.loads(proc2.stdout.strip().splitlines()[-1])
             self.assertTrue(result2["impact_demonstrated"])
+            self.assertEqual(result2["impact_result"], "impact_demonstrated")
+            self.assertIn("status_control", result2["control_result"])
             env.update({"AEGIS_HARNESS": "reflected_canary", "AEGIS_URL": f"http://127.0.0.1:{port}/reflect"})
             proc3 = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", _HARNESS_SCRIPT],
                                    env=env, capture_output=True, text=True, timeout=15)
@@ -266,6 +292,31 @@ class ProofHarnessToolTests(unittest.TestCase):
             server_a.server_close()
             server_b.shutdown()
             server_b.server_close()
+
+    def test_harness_must_match_finding_rule_and_class(self):
+        # sql_canary is declared only for AEGIS-SQL-001; an XSS finding is rejected.
+        with self.assertRaises(ToolError) as ctx:
+            self.registry.execute(PROOF_HARNESS_TOOL, self.ctx, {
+                "asset": "repo:local/test", "url": "http://127.0.0.1:8080/", "harness": "sql_canary",
+                "finding_id": "fnd_1",
+            })
+        self.assertEqual(ctx.exception.code, "PROOF_UNAVAILABLE")
+        # Rule matches but the finding vulnerability class is wrong.
+        self._put_finding("fnd_xss_wrong_class", "AEGIS-XSS-001", vuln_class="sql_injection")
+        with self.assertRaises(ToolError) as ctx2:
+            self.registry.execute(PROOF_HARNESS_TOOL, self.ctx, {
+                "asset": "repo:local/test", "url": "http://127.0.0.1:8080/", "harness": "xss_canary",
+                "finding_id": "fnd_xss_wrong_class",
+            })
+        self.assertEqual(ctx2.exception.code, "PROOF_UNAVAILABLE")
+        # auth_diff is reserved for the IDOR rule, not XSS/SQL/SECRET.
+        with self.assertRaises(ToolError) as ctx3:
+            self.registry.execute(PROOF_HARNESS_TOOL, self.ctx, {
+                "asset": "repo:local/test", "url": "http://127.0.0.1:8080/probe",
+                "control_url": "http://127.0.0.1:8080/control", "harness": "auth_diff",
+                "finding_id": "fnd_1",
+            })
+        self.assertEqual(ctx3.exception.code, "PROOF_UNAVAILABLE")
 
     def test_missing_or_mismatched_finding_fails_closed(self):
         with self.assertRaises(ToolError) as ctx:

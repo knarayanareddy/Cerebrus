@@ -6,9 +6,11 @@ info:
     REST, SSE, and read-only GraphQL API for Cerebrus — AEGIS v1.0.
     Authorized use only: test systems you own or have explicit written permission to assess.
     Authentication uses an opaque bearer session token from /api/v1/auth/login or an
-    API token (`aegis_...`) with scoped roles. The control plane never holds the
-    operator signing key: approvals, scans, remediation, and retests are queued as
-    jobs and executed by the Python worker.
+    API token (`aegis_...`) with scoped roles. Browser SSE clients use
+    short-lived single-use stream tickets from /api/v1/events/ticket; tokens in
+    URL query strings are rejected. Local accounts may enable TOTP MFA. The
+    control plane never holds the operator signing key: approvals, scans,
+    remediation, and retests are queued as jobs and executed by the Python worker.
 servers:
   - url: http://127.0.0.1:8080
     description: Local development listener
@@ -53,14 +55,16 @@ paths:
   /metrics:
     get:
       tags: [health]
-      summary: Prometheus metrics
-      security: []
+      summary: Prometheus metrics (admin bearer token or AEGIS_METRICS_TOKEN)
+      description: Anonymous scrapes fail closed with 401.
+      security: [{bearerAuth: []}]
       responses:
         "200":
           description: Prometheus text exposition format
           content:
             text/plain:
               schema: {type: string}
+        "401": {$ref: "#/components/responses/Unauthorized"}
   /api/v1/auth/login:
     post:
       tags: [auth]
@@ -78,8 +82,32 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/LoginResponse"}
+        "202":
+          description: MFA required; single-use challenge returned instead of a session token
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/MFAChallenge"}
         "400": {description: Invalid input, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
         "401": {description: Invalid credentials, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
+        "429": {description: Too many attempts, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
+  /api/v1/auth/mfa:
+    post:
+      tags: [auth]
+      summary: Complete an MFA login with a single-use challenge and TOTP code
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [challenge, code], additionalProperties: false, properties: {challenge: {type: string}, code: {type: string, pattern: "^[0-9]{6}$"}}}
+      responses:
+        "200":
+          description: Session token
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/LoginResponse"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {description: Invalid/replayed challenge or code, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
         "429": {description: Too many attempts, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
   /api/v1/auth/logout:
     post:
@@ -125,6 +153,51 @@ paths:
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "409": {description: Username already exists, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
+  /api/v1/users/{id}/mfa/enroll:
+    post:
+      tags: [auth]
+      summary: Start TOTP MFA enrollment (self or admin)
+      security: [{bearerAuth: []}]
+      responses:
+        "200": {description: Secret and otpauth provisioning URI returned once, content: {application/json: {schema: {$ref: "#/components/schemas/MFAEnrollment"}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {description: MFA already enabled, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
+  /api/v1/users/{id}/mfa/confirm:
+    post:
+      tags: [auth]
+      summary: Confirm TOTP MFA enrollment with a code (self or admin)
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [code], additionalProperties: false, properties: {code: {type: string, pattern: "^[0-9]{6}$"}}}
+      responses:
+        "200": {description: MFA enabled, content: {application/json: {schema: {type: object, properties: {user_id: {type: string}, mfa_enabled: {type: boolean}}}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {description: Invalid or replayed code, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {description: No pending enrollment, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
+  /api/v1/users/{id}/mfa:
+    delete:
+      tags: [auth]
+      summary: Disable TOTP MFA with a fresh code (self or admin)
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [code], additionalProperties: false, properties: {code: {type: string, pattern: "^[0-9]{6}$"}}}
+      responses:
+        "200": {description: MFA disabled, content: {application/json: {schema: {type: object, properties: {user_id: {type: string}, mfa_enabled: {type: boolean}}}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {description: Invalid or replayed code, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {description: MFA not enabled, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
   /api/v1/tokens:
     get:
       tags: [auth]
@@ -449,6 +522,21 @@ paths:
       responses:
         "200": {description: Events, content: {application/json: {schema: {$ref: "#/components/schemas/EventsPage"}}}}
         "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/v1/events/ticket:
+    post:
+      tags: [events]
+      summary: Mint a single-use short-lived SSE stream ticket
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false, properties: {engagement_id: {type: string, maxLength: 128}}}
+      responses:
+        "201": {description: Stream ticket bound to user/tenant/engagement, content: {application/json: {schema: {$ref: "#/components/schemas/StreamTicket"}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
   /api/v1/events/stream:
     get:
       tags: [events]
@@ -458,14 +546,16 @@ paths:
         `data: <event JSON>`. Supports `Last-Event-ID` (or `after_seq`) replay from the
         append-only events table, live notifications via PostgreSQL LISTEN/NOTIFY
         with a 1 s polling fallback, and a `: keepalive` comment every 15 s.
-        Authentication accepts the Authorization header or `?token=` (EventSource).
+        Browsers authenticate with a single-use `?ticket=` from
+        POST /api/v1/events/ticket; non-browser clients may use the Authorization
+        header. `?token=` in the URL is rejected with 401 TOKEN_IN_QUERY_FORBIDDEN.
       security:
         - bearerAuth: []
-        - tokenQuery: []
+        - {}
       parameters:
         - {name: engagement_id, in: query, schema: {type: string}}
         - {name: after_seq, in: query, schema: {type: integer, default: 0}}
-        - {name: token, in: query, schema: {type: string}, description: Session or API token for EventSource clients}
+        - {name: ticket, in: query, schema: {type: string}, description: Single-use short-lived stream ticket for EventSource clients}
         - {name: Last-Event-ID, in: header, schema: {type: integer}}
       responses:
         "200":
@@ -473,7 +563,7 @@ paths:
           content:
             text/event-stream:
               schema: {type: string}
-        "401": {$ref: "#/components/responses/Unauthorized"}
+        "401": {description: Missing/invalid ticket or bearer token, expired/reused ticket, or token in query, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
         "403": {$ref: "#/components/responses/Forbidden"}
   /api/v1/graphql:
     post:
@@ -504,11 +594,6 @@ components:
       type: http
       scheme: bearer
       description: Session token from login or scoped API token.
-    tokenQuery:
-      type: apiKey
-      in: query
-      name: token
-      description: Only accepted on /api/v1/events/stream for EventSource clients.
   parameters:
     EngagementId:
       name: id
@@ -578,6 +663,26 @@ components:
         token_type: {type: string, enum: [Bearer]}
         expires_at: {type: string, format: date-time}
         user: {$ref: "#/components/schemas/User"}
+    MFAChallenge:
+      type: object
+      properties:
+        mfa_required: {type: boolean, enum: [true]}
+        challenge: {type: string}
+        expires_at: {type: string, format: date-time}
+    MFAEnrollment:
+      type: object
+      properties:
+        user_id: {type: string}
+        mfa_enabled: {type: boolean}
+        secret: {type: string, description: Returned once at enrollment; never logged}
+        provisioning_uri: {type: string}
+    StreamTicket:
+      type: object
+      properties:
+        ticket: {type: string}
+        token_type: {type: string, enum: [StreamTicket]}
+        engagement_id: {type: string}
+        expires_at: {type: string, format: date-time}
     User:
       type: object
       properties:
@@ -586,6 +691,7 @@ components:
         role: {type: string, enum: [viewer, operator, approver, admin]}
         created_at: {type: string, format: date-time}
         disabled: {type: boolean}
+        mfa_enabled: {type: boolean}
     APIToken:
       type: object
       properties:
