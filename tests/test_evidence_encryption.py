@@ -9,9 +9,11 @@ from pathlib import Path
 
 from aegis.crypto import (
     AEAD_LABEL_LEGACY,
+    AEAD_LABEL_V2_NATIVE,
     AEAD_LABEL_V2_PURE,
     aead_decrypt,
     aead_encrypt,
+    crypto_info,
     derive_key,
     generate_signing_key,
     is_encrypted,
@@ -26,6 +28,11 @@ from aegis.evidence import (
 )
 
 LAB_KEY = "sk-lab-not-a-real-key-0123456789"
+ACTIVE_AEAD_LABEL = crypto_info()["aead"]["active_label"]
+
+
+def _other_aead_label(label: str) -> str:
+    return AEAD_LABEL_V2_PURE if label == AEAD_LABEL_V2_NATIVE else AEAD_LABEL_V2_NATIVE
 
 
 class EncryptedEvidenceStoreTests(unittest.TestCase):
@@ -51,7 +58,7 @@ class EncryptedEvidenceStoreTests(unittest.TestCase):
     def test_put_encrypts_files_and_keeps_plaintext_hashes(self):
         art = self.put()
         self.assertTrue(art.encrypted)
-        self.assertEqual(art.encryption, AEAD_LABEL_V2_PURE)
+        self.assertEqual(art.encryption, ACTIVE_AEAD_LABEL)
         raw_file = self.store.raw_path("eng_enc", art.sha256)
         red_file = self.store.redacted_path("eng_enc", art.redacted_sha256)
         raw_stored = raw_file.read_bytes()
@@ -78,7 +85,7 @@ class EncryptedEvidenceStoreTests(unittest.TestCase):
         self.assertNotIn(LAB_KEY, meta_text)
         meta = json.loads(meta_text)
         self.assertTrue(meta["encrypted"])
-        self.assertEqual(meta["encryption"], AEAD_LABEL_V2_PURE)
+        self.assertEqual(meta["encryption"], ACTIVE_AEAD_LABEL)
 
     def test_legacy_aegis1_artifact_still_reads_and_verifies(self):
         from aegis.evidence import _aad
@@ -344,7 +351,7 @@ class KeyRotationTests(unittest.TestCase):
         self.assertEqual(len(updated), 3)
         for old_art, new_art in zip([first, second, duplicate], updated):
             self.assertTrue(new_art.encrypted)
-            self.assertEqual(new_art.encryption, AEAD_LABEL_V2_PURE)
+            self.assertEqual(new_art.encryption, ACTIVE_AEAD_LABEL)
             self.assertEqual(new_art.sha256, old_art.sha256)
             meta = json.loads(self.store.meta_path("eng_rot", new_art.evidence_id).read_text())
             self.assertEqual(meta["encryption"], new_art.encryption)
@@ -376,7 +383,7 @@ class KeyRotationTests(unittest.TestCase):
         )
         rotated_plain = plain_store.rekey([plain_art], self.new_key)[0]
         self.assertTrue(rotated_plain.encrypted)
-        self.assertEqual(rotated_plain.encryption, AEAD_LABEL_V2_PURE)
+        self.assertEqual(rotated_plain.encryption, ACTIVE_AEAD_LABEL)
         self.assertEqual(EvidenceStore(self.base / "plain", cipher_key=self.new_key).get_raw(rotated_plain), b"plain text")
 
     def test_rekey_rejects_bad_new_key(self):
@@ -423,9 +430,9 @@ class KeyRotationTests(unittest.TestCase):
         self.assertTrue(self.store.verify(persisted))
 
         updated = self.store.rekey([legacy], self.new_key, store=db)
-        self.assertEqual(updated[0].encryption, AEAD_LABEL_V2_PURE)
+        self.assertEqual(updated[0].encryption, ACTIVE_AEAD_LABEL)
         updated_doc = db.get("evidence", legacy.evidence_id)
-        self.assertEqual(updated_doc["encryption"], AEAD_LABEL_V2_PURE)
+        self.assertEqual(updated_doc["encryption"], ACTIVE_AEAD_LABEL)
         new_store = EvidenceStore(self.base / "evidence", cipher_key=self.new_key)
         self.assertTrue(new_store.verify(updated_doc))
         self.assertEqual(new_store.get_raw(updated_doc), plain_raw)
@@ -468,7 +475,7 @@ class KeyRotationTests(unittest.TestCase):
         legacy, _plain = self._make_legacy_record()
         save_artifact(db, legacy)
         updated = self.store.rekey([legacy], self.new_key)
-        self.assertEqual(updated[0].encryption, AEAD_LABEL_V2_PURE)
+        self.assertEqual(updated[0].encryption, ACTIVE_AEAD_LABEL)
         # Without store=, the persisted record keeps the legacy label and fails closed.
         self.assertEqual(db.get("evidence", legacy.evidence_id)["encryption"], AEAD_LABEL_LEGACY)
         new_store = EvidenceStore(self.base / "evidence", cipher_key=self.new_key)
@@ -477,7 +484,7 @@ class KeyRotationTests(unittest.TestCase):
     def test_encryption_label_mismatch_fails_closed(self):
         art = self.make()
         tampered = dict(art.to_dict())
-        tampered["encryption"] = "chacha20-poly1305:v2:native"
+        tampered["encryption"] = _other_aead_label(art.encryption)
         with self.assertRaises(EvidenceIntegrityError) as ctx:
             self.store.get_raw(tampered)
         self.assertEqual(ctx.exception.code, "ENCRYPTION_LABEL_MISMATCH")
@@ -505,7 +512,7 @@ class KeyRotationTests(unittest.TestCase):
         # Label tamper in the bundle manifest is rejected.
         manifest_path = bundle / "manifest.json"
         manifest = json.loads(manifest_path.read_text())
-        manifest["artifacts"][0]["encryption"] = "chacha20-poly1305:v2:native"
+        manifest["artifacts"][0]["encryption"] = _other_aead_label(manifest["artifacts"][0]["encryption"])
         manifest_path.write_text(json.dumps(manifest))
         tampered = EvidenceStore.verify_bundle(bundle, cipher_key=self.new_key)
         self.assertFalse(tampered["valid"])

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from aegis.crypto import derive_key, generate_signing_key
+from aegis.crypto import crypto_info, derive_key, generate_signing_key
 from aegis.evidence import EvidenceStore
 from aegis.models import EXIT_CANCELLED, EXIT_FINDINGS, EXIT_INVALID, EXIT_PAUSED, EXIT_POLICY, SEVERITY_ORDER
 from aegis.runner import FileRunControl, run_scan
@@ -15,6 +15,7 @@ from aegis.store import Store
 from tests.test_runner import LabServer, SOURCE_ASSET, SOURCE_ROOT, make_roe
 
 LAB_SECRET = "sk-lab-not-a-real-key-0123456789"
+ACTIVE_AEAD_LABEL = crypto_info()["aead"]["active_label"]
 
 
 class _StubTelemetry:
@@ -105,7 +106,7 @@ class StoreInjectionAndKeyTests(unittest.TestCase):
                 self.assertTrue(findings)
                 artifact = store.get("evidence", findings[0]["evidence_refs"][0])
                 self.assertTrue(artifact["encrypted"])
-                self.assertEqual(artifact["encryption"], "chacha20-poly1305:v2:pure")
+                self.assertEqual(artifact["encryption"], ACTIVE_AEAD_LABEL)
                 plain_store = EvidenceStore(out_path / "evidence-store", cipher_key=cipher_key)
                 self.assertTrue(plain_store.verify(artifact))
                 raw_bytes = plain_store.get_raw(artifact)

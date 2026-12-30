@@ -135,10 +135,12 @@ class BackendSelectionTests(unittest.TestCase):
 
 
 class VersionedAeadTests(unittest.TestCase):
-    def test_default_pure_output_is_versioned_and_legacy_still_verifies(self):
+    def test_default_output_is_versioned_and_legacy_still_verifies(self):
         blob = aead_encrypt(b"k" * 32, b"payload", aad=b"a")
         self.assertTrue(blob.startswith(b"AEGIS2"))
-        self.assertEqual(aead_algorithm_label(blob), AEAD_LABEL_V2_PURE)
+        expected = crypto_info()["aead"]["active_label"]
+        self.assertIn(expected, (AEAD_LABEL_V2_NATIVE, AEAD_LABEL_V2_PURE))
+        self.assertEqual(aead_algorithm_label(blob), expected)
         self.assertTrue(is_encrypted(blob))
         self.assertEqual(aead_decrypt(b"k" * 32, blob, aad=b"a"), b"payload")
         # Legacy AEGIS1 blobs are only emitted on explicit request and still verify.
