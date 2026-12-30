@@ -226,6 +226,51 @@ EVENT_TYPES = (
     "job.queued",
     "job.completed",
     "job.failed",
+    # v2 Wave 3 additions (ADR-0014)
+    "goal.created",
+    "goal.updated",
+    "goal.completed",
+    "goal.failed",
+    "intent.created",
+    "intent.claimed",
+    "intent.completed",
+    "intent.failed",
+    "intent.released",
+    "fact.recorded",
+    "frontier.updated",
+    "memory.invalidated",
+    "embedding.reindexed",
+    "proxy.receipt",
+    "browser.session.started",
+    "browser.session.ended",
+)
+
+# v2 Wave 3 planner vocabulary (ADR-0014).
+GOAL_STATUSES = (
+    "PENDING",
+    "ACTIVE",
+    "BLOCKED",
+    "COMPLETED",
+    "FAILED",
+    "CANCELLED",
+)
+INTENT_STATUSES = (
+    "PENDING",
+    "CLAIMED",
+    "RUNNING",
+    "COMPLETED",
+    "FAILED",
+    "BLOCKED",
+    "CANCELLED",
+)
+FACT_KINDS = (
+    "observation",
+    "asset",
+    "endpoint",
+    "finding",
+    "coverage",
+    "blocked",
+    "note",
 )
 
 # Finding statuses that count as confirmed (validated or beyond).
@@ -412,6 +457,174 @@ class Intent:
     status: str = "PENDING"
     created_at: str = field(default_factory=utc_now)
     schema_version: str = SCHEMA_VERSION
+    # v2 Wave 3 additive fields (ADR-0014). All default so v1.0 callers stay valid.
+    goal_id: str = ""
+    kind: str = ""
+    parameters: dict = field(default_factory=dict)
+    depends_on: list[str] = field(default_factory=list)
+    lease_owner: str | None = None
+    lease_expires_at: str | None = None
+    fence_token: int = 0
+    attempts: int = 0
+    max_attempts: int = 3
+    priority: int = 0
+    updated_at: str = field(default_factory=utc_now)
+
+    def to_dict(self) -> dict:
+        return _plain(self.__dict__)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Intent":
+        return cls(
+            intent_id=data["intent_id"],
+            tenant_id=data.get("tenant_id", "default"),
+            engagement_id=data["engagement_id"],
+            objective_id=data.get("objective_id", ""),
+            tool=data.get("tool", ""),
+            description=data.get("description", ""),
+            status=data.get("status", "PENDING"),
+            created_at=data.get("created_at", utc_now()),
+            schema_version=data.get("schema_version", SCHEMA_VERSION),
+            goal_id=data.get("goal_id", ""),
+            kind=data.get("kind", ""),
+            parameters=dict(data.get("parameters") or {}),
+            depends_on=list(data.get("depends_on") or []),
+            lease_owner=data.get("lease_owner"),
+            lease_expires_at=data.get("lease_expires_at"),
+            fence_token=int(data.get("fence_token", 0)),
+            attempts=int(data.get("attempts", 0)),
+            max_attempts=int(data.get("max_attempts", 3)),
+            priority=int(data.get("priority", 0)),
+            updated_at=data.get("updated_at", data.get("created_at", utc_now())),
+        )
+
+
+@dataclass
+class Goal:
+    """Durable engagement goal. Never authoritative for scope or findings."""
+
+    goal_id: str
+    tenant_id: str
+    engagement_id: str
+    run_id: str
+    title: str
+    description: str = ""
+    status: str = "PENDING"
+    status_reason: str = ""
+    created_by: str = "system"
+    evidence_refs: list[str] = field(default_factory=list)
+    created_at: str = field(default_factory=utc_now)
+    updated_at: str = field(default_factory=utc_now)
+    schema_version: str = SCHEMA_VERSION
+
+    def to_dict(self) -> dict:
+        return _plain(self.__dict__)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Goal":
+        return cls(
+            goal_id=data["goal_id"],
+            tenant_id=data.get("tenant_id", "default"),
+            engagement_id=data["engagement_id"],
+            run_id=data.get("run_id", ""),
+            title=data.get("title", ""),
+            description=data.get("description", ""),
+            status=data.get("status", "PENDING"),
+            status_reason=data.get("status_reason", ""),
+            created_by=data.get("created_by", "system"),
+            evidence_refs=list(data.get("evidence_refs") or []),
+            created_at=data.get("created_at", utc_now()),
+            updated_at=data.get("updated_at", utc_now()),
+            schema_version=data.get("schema_version", SCHEMA_VERSION),
+        )
+
+
+@dataclass
+class EvidenceLink:
+    """Fact-to-evidence link with action lineage. Never a trust grant."""
+
+    fact_id: str
+    evidence_id: str
+    action_id: str
+    tenant_id: str
+    engagement_id: str
+    sha256: str = ""
+    created_at: str = field(default_factory=utc_now)
+
+    def to_dict(self) -> dict:
+        return _plain(self.__dict__)
+
+
+@dataclass
+class Fact:
+    """Durable observation with mandatory action and evidence lineage."""
+
+    fact_id: str
+    tenant_id: str
+    engagement_id: str
+    goal_id: str
+    intent_id: str
+    action_id: str
+    kind: str
+    statement: str
+    asset: str = ""
+    data: dict = field(default_factory=dict)
+    evidence_refs: list[str] = field(default_factory=list)
+    provenance: dict = field(default_factory=dict)
+    created_at: str = field(default_factory=utc_now)
+    schema_version: str = SCHEMA_VERSION
+
+    def to_dict(self) -> dict:
+        return _plain(self.__dict__)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Fact":
+        return cls(
+            fact_id=data["fact_id"],
+            tenant_id=data.get("tenant_id", "default"),
+            engagement_id=data["engagement_id"],
+            goal_id=data.get("goal_id", ""),
+            intent_id=data.get("intent_id", ""),
+            action_id=data.get("action_id", ""),
+            kind=data.get("kind", "observation"),
+            statement=data.get("statement", ""),
+            asset=data.get("asset", ""),
+            data=dict(data.get("data") or {}),
+            evidence_refs=list(data.get("evidence_refs") or []),
+            provenance=dict(data.get("provenance") or {}),
+            created_at=data.get("created_at", utc_now()),
+            schema_version=data.get("schema_version", SCHEMA_VERSION),
+        )
+
+
+@dataclass
+class AssetAnchor:
+    """Exploration anchor attached to an asset and evidence."""
+
+    anchor_id: str
+    tenant_id: str
+    engagement_id: str
+    asset: str
+    anchor: str
+    kind: str = "asset"
+    evidence_refs: list[str] = field(default_factory=list)
+    created_at: str = field(default_factory=utc_now)
+    schema_version: str = SCHEMA_VERSION
+
+    def to_dict(self) -> dict:
+        return _plain(self.__dict__)
+
+
+@dataclass
+class EmbeddingIndex:
+    """Version record for an embedding provider/model used by memory."""
+
+    embedding_version: str
+    model: str
+    dimensions: int
+    provider: str = "hashed"
+    status: str = "active"
+    created_at: str = field(default_factory=utc_now)
 
     def to_dict(self) -> dict:
         return _plain(self.__dict__)
@@ -754,4 +967,13 @@ COLLECTIONS = (
     "graph",
     "sessions",
     "watches",
+    # v2 Wave 3 additions (ADR-0014)
+    "goals",
+    "facts",
+    "evidence_links",
+    "anchors",
+    "intent_executions",
+    "embedding_index",
+    "proxy_receipts",
+    "browser_events",
 )

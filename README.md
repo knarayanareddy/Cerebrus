@@ -1,42 +1,48 @@
 # Cerebrus — AEGIS v1.0
 
-**Authorized, evidence-first red-team tool.** v1.0 extends the v0.1 core with remediation, an OS sandbox, R2/R3 validation, a Go/PostgreSQL control plane, and a React console.
+**Evidence-first authorized assessment platform.** v1.0 extends the v0.1 core with a constrained fix-and-retest loop, an OS sandbox, R2/R3 lab validation, a Go/PostgreSQL control plane, and a React console. It is inspired by patterns from Decepticon, PentAGI, ARTEX and Strix. It is **not** a drop-in replacement for them, is **not** production ready, and does **not** claim to be better than all four. Pinned baselines and the capability matrix are in [docs/UPSTREAM_MAPPING.md](docs/UPSTREAM_MAPPING.md).
+
+v2 work is in progress: Wave 1 (truth/pins, evaluation contract, truncation visibility) is closed; Wave 2 (job fencing and idempotent side effects, crypto/sandbox/port-scope hardening, release and CI engineering) is closed at critic round 4 with recorded caps (Docker/Compose/kind/Playwright/GitHub Actions, live PostgreSQL fencing and native-crypto parity run in CI or on a real host, not in this VM); Wave 3 (V2-07..V2-10: durable goals/facts/frontier, optional autonomous engine, versioned semantic memory, recording egress proxy, browser driver manifest, manifest tools, API intake, reversible proof harnesses) is closed at Wave 3 critic round 3 with recorded caps (see [docs/reviews/v2-wave-3-loop-summary.md](docs/reviews/v2-wave-3-loop-summary.md)). Wave 4 is not started. See [docs/ROADMAP_V2.md](docs/ROADMAP_V2.md), [docs/ARCHITECTURE_V2.md](docs/ARCHITECTURE_V2.md), and [docs/adr/0014-planner-state-models.md](docs/adr/0014-planner-state-models.md).
 
 > Use only on systems you own or have explicit written authorization to assess. Built for local labs and loopback targets. Do not point it at third-party systems.
 
-## What this is
+## What this is (three layers, kept separate)
 
-Cerebrus implements patterns from four open-source red-team projects — Decepticon, PentAGI, ARTEX and Strix — as one small, auditable platform. See [docs/UPSTREAM_MAPPING.md](docs/UPSTREAM_MAPPING.md) for what is adopted, partial, deferred or rejected. It does not replace any of them.
+**(a) Default deterministic scanner — runs today, no LLM.** Signed scope (RoE) with **Ed25519** (default for new keys) or HMAC-SHA256, deterministic admission gate, and signed single-use approvals. A fixed four-role sequence (`recon`, `code_audit`, `web_test`, `verify`) runs R0/R1 tools (`source.list`, `source.read`, `code.scan` with nine line regexes, passive `http.observe` with GET/HEAD), R2 `http.active_probe` and sandbox terminal/Python sessions, and R3 `proof.lab_demo` in an **OS namespace sandbox**. It includes a finding lifecycle, reports (SARIF, JSON, Markdown), constrained deterministic remediation for four rules, and a clean-retest loop with `FIX_READY` → `RETEST_REQUIRED` → `FIXED`. `IMPACT_DEMONSTRATED` is produced only by the explicit two-action R3 lab proof with two signed strong approvals, for the pinned lab fixture only. Scope is host/CIDR/repo by default; optional signed-RoE entries add port, protocol (http/https) and HTTP-method allow/deny lists, and those entries fail closed when malformed. HTTP method is checked in policy and again in the egress guard for each request and redirect.
 
-v1.0 is the v0.1 core plus the v1.0 extension described in [docs/ARCHITECTURE_V1.md](docs/ARCHITECTURE_V1.md):
+**(b) Optional adapters — present, not on the default scan path.** LLM gateway and untrusted specialists (`plan --llm`, `triage --llm`; OpenAI-compatible, Anthropic, Ollama; tested against loopback fakes, no live provider tested here), advisory memory (`aegis memory add/search`; SQLite or optional pgvector; versioned embeddings with hashed 64-dim offline fallback and optional OpenAI/Ollama embedding providers through injected HTTP openers; mixed embedding versions fail closed), graph export and optional Neo4j sync (fake-tested), `browser.session` (needs an external `BROWSER_DRIVER`; a draft container manifest exists under `deploy/docker/browser/` but is unbuilt and unverified here, so without a configured driver it returns `BROWSER_UNAVAILABLE`), the **Go control plane** with **PostgreSQL 16 + pgvector**, REST/SSE, read-only GraphQL, job queue and Python worker with monotonic fence tokens and idempotent side-effect/outbox records, the **React console**, **MCP** server/client adapters, signed **skill packs**, **SARIF baseline suppression**, **watch mode**, **multi-user auth/RBAC**, opt-in **evidence encryption at rest** (versioned `AEGIS2` label, legacy `AEGIS1` read, CLI `evidence rekey`/`--previous-key`), **CLI pause/cancel**, opt-in **native `cryptography` backend** (lazy import; pure-Python fallback), library-only opt-in **seccomp-bpf profile and rootless podman/gVisor sandbox runner** (both fail closed when requested but unavailable; not the default; no shipped CLI/worker/tool caller enables them yet), and OTLP telemetry export. Docker/Compose/Kubernetes manifests and the new Compose/kind/Playwright/release CI jobs are checked statically here; they were not run in this VM.
 
-- signed scope (RoE) with **Ed25519** (default for new keys) or HMAC-SHA256, deterministic admission gate, and signed single-use approvals;
-- R0/R1 tools in-process, **R2 active tools and R3 lab proof tools** in an **OS namespace sandbox**;
-- **Phase 08 remediation**: constrained deterministic patches, a generated regression test, local or GitHub **draft** pull requests (never merged or deployed), and a clean-retest loop with `FIX_READY` → `RETEST_REQUIRED` → `FIXED`;
-- **optional LLM specialists** and tiered provider routing (OpenAI-compatible, Anthropic, Ollama), with the signed RoE data policy enforced;
-- **semantic memory** (SQLite fallback, optional pgvector) and a graph adapter (JSON export, optional Neo4j sync);
-- **Go control plane**, **PostgreSQL 16 + pgvector**, transactional outbox, REST/SSE, read-only GraphQL, **React console**, job queue and Python worker;
-- **MCP** server/client adapters, signed **skill packs**, **SARIF baseline suppression**, **watch mode**, **multi-user auth/RBAC**, opt-in **evidence encryption at rest**, **CLI pause/cancel**, and OTLP telemetry export.
+**Wave 3 additions (library/worker path, opt-in; not on the default deterministic scan).** `aegis/planner.py` and `aegis/frontier.py` add durable goals, immutable facts with evidence lineage, and a store-backed frontier with atomic cross-process claims, leases, fencing and idempotent execution records; `run_scan(..., engine="autonomous")` runs the optional autonomous mode while the default stays deterministic with the v1 manifest shape. `aegis/memory.py`/`aegis/providers.py` add versioned embeddings, explicit reindex and tenant-scoped invalidation; `aegis/gateway.py` adds advisory `ChainAST` summarization; `aegis/graph.py` adds anchors and worker trace search. `aegis/proxy.py` is a loopback-only recording forward proxy (it refuses `CONNECT`; it is not a MITM proxy) that enforces egress on every request and redirect, pins resolved IPs and writes redacted receipts. `aegis/tool_manifests.py` wraps pinned Nuclei, sqlmap, Semgrep and nmap with strict argv and runtime version checks; `aegis/api_intake.py` parses JSON OpenAPI/Swagger/Postman specs; `aegis/proof_harnesses.py` adds reversible auth-diff/IDOR and canary probes including an in-band `reflected_canary` (not an out-of-band callback), wired through the trusted two-actor `record_proof()` path. A draft browser driver container manifest exists under `deploy/docker/browser/`.
 
-Deterministic built-in agents still need **no LLM**. The tool still does not run autonomous exploitation, persistence, credential dumping, destructive actions or real-data exfiltration. Proof above `REPRODUCED` (`IMPACT_DEMONSTRATED`) is produced only by the explicit two-action R3 lab proof with two signed strong approvals. Host scope only; **no port scope**.
+**Roadmap — not built (Wave 4 and caps).** General dynamic proof beyond the lab and harness classes, public/comparative benchmarks, identity/tenancy hardening, adversarial/scale drills, verified release drills on a real host, MITM/TLS interception, persistent PTY/tmux sessions and operator browser take-over. See [docs/ROADMAP_V2.md](docs/ROADMAP_V2.md) and [docs/EXPERTS_V2.md](docs/EXPERTS_V2.md).
+
+**What Cerebrus does not do.** It does not run autonomous LLM attack loops by default. It has no working shipped browser driver (only an unbuilt, unverified container manifest; the default scan fails closed with `BROWSER_UNAVAILABLE` without an external `BROWSER_DRIVER`), no MITM/TLS interception recorder (the recording proxy refuses `CONNECT`), and no general dynamic proof beyond the lab and Wave 3 harness classes. It does not run persistence, C2, lateral movement, credential dumping, destructive actions, or real-data exfiltration; those stay rejected by [docs/PRODUCT_CHARTER.md](docs/PRODUCT_CHARTER.md).
+
+v1.0 is the v0.1 core plus the v1.0 extension described in [docs/ARCHITECTURE_V1.md](docs/ARCHITECTURE_V1.md).
 
 ## Verification status (read this first)
 
-Tested in this VM on 2026-12-29 (Linux, no Docker daemon, no Kubernetes cluster, no live provider keys, no browser driver, no Neo4j server):
+Tested in this VM on 2026-12-30 (Linux, no Docker daemon, no Kubernetes cluster, no live provider keys, no configured browser driver, no Neo4j server, no PostgreSQL server or `cryptography` package):
 
 | Area | Status |
 |---|---|
-| Python core, CLI, runner, policy, evidence, findings, remediation, retest, proof, MCP, skills, baseline, watch, telemetry | Tested: 702 Python tests OK (8 PostgreSQL-only tests skipped without the test venv) |
-| PostgreSQL store, outbox, pgvector memory, atomic approvals, job leases | Tested against real PostgreSQL 16.2 + pgvector 0.6.2 via `pgserver`: 43 tests OK |
-| OS sandbox (`unshare` user/mount/PID/net/IPC/UTS namespaces) | Tested on this VM: host files hidden, no host network, read-only work copy, timeout/cleanup |
-| Go control plane (auth/RBAC, REST, SSE, GraphQL, jobs, static console) | `go test ./...`, `go vet`, `go build` OK; full-stack smoke against real PostgreSQL OK |
-| Full stack (Go + PostgreSQL + Python worker + lab scan + console) | `scripts/full_stack_smoke.py` OK: 12 validated findings through the API, 61 events, 26 graph nodes |
-| React console | Typecheck, build and 8 unit tests pass; partially clicked through in a browser against the live Go + PostgreSQL + worker stack (login, queue a run via New run, run job DONE, findings list/detail, agent tree after reload, Approvals/Admin render). **Not verified in the browser:** approval/remediation/retest submission clicks, other screen sizes, and the engagement-picker refresh fix after its rebuild |
+| Python core, CLI, runner, policy, evidence, findings, remediation, retest, proof, MCP, skills, baseline, watch, telemetry, Wave 1/Wave 2/Wave 3 code | Tested: 989 Python tests OK (32 skipped: PostgreSQL-only tests without `psycopg`/PostgreSQL, 2 native-crypto tests without `cryptography`, console build check, and environment-dependent skips) |
+| PostgreSQL store, outbox, pgvector memory, atomic approvals, job leases (v1.0) | Tested earlier against real PostgreSQL 16.2 + pgvector 0.6.2 via `pgserver`: 43 tests OK. Wave 2 fencing/side-effect/outbox-receipt SQL (`tests.test_job_fence`) was **not run here**; the CI postgres job runs it |
+| Job fencing and idempotent side effects (V2-03) | Unit/in-memory tests OK (`tests.test_job_fence`, worker lost-lease stop, forge retry against the loopback fake, durable outbox receipts). Live PostgreSQL and live GitHub retry **not verified here** |
+| Crypto, evidence labels, port/method scope (V2-04) | Unit tests OK: versioned `AEGIS2` default, legacy `AEGIS1` verify, CLI rekey, optional scope entries, egress method checks. **Not verified here:** native `cryptography` parity (CI installs a pinned wheel), rootless podman/gVisor, adversarial seccomp syscall blocking |
+| Release engineering (V2-06) | Local `scripts/build_release.py` build/verify, tamper and trusted-key tests, clean-install reproduction, SBOM checks, static workflow/E2E checks pass. **Not verified here:** Docker/Compose smoke, kind/Kubernetes, Playwright browser E2E, GitHub Actions runs, upgrade/rollback/backup/restore drills (see [docs/RELEASE.md](docs/RELEASE.md)) |
+| OS sandbox (`unshare` user/mount/PID/net/IPC/UTS namespaces) | Tested on this VM: host files hidden, no host network, read-only work copy, timeout/cleanup. Opt-in seccomp profile install + normal command passed; blocked-syscall behavior not adversarially profiled |
+| Go control plane (auth/RBAC, REST, SSE, GraphQL, jobs, static console) | `go test ./...`, `go vet`, `go build` OK (run here with a clean Go 1.23.4 toolchain); v1.0 full-stack smoke against real PostgreSQL OK earlier, not rerun in Wave 2 |
+| Full stack (Go + PostgreSQL + Python worker + lab scan + console) | `scripts/full_stack_smoke.py` passed in v1.0; not rerun for Wave 2 (needs the PostgreSQL test venv) |
+| React console | v1.0: typecheck, build and 8 unit tests passed; partially clicked through in a browser. Wave 2 E2E specs and fake control plane are static-only here (`console/node_modules` and browsers absent) |
 | Providers, GitHub draft PR, Neo4j sync, OTLP collector | Provider HTTP paths, GitHub REST flow, Neo4j transactional HTTP and OTLP export are tested against **loopback fakes**, not live services |
 | Live LLM providers, real Neo4j, real GitHub, real browser driver | **Not tested here** (no keys, servers or driver) |
-| Docker images, Docker Compose, Kubernetes manifests | Validated structurally only (24 tests); **never built or deployed here** |
-| Evidence encryption at rest | Implemented and tested; **opt-in** (`--encrypt-evidence`), not the default |
-| Browser sessions | Tool exists but returns `BROWSER_UNAVAILABLE` unless `BROWSER_DRIVER` is configured; **no browser driver is shipped** |
+| Docker images, Docker Compose, Kubernetes manifests | Validated structurally only (static deploy/release tests); **never built or deployed here**; CI jobs were added but not run here |
+| Evidence encryption at rest | Implemented and tested; **opt-in** (`--encrypt-evidence`), not the default; new writes use the versioned `AEGIS2` label and legacy `AEGIS1` files still verify |
+| Browser sessions | Tool exists but returns `BROWSER_UNAVAILABLE` unless `BROWSER_DRIVER` is configured; a **draft container manifest** exists under `deploy/docker/browser/` but was not built or run here |
+| Wave 3 (V2-07..V2-10) | Targeted tests OK: planner/frontier/engine, memory/graph v2, proxy, browser sessions, tool manifests, API intake, proof harnesses (83 targeted tests at round 1; 989 total suite OK, 32 skipped). Loopback fakes and mocks only for proxy upstream, browser driver, external tool binaries, embedding providers and Neo4j. **Not verified here:** Docker images, PostgreSQL 16 + pgvector execution of `migrations/0003_planner.sql` and `PgVectorMemoryStore` parity, real Nuclei/sqlmap/Semgrep/nmap binaries, live OpenAI/Ollama embeddings, real Chromium/Playwright, CI runs |
+
+Evaluation contract and contract smoke check: `python3 benchmarks/run_benchmark.py --out /tmp/aegis-benchmark.json` validates the result schema and evidence for the local lab fixture only; see [docs/EVALUATION.md](docs/EVALUATION.md). It is a contract smoke test, not an effectiveness benchmark. No public benchmark results, comparative runs, or XBOW scores exist yet.
 
 ## Quickstart 1 — lab scan, encrypted evidence, viewer
 
@@ -145,7 +151,7 @@ npm --prefix console ci && npm --prefix console run build
 # 2. Start PostgreSQL 16 + pgvector (or use `deploy/docker-compose.yml` on a host with Docker)
 #    Then set up an approved RoE with scope init/approve as above.
 
-# 3. Start the control plane (applies migrations/0001_init.sql)
+# 3. Start the control plane (applies sorted migrations/*.sql: 0001_init.sql, 0002_job_fence.sql, 0003_planner.sql)
 AEGIS_DATABASE_URL='postgresql://aegis:password@127.0.0.1:5432/aegis' \
 AEGIS_LISTEN_ADDR='127.0.0.1:8080' \
 AEGIS_RUNS_DIR="$PWD/runs" AEGIS_CONSOLE_DIR="$PWD/console/dist" \
@@ -187,7 +193,8 @@ All commands print one JSON document to stdout except `view` and `mcp serve` (st
 | `approve --store DB --roe ... --action-id ... --approved-by ID [--strength standard\|strong]` | Sign an approval bound to one stored action hash |
 | `run --roe --key --out [--store DB\|--store-dsn DSN] [--source-asset A --source-root DIR] [--url URL] [--fail-on SEV] [--run-id ID] [--encrypt-evidence] [--baseline FILE] [--control-file PATH] [--telemetry-endpoint URL]` | Run one scan; re-run with the same `--run-id`/`--out` to resume |
 | `pause --run-id ID --out DIR` / `cancel --run-id ID --out DIR` / `resume --run-id ID --out DIR` | Write the file-backed control marker; the running scan exits `7` (paused) or `4` (cancelled) at its next checkpoint |
-| `evidence verify --bundle DIR [--key K] [--decrypt-to DIR]` | Verify an evidence bundle offline; handles HMAC/Ed25519 signatures and encrypted bundles |
+| `evidence verify --bundle DIR [--key K] [--previous-key K]... [--decrypt-to DIR]` | Verify an evidence bundle offline; handles HMAC/Ed25519 signatures and encrypted bundles, including old-key artifacts after rotation |
+| `evidence rekey --dir DIR --key OLD --new-key NEW [--previous-key OLD] [--store DB\|--store-dsn DSN]` | Re-encrypt stored evidence artifacts under the new key (`AEGIS2` label), update metadata, and with a store update persisted artifact records (without a store, old records fail closed) |
 | `remediate --roe --key --store DB --out DIR --finding-id ID --source-asset A --source-root DIR [--publish local\|github --repo O/R --base-branch B]` | Constrained patch + verification + optional draft PR; moves `VALIDATED → FIX_READY` |
 | `retest --roe --key --store DB --out DIR --finding-id ID --source-asset A --source-root CLEAN_DIR [--url URL]` | Clean retest; `FIXED`, `STILL_REPRODUCIBLE` or `CANNOT_CONFIRM` |
 | `prove prepare` / `prove execute` | Two-action R3 lab proof with two strong approvals |
@@ -199,14 +206,14 @@ All commands print one JSON document to stdout except `view` and `mcp serve` (st
 | `graph export --store DB --engagement ID [--out FILE]` / `graph sync ...` | Graph JSON export; optional Neo4j sync via `AEGIS_NEO4J_URL`/`USERNAME`/`PASSWORD` |
 | `triage --roe --key --store DB --finding-id ID [--llm]` | Explain a finding; optional untrusted LLM suggestion; never changes state |
 | `plan --roe --key [--source-asset --url] [--llm]` | Deterministic OPPLAN; optional LLM proposal (never adopted automatically) |
-| `worker --dsn DSN --key KEY --out-root DIR [--evidence-root DIR] [--once] [--encrypt-evidence]` | Control-plane queue worker (run/resume/transition/approve/remediate/retest jobs; leases + reclaim) |
+| `worker --dsn DSN --key KEY --out-root DIR [--evidence-root DIR] [--once] [--encrypt-evidence]` | Control-plane queue worker (run/resume/transition/approve/remediate/retest jobs; leases, fence tokens, reclaim, idempotent draft-PR and outbox side effects) |
 | `view --run-dir DIR [--port 8765]` | Loopback-only, token-protected local viewer |
 
 New command exit notes (also in each command's `--help`): `remediate` returns `0` when `VERIFIED`/`PUBLISHED`, `5` for invalid input/unsupported finding, `6` when rejected or publishing failed, `3` for an invalid/denied RoE; `retest` returns `0` for a completed outcome (`FIXED`, `STILL_REPRODUCIBLE`, `CANNOT_CONFIRM`), `5` for an invalid precondition, `3` for an invalid/denied RoE, `1` for `ERROR`; `prove execute` returns `0` only when proved, `6` when pending/denied/not proved, `3` for an invalid/denied RoE; `skill verify` returns `3` without a trust anchor unless `--allow-untrusted`, `1` for an invalid pack or signature. `pause`/`cancel`/`resume` write `<out>/.control.json` (default); the scan exits `7` (paused) or `4` (cancelled) at its next checkpoint, and resume needs the same `--run-id` and `--out`.
 
 ## Exit codes (scan)
 
-Precedence when several apply: `1 > 3 > 4 > 7 > 6 > 2 > 0`.
+Precedence when several apply: `1 > 3 > 4 > 7 > 6 > 2 > 0`. Incomplete (`6`) takes precedence over findings (`2`): a run with findings and any cap/truncation or unaccounted coverage exits `6`, not `2`.
 
 | Code | Meaning |
 |---|---|
@@ -216,42 +223,48 @@ Precedence when several apply: `1 > 3 > 4 > 7 > 6 > 2 > 0`.
 | `3` | Policy denial: bad/tampered/revoked/unapproved RoE, outside window, out-of-scope target, changed RoE revision on resume |
 | `4` | Cancelled by the operator (`RunControl` API or `aegis cancel`); a cancelled run cannot resume |
 | `5` | Invalid input (bad arguments, missing files, bad `--fail-on`, missing source root, bad signed baseline) |
-| `6` | Incomplete: blocked/unaccounted coverage, blocked objective, supervisor termination, or pending approvals |
+| `6` | Incomplete: blocked/unaccounted coverage, blocked objective, supervisor termination, pending approvals, or any scan cap/truncation — source-list cap (200 entries / depth 12), agent `max_files` cap (50), source-digest cap (500 files / 20 MB), source-list/digest walk budget, skipped symlinks/oversized/unreadable/binary files, or remediation `SOURCE_TREE_TRUNCATED` |
 | `7` | Paused by the operator (`RunControl` API or `aegis pause`); resume with the same `--run-id`/`--out` and `aegis resume` |
 
 Pause/cancel markers are `<out>/.control.json` (or `--control-file`), written atomically with mode `0600`. A missing or corrupt marker means `run`.
 
 ## Outputs in a run directory
 
-- `run-manifest.json` — run metadata: RoE revision/hash, status, exit code, tool versions, budget, counts, expected/actual coverage, unaccounted coverage, incomplete reasons, denied actions, pending approvals, limitations, optional `baseline` and `encryption` fields.
-- `findings.json` — this run's findings and status; earlier findings under `carried_over` are counted separately. Baselined findings are listed separately.
-- `findings.sarif` — SARIF 2.1.0 with this run's confirmed findings; baselined results carry `suppressions` matched only by `partialFingerprints.aegisDedupKey`.
-- `report.md` — human report with escaping for untrusted text and a separate baselined/carried-over/unverified listing.
+- `run-manifest.json` — run metadata: RoE revision/hash, status, exit code, tool versions, budget, counts, expected/actual coverage, unaccounted coverage, incomplete reasons, denied actions, pending approvals, limitations, optional `baseline` and `encryption` fields, plus `coverage_accounting` (per-engine counts, skipped reasons, `incomplete`) and `truncation_reasons`.
+- `findings.json` — this run's findings and status; earlier findings under `carried_over` are counted separately. Baselined findings are listed separately. Also carries `exit_code`, `incomplete`, `incomplete_reasons`, and `coverage_accounting`; an incomplete run must not be read as clean even with an empty findings list.
+- `findings.sarif` — SARIF 2.1.0 with this run's confirmed findings; baselined results carry `suppressions` matched only by `partialFingerprints.aegisDedupKey`. Adds `runs[0].properties` (`aegisIncomplete`, `aegisIncompleteReasons`, `aegisTruncatedEngines`) and `runs[0].invocations` (`executionSuccessful: false`, `exitCode`).
+- `report.md` — human report with escaping for untrusted text, a file/rule coverage accounting table, truncation or cap reasons, and a separate baselined/carried-over/unverified listing.
 - `evidence-bundle/` — raw/redacted artifacts, metadata, and a signed manifest (HMAC or Ed25519; encrypted artifacts stay ciphertext). Verify with `evidence verify`.
 - `aegis.db` — SQLite store (unless `--store`, `--store-dsn` or the worker's PostgreSQL is used). Evidence defaults to `<out>/evidence-store` even with PostgreSQL; the worker uses one shared `<out-root>/evidence-store` via `evidence_root`.
-- `evidence-store/` — content-addressed evidence. Raw files may contain secrets; use redacted copies. With `--encrypt-evidence`, files are ChaCha20-Poly1305 ciphertext (`AEGIS1` magic) under a key derived from the operator key; metadata is not encrypted.
+- `evidence-store/` — content-addressed evidence. Raw files may contain secrets; use redacted copies. With `--encrypt-evidence`, files are ChaCha20-Poly1305 ciphertext under a key derived from the operator key; new writes use the versioned `AEGIS2` header (`chacha20-poly1305:v2:pure` or `:native`) and legacy `AEGIS1` files still decrypt/verify. Metadata is not encrypted.
 
 ## Security notes and limits
 
-- **Keys:** operator key files are mode `0600`; `load_signing_key` rejects group/other permissions. Ed25519 keys are JSON (`scheme`, `private_key`, `public_key`) and HMAC keys stay hex text. Ed25519 and ChaCha20-Poly1305 are pure-Python implementations in `aegis/crypto.py`, verified against RFC 8032/8439 vectors; they are **not constant-time or side-channel hardened** — use a vetted native library for high-assurance deployments.
+- **Keys:** operator key files are mode `0600`; `load_signing_key` rejects group/other permissions. Ed25519 keys are JSON (`scheme`, `private_key`, `public_key`) and HMAC keys stay hex text. Ed25519 and ChaCha20-Poly1305 are implemented in pure Python in `aegis/crypto.py` and verified against RFC 8032/8439 vectors; they are **not constant-time or side-channel hardened**. An optional lazy `cryptography` backend exists for Ed25519 and ChaCha20-Poly1305 with versioned labels (`ed25519:v1:native`, `chacha20-poly1305:v2:native`); it is selected only by trusted local code, unknown labels fail closed, and jobs/model output cannot select a backend. The pure-Python path remains the default when `cryptography` is absent (as in this VM, so native parity tests skipped here).
 - **Signing scope:** RoE, approvals and evidence-bundle signatures use Ed25519 (new default) or HMAC-SHA256. Approvals bind tenant, engagement, action hash, RoE revision and strength; they are single-use (atomic conditional update on PostgreSQL) and expire. R3 requires `strong`.
-- **OS sandbox:** R2/R3 tools (`terminal.session`, `python.session`, `browser.session`, `proof.lab_demo`) and remediation tests run in Linux user/mount/PID/network/IPC/UTS namespaces via `unshare`, with a minimal chroot, read-only work copy, no host network, rlimits, timeout and cleanup. If namespaces are unavailable the sandbox **fails closed** (`allow_insecure` is a library-only opt-in labeled `rlimit-only`). It shares the host kernel and has no seccomp; kernel exploits remain a residual risk. **R0/R1 tools still run in-process.**
-- **Browser sessions:** `browser.session` needs an external `BROWSER_DRIVER` implementing the JSON protocol in `aegis/sessions.py`; none is shipped, so the tool honestly returns `BROWSER_UNAVAILABLE`.
+- **OS sandbox:** R2/R3 tools (`terminal.session`, `python.session`, `browser.session`, `proof.lab_demo`) and remediation tests run in Linux user/mount/PID/network/IPC/UTS namespaces via `unshare`, with a minimal chroot, read-only work copy, no host network, rlimits, timeout and cleanup. If namespaces are unavailable the sandbox **fails closed** (`allow_insecure` is a library-only opt-in labeled `rlimit-only`). A **library-only opt-in** seccomp-bpf profile (`seccomp=True`, `aegis-seccomp-v1`) and rootless podman/gVisor (`runsc`) builder/runner fail closed when requested but unavailable; neither is the default and no shipped CLI/worker/tool caller enables them yet. The seccomp profile install and a normal sandbox command were exercised here, but blocked-syscall behavior was not adversarially profiled; podman/gVisor was not run (binaries absent). It shares the host kernel; AppArmor and default-on stronger isolation remain future work. **R0/R1 tools still run in-process.**
+- **Browser sessions:** `browser.session` needs an external `BROWSER_DRIVER` implementing the JSON protocol in `aegis/sessions.py`. A draft browser driver container manifest exists (`deploy/docker/browser/`, unbuilt and unverified here; it is not a claim of hardened runtime posture, and the container runtime must provide the isolation). Without a configured driver the tool returns `BROWSER_UNAVAILABLE`. Session records redact query strings to a hash.
 - **R3 lab proof:** only for loopback targets, only for the lab fixture pinned by `LAB_APP_SHA256` + marker `AegisVulnLab/0.1`, and only with two distinct proof actions and actors, two strong approvals, signed. Editing the lab app requires updating the pinned hash. No real-data or destructive proof exists.
 - **LLM gateway:** built-in agents never call a model. `plan --llm` and `triage --llm` use configured providers. The signed RoE `external_model_content` policy is enforced: `redacted` allows external providers with mandatory redaction, `none` refuses external providers (local Ollama may run, still redacted), any other value refuses all providers. LLM output is untrusted, fenced, schema-checked and never changes authoritative state.
 - **Memory and Neo4j:** memory is advisory (never creates findings/approvals/assets), redacted, and strictly tenant-filtered. `graph sync` uses `AEGIS_NEO4J_*` environment variables and requires HTTPS for non-loopback URLs. The Neo4j adapter and GitHub draft-PR flow were tested against loopback fakes, not live services.
-- **Control plane:** scrypt password hashes, hashed session/API tokens, RBAC on every `/api/v1` route, login rate limiting, JSON body limits, security headers, request IDs, redacted logs, and no operator key in the control plane (approvals are signed by the worker). Token scopes can only reduce a role, and `tenant:<id>` token scopes are **admin-only**; non-admins mint tokens for their own tenant only. Session tokens in SSE `?token=` can appear in proxy logs; prefer the Authorization header where possible. `/metrics` is unauthenticated aggregate data (protect the listener). The deployment is single-tenant `default`; tenant columns and filters exist and are tested, but hosting multiple customers on one deployment needs a separate review. Job leases/reclaim/retry exist but have no fencing token: a late-finishing worker can overwrite a reclaimed attempt.
-- **Deployment:** Dockerfiles, Compose, Kubernetes manifests and observability configs are starting points only; nothing was built or deployed here. Manifests set non-root, read-only root FS, dropped capabilities, seccomp RuntimeDefault, default-deny NetworkPolicy and resource limits. TLS is not configured; terminate it at an ingress.
-- **Encryption at rest:** opt-in for evidence. Metadata, reports and stores remain plaintext (owner-only permissions). Key rotation and retention jobs are not implemented.
+- **Control plane:** scrypt password hashes, hashed session/API tokens, RBAC on every `/api/v1` route, login rate limiting, JSON body limits, security headers, request IDs, redacted logs, and no operator key in the control plane (approvals are signed by the worker). Token scopes can only reduce a role, and `tenant:<id>` token scopes are **admin-only**; non-admins mint tokens for their own tenant only. Session tokens in SSE `?token=` can appear in proxy logs; prefer the Authorization header where possible. `/metrics` is unauthenticated aggregate data (protect the listener). The deployment is single-tenant `default`; tenant columns and filters exist and are tested, but hosting multiple customers on one deployment needs a separate review. Jobs carry a monotonic `fence_token` (`migrations/0002_job_fence.sql`): claim/reclaim/retry bump it, every worker state write is checked against it, and a stale attempt receives `StaleFenceError` and writes nothing. The heartbeat sets a lost-lease event that stops further worker steps and broker actions; a scan already inside one long action stops at its next lease check or write. Draft-PR publishing and outbox delivery use durable idempotency records; outbox receipts have bounded retry and stale-claim recovery. **Not verified here:** live PostgreSQL execution of the fence/side-effect/receipt SQL (no server or `psycopg`); the CI postgres job runs `tests.test_job_fence`.
+- **Deployment:** Dockerfiles, Compose, Kubernetes manifests and observability configs are starting points only; nothing was built or deployed here. Manifests set non-root, read-only root FS, dropped capabilities, seccomp RuntimeDefault, default-deny NetworkPolicy and resource limits. TLS is not configured; terminate it at an ingress. Wave 2 adds Compose, kind and Playwright E2E CI jobs, a draft-release workflow with SBOM/provenance signing, release scripts and recorded unverified labels in [docs/RELEASE.md](docs/RELEASE.md); these run only in CI or on a real host.
+- **Encryption at rest:** opt-in for evidence. Metadata, reports and stores remain plaintext (owner-only permissions). New encrypted artifacts use the versioned `AEGIS2` label; key rotation is supported with `EvidenceStore(previous_cipher_keys=...)`, `verify_bundle(..., previous_cipher_keys=...)`, and CLI `evidence rekey` (with `--store`/`--store-dsn` to update persisted artifact records) / `evidence verify --previous-key`. Retention defaults are defined by data class; automatic deletion jobs are not implemented.
 - **Baselines:** only `FALSE_POSITIVE`/`ACCEPTED_RISK` findings with a trusted dedup key can be baselined; never matched by title. A signed baseline is verified on `run`; an unsigned baseline is accepted as an explicit operator file and documented as unsigned.
-- **Scope:** host/CIDR/repo level only; **no port scope**. HTTP observation is GET/HEAD only with pinned IPs, manual redirect re-checks and TLS verification. Active probe and proof demo are bounded and loopback/lab constrained.
+- **Scope:** host/CIDR/repo level by default. Optional signed-RoE entries restrict port and protocol (`host:port`, `[v6]:port`, `*.domain:port`, `http://host[:port]`, `https://host[:port]`) and HTTP methods (`method:GET`, `method:GET,HEAD`; include allows, exclude denies). Malformed new-syntax entries fail closed. Method scope is checked in policy and again in the egress guard for each request and redirect. HTTP observation is GET/HEAD only with pinned IPs, manual redirect re-checks and TLS verification. Active probe and proof demo are bounded and loopback/lab constrained.
 - **Not claimed:** autonomous exploitation, guaranteed findings, enterprise-grade isolation, tamper-proof storage, or live verification of cloud providers/GitHub/Neo4j/Docker/Kubernetes in this VM.
 
 More detail: [docs/ARCHITECTURE_V1.md](docs/ARCHITECTURE_V1.md), [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md), [docs/PRODUCT_CHARTER.md](docs/PRODUCT_CHARTER.md), [docs/PROVENANCE.md](docs/PROVENANCE.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [docs/adr/](docs/adr/), [docs/reviews/](docs/reviews/), [deploy/README.md](deploy/README.md), [console/README.md](console/README.md), [skills/README.md](skills/README.md), [examples/README.md](examples/README.md).
 
 ## Optional adapters and how to use them
 
-- **LLM specialists:** `python3 -m aegis plan --llm` (OPPLAN proposal), `python3 -m aegis triage --llm` (finding explanation). Configure `AEGIS_PROVIDER_HIGH/MID/LOW` plus `OPENAI_API_KEY`/`ANTHROPIC_API_KEY`/`OLLAMA_MODEL` (see `aegis/gateway.py:gateway_from_env`). Without providers the commands exit `6`. `PatchSpecialist` is available as a library helper, not wired into the deterministic remediation worker.
+- **Wave 3 engine and tooling (library/worker path):** the default scan and CLI are unchanged; there is no new CLI flag for these. Use them from Python or a worker payload:
+  - Autonomous engine: `run_scan(roe, ..., engine="autonomous")` or construct `aegis.planner.AutonomousEngine(store=..., evidence_store=..., ...)` directly. `aegis.planner` holds `GoalStore` and `FactStore`; `aegis.frontier.Frontier` holds atomic claims, leases and fences. The worker accepts `"engine": "autonomous"` in a run job payload; the manifest includes `engine` only when it is non-default.
+  - Recording proxy: `RecordingProxy(guard, engagement_id=..., tenant_id=..., store=store, evidence_store=evidence).start()` from `aegis.proxy` (loopback bind only; refuses `CONNECT`; writes redacted `proxy_receipts`). The container entrypoint `deploy/docker/proxy/proxy_entry.py` requires `AEGIS_PROXY_SCOPE_INCLUDE`, `AEGIS_STORE_PATH`, `AEGIS_EVIDENCE_DIR`, `AEGIS_TENANT_ID` and `AEGIS_ENGAGEMENT_ID`.
+  - Manifest tools: `register_manifest_tools(ToolRegistry())` from `aegis.tool_manifests` registers opt-in `nuclei.scan`, `sqlmap.test`, `semgrep.scan`, `nmap.scan`; the default registry is unchanged. API intake: `parse_api_spec(text)` or `register_api_intake_tool(registry)` (`api.endpoints`).
+  - Reversible proof harnesses: `register_proof_harness_tools(registry)` from `aegis.proof_harnesses`; results are accepted by `FindingService.record_proof()` only through the same two-action/two-actor/cleanup/rule checks as `proof.lab_demo`. Kinds include auth-diff/IDOR and canary probes; the canary probe is in-band reflection (`reflected_canary`), not an out-of-band callback.
+  - Memory and sessions: `aegis.memory` versioned search/reindex/invalidate accepts embedding providers from `aegis.providers` (hashed fallback; OpenAI/Ollama optional); `SessionManager.history(session_id)` reads persisted session chunks; browser sessions need a configured `BROWSER_DRIVER`.
+- **LLM specialists:** `python3 -m aegis plan --llm` (OPPLAN proposal), `python3 -m aegis triage --llm` (finding explanation). Configure `AEGIS_PROVIDER_HIGH/MID/LOW` plus `OPENAI_API_KEY`/`ANTHROPIC_API_KEY`/`OLLAMA_MODEL` (see `aegis/gateway.py:gateway_from_env`). Without providers the commands exit `6`. `PatchSpecialist` is optionally wired into `RemediationWorker` only when every `PatchConstraints` check passes; deterministic fixers stay authoritative and no merge/deploy occurs.
 - **Semantic memory:** `aegis memory add/search` (SQLite default; `--store-dsn` with `psycopg` for pgvector `memories` table). `PgVectorMemoryStore` is the library class.
 - **Neo4j:** `AEGIS_NEO4J_URL=https://... aegis graph sync ...`; without it the command exits `6`. `GraphRepository` JSON export works offline.
 - **OTLP telemetry:** set `OTEL_EXPORTER_OTLP_ENDPOINT` (and optional `OTEL_EXPORTER_OTLP_HEADERS`) for the CLI/worker; spans and metrics are redacted and truncated. Disabled by default. The **Go control plane exports Prometheus `/metrics` and request logs, not OTLP spans**; use the collector/prometheus config in `deploy/observability/`.
@@ -264,8 +277,12 @@ More detail: [docs/ARCHITECTURE_V1.md](docs/ARCHITECTURE_V1.md), [docs/THREAT_MO
 # Python (stdlib; PostgreSQL tests skip cleanly)
 python3 -m unittest discover -s tests -t .
 
-# PostgreSQL 16 + pgvector tests (test venv has pgserver + psycopg)
-.tools/venv/bin/python -m unittest tests.test_pgstore tests.test_outbox tests.test_memory
+# PostgreSQL 16 + pgvector tests (test venv has pgserver + psycopg; CI runs these)
+.tools/venv/bin/python -m unittest tests.test_pgstore tests.test_job_fence tests.test_outbox tests.test_memory
+
+# Native cryptography backend parity (optional; test-only install; CI does this)
+python3 -m pip install "cryptography==44.0.0"
+python3 -m unittest tests.test_crypto_native tests.test_crypto tests.test_evidence_encryption
 
 # Go control plane
 PATH="$PWD/.tools/go/bin:$PATH" go -C controlplane test ./...
@@ -281,8 +298,18 @@ PATH="$PWD/.tools/go/bin:$PATH" go -C controlplane build ./...
 # Console
 npm --prefix console ci && npm --prefix console run typecheck && npm --prefix console test && npm --prefix console run build
 
-# Deployment manifest structure
-python3 -m unittest tests.test_deploy_manifests
+# Deployment manifests and release/CI artifacts
+python3 -m unittest tests.test_deploy_manifests tests.test_release_artifacts
+
+# Release build and verification (see docs/RELEASE.md for trusted public key usage)
+python3 scripts/build_release.py --version v1.0.0 --out /tmp/aegis-release
+# save the published public key from release notes/repo as release.pub.json first
+python3 scripts/build_release.py --verify /tmp/aegis-release --public-key release.pub.json
+python3 scripts/check_clean_install.py --artifact /tmp/aegis-release/cerebrus-aegis-v1.0.0.tar.gz
+
+# Browser E2E (standalone package; builds console/dist, needs Playwright browsers; not run in this VM)
+npm --prefix console ci && npm --prefix console run build
+npm --prefix tests/e2e ci && npm --prefix tests/e2e exec -- playwright install chromium && npm --prefix tests/e2e test
 ```
 
 Tests never touch the internet; HTTP providers, GitHub and Neo4j are exercised against loopback fakes. `.tools/` is a local toolchain/venv directory and is git-ignored.
@@ -294,13 +321,14 @@ aegis/              Python package (core, crypto, sandbox, tools, remediation, f
                     providers, gateway, specialists, memory, graph, pgstore, outbox, worker, cli)
 controlplane/       Go REST/SSE/GraphQL control plane (pgx, scrypt, RBAC, jobs, static console)
 console/            React + TypeScript + Vite operator console
-migrations/         PostgreSQL schema (documents, events, outbox, jobs, users, sessions, memories)
+migrations/         PostgreSQL schema + idempotent migrations (0001 init, 0002 job fencing/side effects/outbox receipts, 0003 planner/proxy/browser state)
 labs/vulnerable_app Deliberately vulnerable loopback fixture (never deploy)
 schemas/            OpenAPI 3.1 + JSON Schemas
 skills/             Example unsigned skill-pack template (sign with scripts/sign_example_skill.py)
 deploy/             Dockerfiles, Compose, Kubernetes manifests, observability configs
-scripts/            Smoke tests and example skill signing
+scripts/            Smoke tests, release build/verify, clean-install check, live-adapter checks, skill signing
 tests/              unittest suites (Python; Go tests live under controlplane/)
+tests/e2e/          Standalone Playwright E2E package and loopback fake control plane
 docs/               Charter, threat model, architecture + addendum, ADRs, provenance, review reports
 roadmap-app/        Original AEGIS design brief (reference only)
 ```

@@ -98,21 +98,25 @@ class SQLiteMemoryStoreTests(unittest.TestCase):
         b = [doc for doc in self.memory.list("tenant-b")]
         self.assertEqual(len(b), 1)
         b_id = b[0]["memory_id"]
-        hits_a = self.memory.search(tenant_id="tenant-a", query="sql injection query", top_k=10)
+        hits_a = self.memory.search(tenant_id="tenant-a", query="sql injection query", top_k=10,
+                                    allow_cross_engagement=True)
         self.assertTrue(hits_a)
         self.assertEqual(hits_a[0]["memory_id"], a["memory_id"])
         self.assertNotIn(b_id, [h["memory_id"] for h in hits_a])
         self.assertTrue(all(h["memory_id"] in {a["memory_id"], *[m["memory_id"] for m in self.memory.list("tenant-a")]} for h in hits_a))
         # Tenant B only sees its own memory.
-        hits_b = self.memory.search(tenant_id="tenant-b", query="sql injection query", top_k=10)
+        hits_b = self.memory.search(tenant_id="tenant-b", query="sql injection query", top_k=10,
+                                    allow_cross_engagement=True)
         self.assertEqual([h["memory_id"] for h in hits_b], [b_id])
-        # Engagement filter is strict.
+        # Engagement filter is strict; omitted engagement never spans engagements.
         hits_eng = self.memory.search(tenant_id="tenant-a", engagement_id="eng_1",
                                       query="sql injection query", top_k=10)
         self.assertEqual([h["memory_id"] for h in hits_eng], [a["memory_id"]])
-        self.assertEqual(self.memory.search(tenant_id="tenant-c", query="anything"), [])
+        self.assertEqual(self.memory.search(tenant_id="tenant-a", query="sql injection query"), [])
+        self.assertEqual(self.memory.search(tenant_id="tenant-c", query="anything",
+                                            allow_cross_engagement=True), [])
         events = self.store.events(type="memory.retrieved")
-        self.assertEqual(len(events), 4)
+        self.assertEqual(len(events), 5)
         self.assertEqual(events[-1]["payload"]["returned"], [])
 
     def test_kinds_filter_and_ordering(self):
@@ -211,12 +215,14 @@ class PgVectorMemoryStoreTests(unittest.TestCase):
         import psycopg  # type: ignore
 
         cls.psycopg = psycopg
-        migration = os.path.join(os.path.dirname(os.path.dirname(__file__)),
-                                 "migrations", "0001_init.sql")
-        sql = None
-        if os.path.exists(migration):
-            with open(migration, "r", encoding="utf-8") as handle:
-                sql = handle.read()
+        migrations_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "migrations")
+        sql_parts: list[str] = []
+        for name in ("0001_init.sql", "0002_job_fence.sql", "0003_planner.sql"):
+            path = os.path.join(migrations_dir, name)
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as handle:
+                    sql_parts.append(handle.read())
+        sql = "\n".join(sql_parts)
         if not sql:
             sql = (
                 "CREATE EXTENSION IF NOT EXISTS vector;\n"
@@ -258,16 +264,21 @@ class PgVectorMemoryStoreTests(unittest.TestCase):
                         content="SQL injection lesson with api_key=other-tenant-secret")
         self.memory.add(tenant_id=self.tenant, engagement_id="eng_1", kind="lesson",
                         content="banana smoothie recipe")
-        hits = self.memory.search(tenant_id=self.tenant, query="sql injection lesson", top_k=5)
+        hits = self.memory.search(tenant_id=self.tenant, engagement_id="eng_1",
+                                  query="sql injection lesson", top_k=5)
         self.assertEqual(len(hits), 2)
         self.assertEqual(hits[0]["memory_id"], added["memory_id"])
         self.assertTrue(all(h["memory_id"] != "" for h in hits))
         self.assertEqual(set(h["content"] for h in hits if "other-tenant-secret" in h["content"]), set())
+        self.assertEqual(hits[0]["embedding_version"], hits[-1]["embedding_version"])
         # engagement filter
         self.assertEqual(self.memory.search(tenant_id=self.tenant, engagement_id="missing",
                                             query="sql injection"), [])
+        # omitted engagement is strict (empty bucket), never whole-tenant
+        self.assertEqual(self.memory.search(tenant_id=self.tenant, query="sql injection"), [])
         # kinds filter
-        only = self.memory.search(tenant_id=self.tenant, query="banana", kinds=["procedure"])
+        only = self.memory.search(tenant_id=self.tenant, engagement_id="eng_1",
+                                  query="banana", kinds=["procedure"])
         self.assertEqual(only, [])
         # list and tenant-scoped delete
         listed = self.memory.list(self.tenant)
@@ -276,6 +287,57 @@ class PgVectorMemoryStoreTests(unittest.TestCase):
         self.assertTrue(self.memory.delete(added["memory_id"], tenant_id=self.tenant))
         remaining = self.memory.list(self.tenant)
         self.assertEqual([m["memory_id"] for m in remaining if m["memory_id"] == added["memory_id"]], [])
+
+    def test_invalidation_mixed_versions_reindex_and_cross_engagement(self):
+        class _FakeProvider:
+            name = "fake"
+            model = "fake-embed-v1"
+
+            def __init__(self, dims):
+                self.dims = dims
+
+            def embedding_version(self, dimensions=None):
+                return f"fake:fake-embed-v1:{dimensions or self.dims}"
+
+            def embed(self, text):
+                vector = [0.0] * self.dims
+                vector[sum(ord(ch) for ch in str(text)) % self.dims] = 1.0
+                return vector
+
+        a = self.memory.add(tenant_id=self.tenant, engagement_id="eng_1", kind="lesson",
+                            content="SQL injection lesson one")
+        b = self.memory.add(tenant_id=self.tenant, engagement_id="eng_2", kind="lesson",
+                            content="SQL injection lesson two")
+        strict = self.memory.search(tenant_id=self.tenant, engagement_id="eng_1",
+                                    query="SQL injection", top_k=10)
+        self.assertEqual([h["memory_id"] for h in strict], [a["memory_id"]])
+        expanded = self.memory.search(tenant_id=self.tenant, engagement_id="eng_1",
+                                      query="SQL injection", top_k=10, allow_cross_engagement=True)
+        self.assertEqual({h["memory_id"] for h in expanded}, {a["memory_id"], b["memory_id"]})
+        self.assertEqual(self.memory.search(tenant_id=self.tenant + "-other", engagement_id="eng_1",
+                                            query="SQL injection"), [])
+        # Mixed embedding versions fail closed until explicit reindex.
+        other = PgVectorMemoryStore(self.dsn, embedding_provider=_FakeProvider(8))
+        try:
+            other.add(tenant_id=self.tenant, engagement_id="eng_1", kind="lesson",
+                      content="SQL injection lesson from new provider")
+            with self.assertRaises(MemoryError_) as ctx:
+                other.search(tenant_id=self.tenant, engagement_id="eng_1", query="SQL injection")
+            self.assertEqual(ctx.exception.code, "EMBEDDING_VERSION_MISMATCH")
+            result = other.reindex(tenant_id=self.tenant)
+            self.assertGreaterEqual(result["reindexed"], 3)
+            self.assertEqual(result["to_version"], "fake:fake-embed-v1:8")
+            hits = other.search(tenant_id=self.tenant, engagement_id="eng_1", query="SQL injection")
+            self.assertTrue(hits)
+            self.assertTrue(all(h["embedding_version"] == "fake:fake-embed-v1:8" for h in hits))
+            with self.assertRaises(MemoryError_) as ctx:
+                other.invalidate(a["memory_id"], tenant_id=self.tenant + "-other")
+            self.assertEqual(ctx.exception.code, "MEMORY_NOT_FOUND")
+            other.invalidate(a["memory_id"], tenant_id=self.tenant, reason="stale")
+            after = other.search(tenant_id=self.tenant, engagement_id="eng_1", query="SQL injection")
+            self.assertNotIn(a["memory_id"], [h["memory_id"] for h in after])
+        finally:
+            other.close()
 
     def test_content_validation(self):
         with self.assertRaises(MemoryError_):

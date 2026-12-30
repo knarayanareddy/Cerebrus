@@ -13,9 +13,10 @@ from __future__ import annotations
 import json
 import re
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .models import (
     Action,
@@ -31,6 +32,11 @@ _APPEND_ONLY_COLLECTIONS = frozenset({"decisions"})
 _JOB_STATUSES = frozenset({"DONE", "FAILED", "CANCELLED"})
 _MIGRATION_VERSION = "0001"
 _MIGRATION_PATH = Path(__file__).resolve().parent.parent / "migrations" / "0001_init.sql"
+_MIGRATION_0002 = Path(__file__).resolve().parent.parent / "migrations" / "0002_job_fence.sql"
+_MIGRATIONS: tuple[tuple[str, Path], ...] = (
+    ("0001", _MIGRATION_PATH),
+    ("0002", _MIGRATION_0002),
+)
 _SCHEMA_LOCK_KEY = 741103001
 _ENSURED: set[str] = set()
 _ENSURED_LOCK = threading.Lock()
@@ -42,6 +48,24 @@ class StoreUnavailable(RuntimeError):
     def __init__(self, code: str, message: str | None = None):
         self.code = code
         super().__init__(message or code)
+
+
+class StaleFenceError(ValueError):
+    """Raised when a worker writes with a stale or lost job fence token.
+
+    The write must not be applied: another attempt owns the job now.
+    """
+
+    code = "STALE_FENCE_TOKEN"
+
+    def __init__(self, message: str = "STALE_FENCE_TOKEN"):
+        super().__init__(message)
+
+
+def _validate_fence_token(token: Any) -> int:
+    if isinstance(token, bool) or not isinstance(token, int) or token < 0:
+        raise ValueError("FENCE_TOKEN_INVALID")
+    return token
 
 
 def _iso(value: Any) -> str:
@@ -180,6 +204,7 @@ class PostgresStore:
         self._errors = pg_errors
         self.dsn = dsn
         self._lock = threading.RLock()
+        self._fence_local = threading.local()
         kwargs = dict(connect_kwargs or {})
         kwargs.setdefault("autocommit", True)
         try:
@@ -201,38 +226,115 @@ class PostgresStore:
         with _ENSURED_LOCK:
             if self.dsn in _ENSURED:
                 return
-        sql_path = _MIGRATION_PATH
-        if not sql_path.is_file():
-            raise StoreUnavailable("MIGRATION_MISSING", "migrations/0001_init.sql is missing")
-        sql = sql_path.read_text(encoding="utf-8")
-        statements = split_sql_statements(sql)
+        scripts: list[tuple[str, list[str]]] = []
+        for version, sql_path in _MIGRATIONS:
+            if not sql_path.is_file():
+                raise StoreUnavailable("MIGRATION_MISSING", f"{sql_path.name} is missing")
+            scripts.append((version, split_sql_statements(sql_path.read_text(encoding="utf-8"))))
         with self._lock:
             with self._conn.transaction():
                 self._conn.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
-                applied = False
-                # to_regclass never errors when the table is absent, so the
-                # transaction stays usable on a fresh database.
-                reg = self._conn.execute(
-                    "SELECT to_regclass('schema_migrations')"
-                ).fetchone()
-                if reg is not None and reg[0] is not None:
-                    row = self._conn.execute(
-                        "SELECT 1 FROM schema_migrations WHERE version = %s",
-                        (_MIGRATION_VERSION,),
+                for version, statements in scripts:
+                    applied = False
+                    # to_regclass never errors when the table is absent, so the
+                    # transaction stays usable on a fresh database.
+                    reg = self._conn.execute(
+                        "SELECT to_regclass('schema_migrations')"
                     ).fetchone()
-                    applied = row is not None
-                if not applied:
-                    for stmt in statements:
-                        self._conn.execute(stmt)
-                else:
-                    # Schema already recorded; still verify the core table exists.
-                    self._conn.execute("SELECT 1 FROM documents LIMIT 1").fetchone()
-                    # Idempotent upgrade for databases created before job leases.
-                    self._conn.execute(
-                        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS lease_expires_at timestamptz"
-                    )
+                    if reg is not None and reg[0] is not None:
+                        row = self._conn.execute(
+                            "SELECT 1 FROM schema_migrations WHERE version = %s",
+                            (version,),
+                        ).fetchone()
+                        applied = row is not None
+                    if not applied:
+                        for stmt in statements:
+                            self._conn.execute(stmt)
+                        continue
+                    if version == "0001":
+                        # Schema already recorded; still verify the core table exists.
+                        self._conn.execute("SELECT 1 FROM documents LIMIT 1").fetchone()
+                        # Idempotent upgrade for databases created before job leases.
+                        self._conn.execute(
+                            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS lease_expires_at timestamptz"
+                        )
+                    elif version == "0002":
+                        # Database recorded 0002; verify the fence column and
+                        # receipt tables exist (fail closed if the schema drifts).
+                        self._conn.execute(
+                            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS fence_token bigint NOT NULL DEFAULT 0"
+                        )
+                        self._conn.execute("SELECT 1 FROM job_side_effects LIMIT 1").fetchone()
+                        self._conn.execute("SELECT 1 FROM outbox_deliveries LIMIT 1").fetchone()
+                        self._conn.execute(
+                            "ALTER TABLE outbox_deliveries ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0"
+                        )
+                        self._conn.execute(
+                            "ALTER TABLE outbox_deliveries ADD COLUMN IF NOT EXISTS max_attempts integer NOT NULL DEFAULT 3"
+                        )
         with _ENSURED_LOCK:
             _ENSURED.add(self.dsn)
+
+    # -- job fencing -------------------------------------------------------
+
+    def _fence_stack(self) -> list[tuple[str, int]]:
+        stack = getattr(self._fence_local, "stack", None)
+        if stack is None:
+            stack = []
+            self._fence_local.stack = stack
+        return stack
+
+    def _active_fence(self) -> tuple[str, int] | None:
+        stack = self._fence_stack()
+        return stack[-1] if stack else None
+
+    def _assert_fence_locked(self, fence: tuple[str, int]) -> None:
+        job_id, token = fence
+        row = self._conn.execute(
+            "SELECT fence_token, status FROM jobs WHERE job_id = %s FOR SHARE",
+            (job_id,),
+        ).fetchone()
+        if row is None or int(row[0]) != token or row[1] != "RUNNING":
+            raise StaleFenceError()
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[None]:
+        """Run a write in a transaction that first verifies the active fence."""
+        fence = self._active_fence()
+        if fence is None:
+            yield
+            return
+        with self._conn.transaction():
+            self._assert_fence_locked(fence)
+            yield
+
+    @contextmanager
+    def fenced_job(self, job_id: str, fence_token: int) -> Iterator["PostgresStore"]:
+        """Bind this thread's writes to a claimed job attempt.
+
+        While the guard is active, every document, event, decision, approval,
+        side-effect and outbox receipt write first locks the job row FOR SHARE
+        and checks that the fence token still matches and the job is RUNNING.
+        A stale attempt gets :class:`StaleFenceError` and writes nothing.
+        """
+        if not isinstance(job_id, str) or not job_id:
+            raise ValueError("JOB_ID_REQUIRED")
+        token = _validate_fence_token(fence_token)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT fence_token, status FROM jobs WHERE job_id = %s",
+                (job_id,),
+            ).fetchone()
+        if row is None:
+            raise StaleFenceError()
+        if int(row[0]) != token or row[1] != "RUNNING":
+            raise StaleFenceError()
+        stack = self._fence_stack()
+        stack.append((job_id, token))
+        try:
+            yield self
+        finally:
+            stack.pop() if stack and stack[-1] == (job_id, token) else stack.remove((job_id, token))
 
     # -- documents ---------------------------------------------------------
 
@@ -252,7 +354,7 @@ class PostgresStore:
         if not isinstance(data, dict):
             raise TypeError("data must be a dict")
         payload = _json_dumps(data)
-        with self._lock:
+        with self._lock, self._write_tx():
             if collection in _APPEND_ONLY_COLLECTIONS:
                 try:
                     self._conn.execute(
@@ -288,7 +390,7 @@ class PostgresStore:
     def delete(self, collection: str, obj_id: str) -> None:
         if collection in _APPEND_ONLY_COLLECTIONS:
             raise ValueError("DECISIONS_APPEND_ONLY")
-        with self._lock:
+        with self._lock, self._write_tx():
             try:
                 self._conn.execute(
                     "DELETE FROM documents WHERE collection = %s AND obj_id = %s",
@@ -347,7 +449,7 @@ class PostgresStore:
         payload = _json_dumps(data)
         engagement_id = data.get("engagement_id") or ""
         tenant_id = data.get("tenant_id") or ""
-        with self._lock:
+        with self._lock, self._write_tx():
             try:
                 self._conn.execute(
                     "INSERT INTO events (event_id, tenant_id, engagement_id, type, occurred_at, json) "
@@ -419,6 +521,9 @@ class PostgresStore:
         with self._lock:
             try:
                 with self._conn.transaction():
+                    fence = self._active_fence()
+                    if fence is not None:
+                        self._assert_fence_locked(fence)
                     try:
                         self._conn.execute(
                             "INSERT INTO documents (collection, obj_id, tenant_id, engagement_id, json, updated_at) "
@@ -460,7 +565,7 @@ class PostgresStore:
     def consume_approval(self, approval_id: str, consumed_at: str | None) -> dict | None:
         """Atomically consume an unconsumed approval; return the row or None."""
         stamp = consumed_at or utc_now()
-        with self._lock:
+        with self._lock, self._write_tx():
             row = self._conn.execute(
                 "UPDATE documents SET "
                 "json = jsonb_set(json, '{consumed_at}', to_jsonb(%s::text)), "
@@ -492,6 +597,7 @@ class PostgresStore:
             finished_at,
             error,
             lease_expires_at,
+            fence_token,
         ) = row
         if not isinstance(payload, dict):
             payload = json.loads(payload)
@@ -509,11 +615,12 @@ class PostgresStore:
             "finished_at": _iso(finished_at) if finished_at is not None else None,
             "error": error,
             "lease_expires_at": _iso(lease_expires_at) if lease_expires_at is not None else None,
+            "fence_token": int(fence_token or 0),
         }
 
     _JOB_COLUMNS = (
         "job_id, kind, tenant_id, engagement_id, payload, status, worker_id, attempts, "
-        "created_at, started_at, finished_at, error, lease_expires_at"
+        "created_at, started_at, finished_at, error, lease_expires_at, fence_token"
     )
 
     def enqueue_job(
@@ -556,7 +663,7 @@ class PostgresStore:
         return float(lease_seconds)
 
     def claim_job(self, worker_id: str, lease_seconds: float = 60) -> dict | None:
-        """Claim the oldest QUEUED job using FOR UPDATE SKIP LOCKED and grant a lease."""
+        """Claim the oldest QUEUED job and grant a lease and a new fence token."""
         if not isinstance(worker_id, str) or not worker_id:
             raise ValueError("WORKER_ID_REQUIRED")
         lease = self._lease_seconds(lease_seconds)
@@ -569,6 +676,7 @@ class PostgresStore:
                 ") "
                 "UPDATE jobs SET status = 'RUNNING', worker_id = %s, "
                 "attempts = attempts + 1, started_at = now(), "
+                "fence_token = fence_token + 1, "
                 "lease_expires_at = now() + (%s * interval '1 second') "
                 "WHERE job_id = (SELECT job_id FROM next_job) "
                 "RETURNING " + self._JOB_COLUMNS,
@@ -576,27 +684,39 @@ class PostgresStore:
             ).fetchone()
         return self._job_dict(row) if row is not None else None
 
-    def renew_job_lease(self, job_id: str, worker_id: str, lease_seconds: float = 60) -> bool:
-        """Extend the lease for a job still owned by this worker."""
+    def renew_job_lease(
+        self,
+        job_id: str,
+        worker_id: str,
+        lease_seconds: float = 60,
+        fence_token: int | None = None,
+    ) -> bool:
+        """Extend the lease for a job still owned by this worker and attempt."""
         if not isinstance(job_id, str) or not job_id:
             raise ValueError("JOB_ID_REQUIRED")
         if not isinstance(worker_id, str) or not worker_id:
             raise ValueError("WORKER_ID_REQUIRED")
         lease = self._lease_seconds(lease_seconds)
+        sql = (
+            "UPDATE jobs SET lease_expires_at = now() + (%s * interval '1 second') "
+            "WHERE job_id = %s AND worker_id = %s AND status = 'RUNNING' "
+        )
+        args: list[Any] = [lease, job_id, worker_id]
+        if fence_token is not None:
+            sql += "AND fence_token = %s "
+            args.append(_validate_fence_token(fence_token))
+        sql += "RETURNING job_id"
         with self._lock:
-            row = self._conn.execute(
-                "UPDATE jobs SET lease_expires_at = now() + (%s * interval '1 second') "
-                "WHERE job_id = %s AND worker_id = %s AND status = 'RUNNING' "
-                "RETURNING job_id",
-                (lease, job_id, worker_id),
-            ).fetchone()
+            row = self._conn.execute(sql, args).fetchone()
         return row is not None
 
     def reclaim_expired_jobs(self, max_attempts: int = 3) -> dict:
         """Requeue RUNNING jobs whose lease expired, or fail them at max attempts.
 
-        Returns ``{"requeued": [job_id...], "failed": [job_id...]}``.  Rows are
-        locked with SKIP LOCKED so parallel workers do not reclaim the same job.
+        Every reclaimed row gets a new fence token so the late worker cannot
+        finish or write for the old attempt.  Rows are locked with SKIP LOCKED
+        so parallel workers do not reclaim the same job.
+        Returns ``{"requeued": [job_id...], "failed": [job_id...]}``.
         """
         if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
             raise ValueError("MAX_ATTEMPTS_INVALID")
@@ -614,7 +734,8 @@ class PostgresStore:
                     if int(attempts) < max_attempts:
                         self._conn.execute(
                             "UPDATE jobs SET status = 'QUEUED', worker_id = NULL, "
-                            "lease_expires_at = NULL, started_at = NULL, error = NULL "
+                            "lease_expires_at = NULL, started_at = NULL, error = NULL, "
+                            "fence_token = fence_token + 1 "
                             "WHERE job_id = %s",
                             (job_id,),
                         )
@@ -622,16 +743,41 @@ class PostgresStore:
                     else:
                         self._conn.execute(
                             "UPDATE jobs SET status = 'FAILED', finished_at = now(), "
-                            "lease_expires_at = NULL, error = 'LEASE_EXPIRED' "
+                            "lease_expires_at = NULL, error = 'LEASE_EXPIRED', "
+                            "fence_token = fence_token + 1 "
                             "WHERE job_id = %s",
                             (job_id,),
                         )
                         failed.append(job_id)
         return {"requeued": requeued, "failed": failed}
 
-    def finish_job(self, job_id: str, status: str, error: str | None = None) -> None:
+    def finish_job(
+        self,
+        job_id: str,
+        status: str,
+        error: str | None = None,
+        *,
+        fence_token: int | None = None,
+    ) -> None:
+        """Mark a job finished.  With ``fence_token``, only that attempt may win."""
         if status not in _JOB_STATUSES:
             raise ValueError("JOB_STATUS_INVALID")
+        if fence_token is not None:
+            token = _validate_fence_token(fence_token)
+            with self._lock:
+                row = self._conn.execute(
+                    "UPDATE jobs SET status = %s, finished_at = now(), error = %s, "
+                    "lease_expires_at = NULL "
+                    "WHERE job_id = %s AND fence_token = %s AND status = 'RUNNING' "
+                    "RETURNING job_id",
+                    (status, error, job_id, token),
+                ).fetchone()
+            if row is not None:
+                return
+            current = self.get_job(job_id)
+            if current is None:
+                raise ValueError("JOB_NOT_FOUND")
+            raise StaleFenceError()
         with self._lock:
             row = self._conn.execute(
                 "UPDATE jobs SET status = %s, finished_at = now(), error = %s, "
@@ -696,6 +842,257 @@ class PostgresStore:
                 (int(seq),),
             )
 
+    def claim_outbox_receipt(
+        self,
+        consumer: str,
+        event_id: str,
+        *,
+        lease_seconds: float = 300.0,
+        max_attempts: int = 3,
+    ) -> tuple[bool, dict | None]:
+        """Atomically claim one delivery for a consumer.
+
+        Returns ``(claimed, receipt)``.  ``claimed`` is True for the first
+        delivery of this ``(consumer, event_id)`` pair, for a stale ``STARTED``
+        receipt whose claim lease expired (crashed consumer), and for a
+        ``FAILED`` receipt while ``attempts < max_attempts``.  A ``DONE``
+        receipt, an active ``STARTED`` claim, and an exhausted ``FAILED``
+        receipt are returned as duplicates without running the handler.
+        """
+        if not isinstance(consumer, str) or not consumer:
+            raise ValueError("CONSUMER_REQUIRED")
+        if not isinstance(event_id, str) or not event_id:
+            raise ValueError("EVENT_ID_REQUIRED")
+        if isinstance(lease_seconds, bool) or not isinstance(lease_seconds, (int, float)) or lease_seconds <= 0:
+            raise ValueError("RECEIPT_LEASE_INVALID")
+        if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
+            raise ValueError("MAX_ATTEMPTS_INVALID")
+        receipt_columns = "status, result, error, attempts, max_attempts"
+        with self._lock, self._write_tx():
+            row = self._conn.execute(
+                "INSERT INTO outbox_deliveries "
+                "(consumer, event_id, status, attempts, max_attempts, claimed_at) "
+                "VALUES (%s, %s, 'STARTED', 1, %s, now()) "
+                "ON CONFLICT (consumer, event_id) DO NOTHING RETURNING " + receipt_columns,
+                (consumer, event_id, int(max_attempts)),
+            ).fetchone()
+            if row is not None:
+                return True, {
+                    "consumer": consumer, "event_id": event_id, "status": "STARTED",
+                    "result": None, "error": None, "attempts": 1,
+                    "max_attempts": int(max_attempts),
+                }
+            existing = self._conn.execute(
+                "SELECT " + receipt_columns + ", "
+                "(claimed_at < now() - (%s * interval '1 second')) AS stale "
+                "FROM outbox_deliveries WHERE consumer = %s AND event_id = %s FOR UPDATE",
+                (float(lease_seconds), consumer, event_id),
+            ).fetchone()
+            if existing is None:
+                return False, None
+            status, result, error, attempts, row_max, stale = existing
+            attempts = int(attempts)
+            limit = int(row_max or max_attempts)
+            if isinstance(result, str):
+                try:
+                    result = json.loads(result)
+                except ValueError:
+                    pass
+            receipt = {
+                "consumer": consumer, "event_id": event_id, "status": status,
+                "result": result, "error": error, "attempts": attempts,
+                "max_attempts": limit,
+            }
+            if status == "DONE":
+                return False, receipt
+            reclaim = False
+            if status == "FAILED" and attempts < limit:
+                reclaim = True
+            elif status == "STARTED" and stale and attempts < limit:
+                reclaim = True
+            if not reclaim:
+                return False, receipt
+            updated = self._conn.execute(
+                "UPDATE outbox_deliveries SET status = 'STARTED', attempts = attempts + 1, "
+                "claimed_at = now(), error = NULL, processed_at = NULL "
+                "WHERE consumer = %s AND event_id = %s RETURNING attempts",
+                (consumer, event_id),
+            ).fetchone()
+            new_attempts = int(updated[0]) if updated is not None else attempts + 1
+            return True, {
+                "consumer": consumer, "event_id": event_id, "status": "STARTED",
+                "result": result, "error": None, "attempts": new_attempts,
+                "max_attempts": limit,
+            }
+
+    def finish_outbox_receipt(
+        self,
+        consumer: str,
+        event_id: str,
+        *,
+        status: str = "DONE",
+        result: Any = None,
+        error: str | None = None,
+    ) -> None:
+        if not isinstance(consumer, str) or not consumer:
+            raise ValueError("CONSUMER_REQUIRED")
+        if not isinstance(event_id, str) or not event_id:
+            raise ValueError("EVENT_ID_REQUIRED")
+        if status not in ("DONE", "FAILED"):
+            raise ValueError("RECEIPT_STATUS_INVALID")
+        with self._lock, self._write_tx():
+            self._conn.execute(
+                "UPDATE outbox_deliveries SET status = %s, result = %s::jsonb, error = %s, "
+                "processed_at = now() WHERE consumer = %s AND event_id = %s",
+                (status, _json_dumps(result) if result is not None else None, error, consumer, event_id),
+            )
+
+    def retry_outbox_receipt(self, consumer: str, event_id: str) -> bool:
+        """Operator recovery: allow a FAILED or stuck STARTED receipt to retry.
+
+        A ``DONE`` receipt is never reopened (duplicate delivery stays
+        idempotent).  The attempt counter is reset so the next claim reclaims
+        the receipt within its ``max_attempts`` bound.
+        """
+        if not isinstance(consumer, str) or not consumer:
+            raise ValueError("CONSUMER_REQUIRED")
+        if not isinstance(event_id, str) or not event_id:
+            raise ValueError("EVENT_ID_REQUIRED")
+        with self._lock, self._write_tx():
+            row = self._conn.execute(
+                "SELECT status FROM outbox_deliveries "
+                "WHERE consumer = %s AND event_id = %s FOR UPDATE",
+                (consumer, event_id),
+            ).fetchone()
+            if row is None:
+                raise ValueError("RECEIPT_NOT_FOUND")
+            if row[0] == "DONE":
+                raise ValueError("RECEIPT_ALREADY_DONE")
+            self._conn.execute(
+                "UPDATE outbox_deliveries SET status = 'FAILED', attempts = 0, error = NULL, "
+                "processed_at = NULL, claimed_at = now() "
+                "WHERE consumer = %s AND event_id = %s",
+                (consumer, event_id),
+            )
+        return True
+
+    # -- side effects ------------------------------------------------------
+
+    @staticmethod
+    def _side_effect_dict(row: tuple) -> dict:
+        key, kind, job_id, tenant_id, engagement_id, request_hash, status, result, error, attempts = row
+        if isinstance(result, str):
+            try:
+                result = json.loads(result)
+            except ValueError:
+                pass
+        return {
+            "idempotency_key": key,
+            "kind": kind,
+            "job_id": job_id,
+            "tenant_id": tenant_id,
+            "engagement_id": engagement_id,
+            "request_hash": request_hash,
+            "status": status,
+            "result": result,
+            "error": error,
+            "attempts": int(attempts),
+        }
+
+    _SIDE_EFFECT_COLUMNS = (
+        "idempotency_key, kind, job_id, tenant_id, engagement_id, request_hash, "
+        "status, result, error, attempts"
+    )
+
+    def begin_side_effect(
+        self,
+        idempotency_key: str,
+        kind: str,
+        *,
+        job_id: str | None = None,
+        tenant_id: str = "",
+        engagement_id: str = "",
+        request_hash: str = "",
+    ) -> dict:
+        """Claim a side effect key.  A COMPLETED key is returned unchanged."""
+        if not isinstance(idempotency_key, str) or not idempotency_key or len(idempotency_key) > 200:
+            raise ValueError("IDEMPOTENCY_KEY_REQUIRED")
+        if not isinstance(kind, str) or not kind:
+            raise ValueError("SIDE_EFFECT_KIND_REQUIRED")
+        select_sql = (
+            "SELECT " + self._SIDE_EFFECT_COLUMNS + " FROM job_side_effects "
+            "WHERE idempotency_key = %s"
+        )
+        with self._lock, self._write_tx():
+            inserted = self._conn.execute(
+                "INSERT INTO job_side_effects "
+                "(idempotency_key, kind, job_id, tenant_id, engagement_id, request_hash) "
+                "VALUES (%s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT (idempotency_key) DO NOTHING "
+                "RETURNING " + self._SIDE_EFFECT_COLUMNS,
+                (idempotency_key, kind, job_id, tenant_id, engagement_id, request_hash),
+            ).fetchone()
+            if inserted is not None:
+                row = inserted
+            else:
+                existing = self._conn.execute(select_sql, (idempotency_key,)).fetchone()
+                if existing is None:
+                    raise StoreUnavailable("SIDE_EFFECT_MISSING", "side-effect row missing")
+                record = self._side_effect_dict(existing)
+                # Validate reuse before mutating anything.
+                if record["kind"] != kind:
+                    raise ValueError("IDEMPOTENCY_KEY_REUSED")
+                if request_hash and record["request_hash"] and record["request_hash"] != request_hash:
+                    raise ValueError("IDEMPOTENCY_KEY_REUSED")
+                if record["status"] == "COMPLETED":
+                    return record
+                self._conn.execute(
+                    "UPDATE job_side_effects SET attempts = attempts + 1, "
+                    "job_id = COALESCE(%s, job_id), updated_at = now() "
+                    "WHERE idempotency_key = %s AND status <> 'COMPLETED'",
+                    (job_id, idempotency_key),
+                )
+                row = self._conn.execute(select_sql, (idempotency_key,)).fetchone()
+        if row is None:
+            raise StoreUnavailable("SIDE_EFFECT_MISSING", "side-effect row missing after insert")
+        record = self._side_effect_dict(row)
+        if record["kind"] != kind:
+            raise ValueError("IDEMPOTENCY_KEY_REUSED")
+        if request_hash and record["request_hash"] and record["request_hash"] != request_hash:
+            raise ValueError("IDEMPOTENCY_KEY_REUSED")
+        return record
+
+    def complete_side_effect(self, idempotency_key: str, result: Any) -> None:
+        with self._lock, self._write_tx():
+            row = self._conn.execute(
+                "UPDATE job_side_effects SET status = 'COMPLETED', result = %s::jsonb, "
+                "error = NULL, updated_at = now() "
+                "WHERE idempotency_key = %s AND status <> 'COMPLETED' RETURNING idempotency_key",
+                (_json_dumps(result) if result is not None else None, idempotency_key),
+            ).fetchone()
+        if row is None:
+            current = self.get_side_effect(idempotency_key)
+            if current is None:
+                raise ValueError("SIDE_EFFECT_NOT_FOUND")
+            # Already completed: never overwrite the first recorded result.
+
+    def fail_side_effect(self, idempotency_key: str, error: str) -> None:
+        with self._lock, self._write_tx():
+            self._conn.execute(
+                "UPDATE job_side_effects SET status = 'FAILED', error = %s, updated_at = now() "
+                "WHERE idempotency_key = %s AND status <> 'COMPLETED'",
+                (str(error)[:500], idempotency_key),
+            )
+
+    def get_side_effect(self, idempotency_key: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT " + self._SIDE_EFFECT_COLUMNS + " FROM job_side_effects "
+                "WHERE idempotency_key = %s",
+                (idempotency_key,),
+            ).fetchone()
+        return self._side_effect_dict(row) if row is not None else None
+
     # -- lifecycle ---------------------------------------------------------
 
     def ping(self) -> bool:
@@ -720,4 +1117,4 @@ class PostgresStore:
         self.close()
 
 
-__all__ = ["PostgresStore", "StoreUnavailable", "split_sql_statements"]
+__all__ = ["PostgresStore", "StoreUnavailable", "StaleFenceError", "split_sql_statements"]

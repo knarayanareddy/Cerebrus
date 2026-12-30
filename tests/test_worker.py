@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from aegis.broker import ActionBroker
-from aegis.crypto import generate_signing_key
+from aegis.crypto import generate_signing_key, is_encrypted
 from aegis.findings import TransitionError
 from aegis.models import Approval, RoE
 from aegis.roe import approve_roe, generate_key, verify_approval
@@ -506,7 +506,7 @@ class WorkerTests(unittest.TestCase):
         raw_files = list(raw_dir.glob("*"))
         self.assertTrue(raw_files)
         for path in raw_files:
-            self.assertTrue(path.read_bytes().startswith(b"AEGIS1"), path.name)
+            self.assertTrue(path.read_bytes().startswith((b"AEGIS1", b"AEGIS2")), path.name)
 
         artifacts = store.list("evidence", engagement_id="eng_lab")
         self.assertTrue(artifacts)
@@ -543,7 +543,7 @@ class WorkerTests(unittest.TestCase):
         plain_files = list(plain_raw.glob("*"))
         self.assertTrue(plain_files)
         for path in plain_files:
-            self.assertFalse(path.read_bytes().startswith(b"AEGIS1"), path.name)
+            self.assertFalse(is_encrypted(path.read_bytes()), path.name)
         for artifact in second_artifacts:
             self.assertFalse(artifact.get("encrypted"))
             self.assertTrue(worker_evidence.verify(artifact))

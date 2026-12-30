@@ -20,13 +20,13 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY --from=build /out/aegis-controlplane /app/aegis-controlplane
-COPY migrations/0001_init.sql /app/migrations/0001_init.sql
+COPY migrations/ /app/migrations/
 COPY console/dist /app/console/dist
 
 ENV AEGIS_LISTEN_ADDR=0.0.0.0:8080 \
     AEGIS_CONSOLE_DIR=/app/console/dist \
     AEGIS_RUNS_DIR=/data/runs \
-    AEGIS_MIGRATIONS_PATH=/app/migrations/0001_init.sql
+    AEGIS_MIGRATIONS_PATH=/app/migrations
 
 RUN mkdir -p /data/runs && chown -R 10001:10001 /data
 USER 10001:10001

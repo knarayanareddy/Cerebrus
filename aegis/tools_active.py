@@ -165,7 +165,7 @@ def _active_probe(context: ToolContext, parameters: dict) -> dict:
         raise ToolError("MALFORMED_TARGET")
     sep = "&" if original.query else "?"
     probe_url = f"{original.url}{sep}q={canary}"
-    decision = context.egress.check_url(probe_url)
+    decision = context.egress.check_url(probe_url, method="GET")
     if not decision.allowed:
         raise ToolError(decision.reason_code or "OUT_OF_SCOPE")
     if not decision.pinned_ip:
@@ -198,7 +198,7 @@ def _active_probe(context: ToolContext, parameters: dict) -> dict:
             break
         if len(hops) >= ACTIVE_PROBE_MAX_REDIRECTS:
             raise ToolError("TOO_MANY_REDIRECTS", f"more than {ACTIVE_PROBE_MAX_REDIRECTS} redirects")
-        next_decision = context.egress.check_redirect(current_url, location)
+        next_decision = context.egress.check_redirect(current_url, location, method="GET")
         if not next_decision.allowed:
             raise ToolError(next_decision.reason_code or "OUT_OF_SCOPE", location)
         next_parsed = parse_url(urljoin(current_url, location))
@@ -286,7 +286,7 @@ def _browser_tool(context: ToolContext, parameters: dict) -> dict:
     action = params.get("action", "text")
     if action not in ("text", "screenshot"):
         raise ToolError("MALFORMED_ACTION", "action must be 'text' or 'screenshot'")
-    decision = context.egress.check_url(params["url"])
+    decision = context.egress.check_url(params["url"], method="GET")
     if not decision.allowed:
         raise ToolError(decision.reason_code or "OUT_OF_SCOPE")
     manager = _session_manager(context)
@@ -346,7 +346,7 @@ def _proof_lab_demo(context: ToolContext, parameters: dict) -> dict:
         raise ToolError("MALFORMED_TARGET", "url must be http(s)")
     if parsed.host not in LOOPBACK_HOSTS:
         raise ToolError("LAB_ONLY_TARGET", "R3 proof validation is allowed only on loopback")
-    decision = context.egress.check_url(parsed.url)
+    decision = context.egress.check_url(parsed.url, method="GET")
     if not decision.allowed:
         raise ToolError(decision.reason_code or "OUT_OF_SCOPE")
     canary = params.get("canary")

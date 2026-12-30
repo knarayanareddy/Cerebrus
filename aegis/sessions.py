@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import os
 from typing import Any
@@ -36,6 +37,23 @@ BROWSER_DRIVER_PROTOCOL = (
 def _cap_text(text: str, limit: int = SESSION_OUTPUT_CAP) -> str:
     redacted, _changed = redact_text(str(text))
     return truncate_text(redacted, limit)
+
+
+def _host_display(host: str) -> str:
+    return f"[{host}]" if ":" in host else host
+
+
+def _origin_for(parsed: Any) -> str:
+    default_port = 443 if parsed.scheme == "https" else 80
+    port_part = "" if parsed.port == default_port else f":{parsed.port}"
+    return f"{parsed.scheme}://{_host_display(parsed.host)}{port_part}"
+
+
+def _redacted_url(parsed: Any) -> tuple[str, str]:
+    """Redacted URL (no query values) plus the query SHA-256, or empty string."""
+    safe = _origin_for(parsed) + (parsed.path or "/")
+    query_sha = hashlib.sha256(parsed.query.encode("utf-8")).hexdigest() if parsed.query else ""
+    return safe, query_sha
 
 
 class SessionManager:
@@ -329,6 +347,7 @@ class SessionManager:
         parsed = parse_url(url) if isinstance(url, str) else None
         if parsed is None:
             raise ToolError("MALFORMED_TARGET", "url must be http(s)")
+        safe_url, query_sha = _redacted_url(parsed)
         if not source_root or not os.path.isdir(source_root):
             raise ToolError("ASSET_ROOT_UNKNOWN", str(asset))
         driver = self.browser_driver or os.environ.get("BROWSER_DRIVER", "").strip()
@@ -369,6 +388,11 @@ class SessionManager:
             raise ToolError("BROWSER_ERROR", "driver output was not JSON") from exc
         if not isinstance(parsed_output, dict):
             raise ToolError("BROWSER_ERROR", "driver output must be a JSON object")
+        if parsed_output.get("error") or result.exit_code != 0:
+            code = str(parsed_output.get("error") or "BROWSER_ERROR")
+            if not isinstance(code, str) or not code or not code.replace("_", "").isalnum():
+                code = "BROWSER_ERROR"
+            raise ToolError(code, str(parsed_output.get("detail") or "browser driver failed to run")[:300])
         text = _cap_text(parsed_output.get("text", ""))
         screenshot_evidence_id = None
         if action == "screenshot":
@@ -414,14 +438,16 @@ class SessionManager:
         doc.setdefault("chunks", []).append(chunk)
         doc["cursor"] = seq + 1
         doc["updated_at"] = now
-        doc["last_url"] = parsed.url
+        doc["last_url"] = safe_url
+        doc["last_url_query_sha256"] = query_sha
         self._put_doc(doc)
         evidence_id = self._record_evidence(
             {
                 "session_id": doc["session_id"],
                 "session_type": "browser",
                 "asset": asset,
-                "url": parsed.url,
+                "url": safe_url,
+                "query_sha256": query_sha,
                 "action": action,
                 "text": text,
                 "screenshot_evidence_id": screenshot_evidence_id,
@@ -435,11 +461,36 @@ class SessionManager:
             session_type="browser",
             session_id=doc["session_id"],
         )
+        if self._store_ok():
+            try:
+                event_id = new_id("bev")
+                self.store.put(
+                    "browser_events",
+                    event_id,
+                    {
+                        "event_id": event_id,
+                        "tenant_id": tenant_id,
+                        "engagement_id": engagement_id,
+                        "session_id": doc["session_id"],
+                        "action": action,
+                        "url_sha256": hashlib.sha256(parsed.url.encode("utf-8")).hexdigest(),
+                        "status": "completed",
+                        "evidence_id": evidence_id,
+                        "screenshot_evidence_id": screenshot_evidence_id,
+                        "live_view": False,
+                        "created_at": now,
+                    },
+                    tenant_id=tenant_id,
+                    engagement_id=engagement_id,
+                )
+            except Exception:
+                pass
         return {
             "session_id": doc["session_id"],
             "session_type": "browser",
             "asset": asset,
-            "url": parsed.url,
+            "url": safe_url,
+            "query_sha256": query_sha,
             "action": action,
             "status": doc["status"],
             "cursor": doc["cursor"],
@@ -450,6 +501,23 @@ class SessionManager:
             "network": result.network,
             "cleanup": result.cleanup,
             "evidence_id": evidence_id,
+        }
+
+    def history(self, session_id: str, *, tenant_id: str, engagement_id: str) -> dict:
+        """Return a persisted session transcript scoped to tenant and engagement."""
+        doc = self._get_doc(str(session_id))
+        if not isinstance(doc, dict):
+            raise ToolError("SESSION_NOT_FOUND", str(session_id))
+        if doc.get("tenant_id") != tenant_id or doc.get("engagement_id") != engagement_id:
+            raise ToolError("SESSION_INVALID", "session belongs to another context")
+        return {
+            "session_id": doc["session_id"],
+            "session_type": doc.get("session_type"),
+            "status": doc.get("status"),
+            "cursor": int(doc.get("cursor", 0)),
+            "chunks": list(doc.get("chunks") or []),
+            "created_at": doc.get("created_at"),
+            "updated_at": doc.get("updated_at"),
         }
 
     def cancel(self, session_id: str) -> dict:

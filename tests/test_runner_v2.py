@@ -94,7 +94,7 @@ class StoreInjectionAndKeyTests(unittest.TestCase):
             raw_files = list((out_path / "evidence-store").rglob("raw/*"))
             self.assertTrue(raw_files)
             for raw in raw_files:
-                self.assertTrue(raw.read_bytes().startswith(b"AEGIS1"), raw.name)
+                self.assertTrue(raw.read_bytes().startswith(b"AEGIS2"), raw.name)
             # Plaintext secret is not stored on disk anywhere outside nothing.
             for path in out_path.rglob("*"):
                 if path.is_file() and path.suffix not in (".db", ".json", ".md", ".sarif"):
@@ -105,6 +105,7 @@ class StoreInjectionAndKeyTests(unittest.TestCase):
                 self.assertTrue(findings)
                 artifact = store.get("evidence", findings[0]["evidence_refs"][0])
                 self.assertTrue(artifact["encrypted"])
+                self.assertEqual(artifact["encryption"], "chacha20-poly1305:v2:pure")
                 plain_store = EvidenceStore(out_path / "evidence-store", cipher_key=cipher_key)
                 self.assertTrue(plain_store.verify(artifact))
                 raw_bytes = plain_store.get_raw(artifact)

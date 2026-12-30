@@ -8,15 +8,45 @@ Layout under ``root``::
 
 The raw area may hold secrets; nothing outside this module should read it
 except the verifier and the bundle exporter.
+
+Encryption, key rotation and retention defaults:
+
+- Encryption at rest is opt-in per operator decision (``--encrypt-evidence`` or
+  ``EvidenceStore(..., cipher_key=...)``).  Metadata is always plaintext and
+  never contains raw secrets.  An artifact's ``encryption`` field records the
+  versioned AEAD label of the stored blob (legacy ``chacha20-poly1305`` for the
+  ``AEGIS1`` header, or a ``chacha20-poly1305:v2:*`` label for ``AEGIS2``).
+- Key rotation: pass the new key as ``cipher_key`` and the old keys as
+  ``previous_cipher_keys`` to read old artifacts during a migration, then call
+  :meth:`EvidenceStore.rekey` to re-encrypt stored files, update the metadata
+  copies and return updated artifact records.  Pass ``store=`` to also update
+  persisted ``evidence`` records in the run store (the CLI does this with
+  ``evidence rekey --store``/``--store-dsn``).  Without ``store=``, persisted
+  records keep the old label and fail closed until they are rewritten.
+  ``verify_bundle`` accepts the same previous keys.  Rotation is a per-artifact
+  file rewrite, not a database transaction.
+- Retention by data class (defaults; the signed RoE
+  ``raw_evidence_retention_days`` overrides ``raw``): ``raw`` 30 days,
+  ``redacted`` 90 days, ``meta`` 365 days.  Enforcement of retention/deletion
+  jobs is an operator task; this module does not delete files automatically.
 """
 from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from .crypto import CryptoError, SigningKey, aead_decrypt, aead_encrypt, coerce_signing_key
+from .crypto import (
+    CryptoError,
+    SigningKey,
+    aead_algorithm_label,
+    aead_decrypt,
+    aead_encrypt,
+    coerce_signing_key,
+    is_encrypted,
+)
 from .models import (
     SCHEMA_VERSION,
     EvidenceArtifact,
@@ -32,6 +62,9 @@ BUNDLE_NOTE = (
     "manifest and a trusted key."
 )
 ENC_SCHEME = "chacha20-poly1305"
+ENCRYPTION_DEFAULT = False
+DATA_CLASS_RETENTION_DAYS = {"raw": 30, "redacted": 90, "meta": 365}
+MAX_PREVIOUS_KEYS = 8
 _TEXT_MEDIA_PREFIXES = ("text/",)
 _TEXT_MEDIA_EXACT = ("application/json", "application/x-ndjson")
 
@@ -113,15 +146,40 @@ def _safe_rel_path(rel: str) -> bool:
 class EvidenceStore:
     """Hash-addressed evidence store rooted at ``root``."""
 
-    def __init__(self, root: str | Path, *, max_bytes: int = 5_000_000, cipher_key: bytes | None = None):
+    def __init__(
+        self,
+        root: str | Path,
+        *,
+        max_bytes: int = 5_000_000,
+        cipher_key: bytes | None = None,
+        previous_cipher_keys: list[bytes] | tuple[bytes, ...] | None = None,
+    ):
         self.root = Path(root)
         self.max_bytes = max_bytes
-        if cipher_key is not None:
-            if not isinstance(cipher_key, (bytes, bytearray)) or len(cipher_key) != 32:
-                raise EvidenceError("INVALID_CIPHER_KEY", "cipher_key must be 32 bytes")
-            cipher_key = bytes(cipher_key)
-        self.cipher_key = cipher_key
+        self.cipher_key = self._validate_key(cipher_key, "INVALID_CIPHER_KEY") if cipher_key is not None else None
+        previous: list[bytes] = []
+        if previous_cipher_keys is not None:
+            if not isinstance(previous_cipher_keys, (list, tuple)) or len(previous_cipher_keys) > MAX_PREVIOUS_KEYS:
+                raise EvidenceError("INVALID_PREVIOUS_CIPHER_KEYS", "expected at most 8 previous keys")
+            for key in previous_cipher_keys:
+                validated = self._validate_key(key, "INVALID_PREVIOUS_CIPHER_KEYS")
+                if validated not in previous and validated != self.cipher_key:
+                    previous.append(validated)
+        self.previous_cipher_keys = tuple(previous)
         _mkdir(self.root)
+
+    @staticmethod
+    def _validate_key(key: object, code: str) -> bytes:
+        if not isinstance(key, (bytes, bytearray)) or len(key) != 32:
+            raise EvidenceError(code, "cipher keys must be 32 bytes")
+        return bytes(key)
+
+    def _decrypt_keys(self) -> list[bytes]:
+        keys: list[bytes] = []
+        if self.cipher_key is not None:
+            keys.append(self.cipher_key)
+        keys.extend(self.previous_cipher_keys)
+        return keys
 
     # -- paths ---------------------------------------------------------------
 
@@ -188,6 +246,13 @@ class EvidenceStore:
 
         raw_stored = aead_encrypt(self.cipher_key, data, aad=_aad("raw")) if encrypted else data
         red_stored = aead_encrypt(self.cipher_key, redacted_bytes, aad=_aad("redacted")) if encrypted else redacted_bytes
+        encryption_label = ""
+        if encrypted:
+            raw_label = aead_algorithm_label(raw_stored)
+            red_label = aead_algorithm_label(red_stored)
+            if raw_label != red_label:
+                raise EvidenceError("MIXED_ENCRYPTION_LABELS", raw_label)
+            encryption_label = raw_label
 
         raw_file = eng_dir / "raw" / raw_sha
         if not raw_file.exists():
@@ -210,7 +275,7 @@ class EvidenceStore:
             created_at=utc_now(),
             source=safe_source,
             encrypted=encrypted,
-            encryption=ENC_SCHEME if encrypted else "",
+            encryption=encryption_label,
         )
         meta_file = eng_dir / "meta" / f"{artifact.evidence_id}.json"
         _write_private(meta_file, json.dumps(artifact.to_dict(), ensure_ascii=False, indent=2).encode("utf-8"))
@@ -230,12 +295,27 @@ class EvidenceStore:
         art = _coerce_artifact(artifact)
         stored = self._get_stored_by_sha(sub, art, sha)
         if art.encrypted:
-            if self.cipher_key is None:
+            keys = self._decrypt_keys()
+            if not keys:
                 raise EvidenceIntegrityError("DECRYPT_FAILED", "no cipher key configured")
             try:
-                return aead_decrypt(self.cipher_key, stored, aad=_aad(sub))
+                stored_label = aead_algorithm_label(stored)
             except CryptoError as exc:
-                raise EvidenceIntegrityError("DECRYPT_FAILED", art.evidence_id) from exc
+                raise EvidenceIntegrityError(exc.code, art.evidence_id) from exc
+            if art.encryption and art.encryption != stored_label:
+                raise EvidenceIntegrityError("ENCRYPTION_LABEL_MISMATCH", art.evidence_id)
+            last_error: CryptoError | None = None
+            for key in keys:
+                try:
+                    return aead_decrypt(key, stored, aad=_aad(sub))
+                except CryptoError as exc:
+                    if exc.code != "DECRYPT_FAILED":
+                        raise EvidenceIntegrityError(exc.code, art.evidence_id) from exc
+                    last_error = exc
+            raise EvidenceIntegrityError("DECRYPT_FAILED", art.evidence_id) from last_error
+        if is_encrypted(stored):
+            # A plaintext artifact record must not point at ciphertext.
+            raise EvidenceIntegrityError("ENCRYPTION_LABEL_MISMATCH", art.evidence_id)
         return stored
 
     def get_raw(self, artifact: EvidenceArtifact | dict) -> bytes:
@@ -266,6 +346,7 @@ class EvidenceStore:
             and meta.get("redacted_sha256") == art.redacted_sha256
             and meta.get("engagement_id") == art.engagement_id
             and bool(meta.get("encrypted", False)) == art.encrypted
+            and (meta.get("encryption") or "") == (art.encryption or "")
         )
 
     def verify(self, artifact: EvidenceArtifact | dict) -> bool:
@@ -285,6 +366,81 @@ class EvidenceStore:
             return True
         except Exception:
             return False
+
+    # -- key rotation --------------------------------------------------------
+
+    def rekey(
+        self,
+        artifacts: list[EvidenceArtifact | dict],
+        new_cipher_key: bytes,
+        *,
+        store: Any | None = None,
+    ) -> list[EvidenceArtifact]:
+        """Re-encrypt stored artifacts under ``new_cipher_key``.
+
+        Reads plaintext through the current/previous keys, encrypts with the
+        new key, rewrites the content-addressed files atomically and updates
+        the metadata copies.  Returns updated artifact records; the caller is
+        responsible for switching the store to the new key (with old keys as
+        ``previous_cipher_keys``).  When ``store`` is given, persisted
+        ``evidence`` records in that run store are updated too; an existing
+        record with different tenant/engagement/hashes is refused instead of
+        overwritten.  A failure part-way leaves already-rotated files readable
+        through ``previous_cipher_keys`` but is not atomic across artifacts.
+        """
+        new_key = self._validate_key(new_cipher_key, "INVALID_CIPHER_KEY")
+        coerced = [_coerce_artifact(art) for art in artifacts]
+        labels: dict[tuple[str, str, str], str] = {}
+        for art in coerced:
+            for sub, sha in (("raw", art.sha256), ("redacted", art.redacted_sha256)):
+                cache_key = (art.engagement_id, sub, sha)
+                if cache_key in labels:
+                    continue
+                plaintext = self._read_by_sha(sub, art, sha)
+                blob = aead_encrypt(new_key, plaintext, aad=_aad(sub))
+                label = aead_algorithm_label(blob)
+                target = self._eng_dir(art.engagement_id) / sub / sha
+                _write_private(target, blob)
+                labels[cache_key] = label
+        updated: list[EvidenceArtifact] = []
+        for art in coerced:
+            raw_label = labels[(art.engagement_id, "raw", art.sha256)]
+            red_label = labels[(art.engagement_id, "redacted", art.redacted_sha256)]
+            if raw_label != red_label:
+                raise EvidenceError("MIXED_ENCRYPTION_LABELS", art.evidence_id)
+            new_art = replace(art, encrypted=True, encryption=raw_label)
+            meta_file = self.meta_path(art.engagement_id, art.evidence_id)
+            if meta_file.exists():
+                _write_private(
+                    meta_file,
+                    json.dumps(new_art.to_dict(), ensure_ascii=False, indent=2).encode("utf-8"),
+                )
+            if store is not None:
+                self._persist_rekeyed(store, art, new_art)
+            updated.append(new_art)
+        return updated
+
+    @staticmethod
+    def _persist_rekeyed(store: Any, old_art: EvidenceArtifact, new_art: EvidenceArtifact) -> None:
+        """Update the persisted ``evidence`` record without crossing tenants."""
+        getter = getattr(store, "get", None)
+        existing = getter("evidence", old_art.evidence_id) if callable(getter) else None
+        if isinstance(existing, dict):
+            if (
+                existing.get("tenant_id") != old_art.tenant_id
+                or existing.get("engagement_id") != old_art.engagement_id
+                or existing.get("sha256") != old_art.sha256
+                or existing.get("redacted_sha256") != old_art.redacted_sha256
+            ):
+                raise EvidenceError("REKEY_STORE_RECORD_MISMATCH", old_art.evidence_id)
+        try:
+            save_artifact(store, new_art)
+        except EvidenceError:
+            raise
+        except Exception as exc:
+            raise EvidenceError(
+                "REKEY_STORE_UPDATE_FAILED", f"{old_art.evidence_id}: {type(exc).__name__}"
+            ) from exc
 
     # -- bundles -------------------------------------------------------------
 
@@ -360,6 +516,7 @@ class EvidenceStore:
         *,
         key: bytes | SigningKey | None = None,
         cipher_key: bytes | None = None,
+        previous_cipher_keys: list[bytes] | tuple[bytes, ...] | None = None,
     ) -> dict:
         """Verify a bundle offline. Never raises."""
         errors: list[str] = []
@@ -410,13 +567,23 @@ class EvidenceStore:
                 if not signature_valid:
                     errors.append("SIGNATURE_INVALID")
 
-            # Optional evidence decryption key.
-            usable_cipher_key: bytes | None = None
+            # Optional evidence decryption keys (current first, then previous).
+            usable_cipher_keys: list[bytes] = []
             if cipher_key is not None:
                 if isinstance(cipher_key, (bytes, bytearray)) and len(cipher_key) == 32:
-                    usable_cipher_key = bytes(cipher_key)
+                    usable_cipher_keys.append(bytes(cipher_key))
                 else:
                     errors.append("INVALID_CIPHER_KEY")
+            if previous_cipher_keys is not None:
+                if not isinstance(previous_cipher_keys, (list, tuple)):
+                    errors.append("INVALID_PREVIOUS_CIPHER_KEYS")
+                else:
+                    for old_key in previous_cipher_keys:
+                        if isinstance(old_key, (bytes, bytearray)) and len(old_key) == 32:
+                            if bytes(old_key) not in usable_cipher_keys:
+                                usable_cipher_keys.append(bytes(old_key))
+                        else:
+                            errors.append("INVALID_PREVIOUS_CIPHER_KEYS")
 
             # Files map.
             files = manifest.get("files")
@@ -513,10 +680,27 @@ class EvidenceStore:
                             errors.append(f"{label}_HASH_MISMATCH: {evidence_id}")
                         else:
                             checked += 1
-                        if usable_cipher_key is not None:
-                            try:
-                                plain = aead_decrypt(usable_cipher_key, stored, aad=_aad(part))
-                            except CryptoError:
+                        try:
+                            stored_label = aead_algorithm_label(stored)
+                        except CryptoError as exc:
+                            if exc.code == "UNSUPPORTED_ALGORITHM":
+                                errors.append(f"UNSUPPORTED_ENCRYPTION: {evidence_id}")
+                            else:
+                                errors.append(f"{label}_INVALID_CIPHERTEXT: {evidence_id}")
+                            continue
+                        artifact_label = art.get("encryption") or ""
+                        if artifact_label != stored_label:
+                            errors.append(f"ENCRYPTION_LABEL_MISMATCH: {evidence_id}")
+                            continue
+                        if usable_cipher_keys:
+                            plain: bytes | None = None
+                            for candidate in usable_cipher_keys:
+                                try:
+                                    plain = aead_decrypt(candidate, stored, aad=_aad(part))
+                                    break
+                                except CryptoError:
+                                    plain = None
+                            if plain is None:
                                 errors.append(f"DECRYPT_FAILED: {evidence_id}")
                                 continue
                             if sha256_hex(plain) != plain_sha:
@@ -534,6 +718,7 @@ class EvidenceStore:
                             meta.get("sha256") != raw_sha
                             or meta.get("redacted_sha256") != red_sha
                             or bool(meta.get("encrypted", False)) != is_encrypted_art
+                            or (meta.get("encryption") or "") != (art.get("encryption") or "")
                         ):
                             errors.append(f"META_MISMATCH: {evidence_id}")
                     except (OSError, ValueError) as exc:

@@ -30,12 +30,26 @@ import os
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
 from aegis.models import Action, RoE, RunEvent, new_id, utc_now
+from aegis.outbox import SideEffectLedger
 
 AUTHORIZED_USE = "Authorized use only: test systems you own or have explicit written permission to assess."
+
+# Recovery semantics per job kind.  A job whose worker vanished is requeued by
+# ``reclaim_expired_jobs`` with a new fence token, so the old worker cannot
+# finish or write state.  Every kind below is requeue-safe:
+RECOVERY_SEMANTICS: dict[str, str] = {
+    "run": "requeue-safe; payload names run_id and out_dir; use resume to restart from persisted output",
+    "resume": "requeue-safe; resumes from the persisted run manifest and payload",
+    "finding_transition": "requeue-safe; optional from_status guard rejects a stale transition",
+    "approve_action": "requeue-safe before consumption; a retry may add another signed approval for the same action, and each approval is single-use and bound to the action hash, tenant, engagement and RoE revision",
+    "remediate": "requeue-safe; deterministic patch and idempotent draft PR publish (side-effect key plus forge lookup)",
+    "retest": "requeue-safe; writes a new retest run and evidence, never mutates the original run",
+}
 
 
 class WorkerError(Exception):
@@ -45,6 +59,15 @@ class WorkerError(Exception):
         super().__init__(f"{code}: {message}" if message else code)
         self.code = code
         self.message = message or code
+
+
+def _accepts_keyword(fn: Any, name: str) -> bool:
+    """True when ``fn`` accepts keyword ``name`` (or ``**kwargs``)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def _log(level: str, msg: str, **fields: Any) -> None:
@@ -118,6 +141,7 @@ class JobRunner:
         self.broker_factory = broker_factory
         self.now_fn = now_fn
         self._cached_key: Any = None
+        self._lease_lost: threading.Event | None = None
 
     # ---- key and core helpers ---------------------------------------------
 
@@ -206,11 +230,10 @@ class JobRunner:
         claim = getattr(self.store, "claim_job", None)
         if not callable(claim):
             raise WorkerError("STORE_UNSUPPORTED", "store does not support claim_job")
-        try:
+        if _accepts_keyword(claim, "lease_seconds"):
             return claim(self.worker_id, lease_seconds=self.lease_seconds)
-        except TypeError:
-            # Simple/test stores implement claim_job(worker_id) only.
-            return claim(self.worker_id)
+        # Simple/test stores implement claim_job(worker_id) only.
+        return claim(self.worker_id)
 
     def _reclaim_expired(self) -> dict | None:
         """Requeue jobs whose worker vanished.  Best effort; never crashes the loop."""
@@ -218,9 +241,9 @@ class JobRunner:
         if not callable(reclaim):
             return None
         try:
-            try:
+            if _accepts_keyword(reclaim, "max_attempts"):
                 result = reclaim(max_attempts=self.reclaim_max_attempts)
-            except TypeError:
+            else:
                 result = reclaim()
         except Exception as exc:  # transient DB errors must not stop the worker
             _log("warning", "job reclaim failed", error=type(exc).__name__)
@@ -231,25 +254,44 @@ class JobRunner:
                  failed=len(result.get("failed") or []))
         return result if isinstance(result, dict) else None
 
-    def _start_heartbeat(self, job_id: str) -> tuple[threading.Event, threading.Thread] | None:
+    def _start_heartbeat(
+        self,
+        job_id: str,
+        fence_token: int | None = None,
+        lost_event: threading.Event | None = None,
+    ) -> tuple[threading.Event, threading.Thread] | None:
         renew = getattr(self.store, "renew_job_lease", None)
         if not callable(renew) or not job_id:
             return None
         interval = self.heartbeat_interval if self.heartbeat_interval is not None else self.lease_seconds / 3.0
+        # Decide keyword support once from the signature; never retry unfenced
+        # after an arbitrary TypeError raised inside the store method.
+        use_fence = fence_token is not None and _accepts_keyword(renew, "fence_token")
+        use_lease = _accepts_keyword(renew, "lease_seconds")
 
         def beat() -> None:
             while not stop.wait(interval):
+                kwargs: dict[str, Any] = {}
+                if use_lease:
+                    kwargs["lease_seconds"] = self.lease_seconds
+                if use_fence:
+                    kwargs["fence_token"] = fence_token
                 try:
-                    try:
-                        ok = renew(job_id, self.worker_id, lease_seconds=self.lease_seconds)
-                    except TypeError:
-                        ok = renew(job_id, self.worker_id)
-                except Exception:
+                    ok = renew(job_id, self.worker_id, **kwargs)
+                except Exception as exc:
+                    if self._is_stale(exc):
+                        if lost_event is not None:
+                            lost_event.set()
+                        return
                     continue  # transient error: try again until the job ends
                 if ok is False:
+                    if lost_event is not None:
+                        lost_event.set()
                     return  # lease was lost or the job is no longer ours
 
         stop = threading.Event()
+        if lost_event is not None and lost_event.is_set():
+            lost_event.clear()
         thread = threading.Thread(target=beat, name=f"aegis-lease-{job_id}", daemon=True)
         thread.start()
         return stop, thread
@@ -265,46 +307,99 @@ class JobRunner:
         except Exception:
             pass
 
+    def _fence_guard(self, job_id: str, fence_token: int | None) -> Any:
+        fenced = getattr(self.store, "fenced_job", None)
+        if callable(fenced) and fence_token is not None:
+            return fenced(job_id, fence_token)
+        return nullcontext()
+
+    @staticmethod
+    def _is_stale(exc: BaseException) -> bool:
+        return getattr(exc, "code", None) == "STALE_FENCE_TOKEN" or str(exc) == "STALE_FENCE_TOKEN"
+
+    def _check_lease(self) -> None:
+        """Raise when this job attempt lost its lease (fail closed)."""
+        lost = self._lease_lost
+        if lost is not None and lost.is_set():
+            raise WorkerError("STALE_FENCE_TOKEN", "job attempt lost its lease")
+
+    def _stale_outcome(self, job_id: str, kind: str) -> dict:
+        _log("warning", "job attempt lost its lease; no state written",
+             job_id=job_id, kind=kind, worker_id=self.worker_id, error="STALE_FENCE_TOKEN")
+        return {
+            "job_id": job_id,
+            "kind": kind,
+            "status": "FAILED",
+            "error": "STALE_FENCE_TOKEN",
+            "stale": True,
+        }
+
     def run_once(self) -> dict | None:
         job = self._claim()
         if not job:
             return None
         job_id = str(job.get("job_id") or "")
         kind = str(job.get("kind") or "")
+        raw_fence = job.get("fence_token")
+        fence_token = raw_fence if isinstance(raw_fence, int) and not isinstance(raw_fence, bool) else None
         heartbeat: tuple[threading.Event, threading.Thread] | None = None
+        lost = threading.Event()
+        previous_lost = self._lease_lost
+        self._lease_lost = lost
         try:
             if not job_id:
                 raise WorkerError("JOB_MALFORMED", "job has no job_id")
-            heartbeat = self._start_heartbeat(job_id)
-            result = self.dispatch(job)
-            self._stop_heartbeat(heartbeat)
-            heartbeat = None
-            self._finish(job_id, "DONE", None)
+            heartbeat = self._start_heartbeat(job_id, fence_token, lost)
+            # The guard makes every store write check the fence token.  The
+            # lost-lease event stops target actions between steps, and the
+            # finish call is also token-conditional, so a stale attempt cannot
+            # overwrite job, finding, approval, remediation or run state.
+            with self._fence_guard(job_id, fence_token):
+                self._check_lease()
+                result = self.dispatch(job)
+                self._check_lease()
+                self._stop_heartbeat(heartbeat)
+                heartbeat = None
+                self._finish(job_id, "DONE", None, fence_token=fence_token)
             self._append_job_event(job, True, {"result": result})
             _log("info", "job done", job_id=job_id, kind=kind, worker_id=self.worker_id)
             return {"job_id": job_id, "kind": kind, "status": "DONE", "result": result}
         except WorkerError as exc:
             self._stop_heartbeat(heartbeat)
-            self._finish(job_id, "FAILED", f"{exc.code}: {exc.message}"[:1000])
-            self._append_job_event(job, False, {"error": exc.code})
-            _log("warning", "job failed", job_id=job_id, kind=kind, error=exc.code)
-            return {"job_id": job_id, "kind": kind, "status": "FAILED", "error": exc.code}
+            if exc.code == "STALE_FENCE_TOKEN":
+                return self._stale_outcome(job_id, kind)
+            return self._fail_job(job, job_id, kind, exc.code, f"{exc.code}: {exc.message}"[:1000], fence_token)
         except Exception as exc:  # never crash the loop; never leak details
             self._stop_heartbeat(heartbeat)
+            if self._is_stale(exc):
+                return self._stale_outcome(job_id, kind)
             code = type(exc).__name__
-            self._finish(job_id, "FAILED", code[:200])
-            self._append_job_event(job, False, {"error": code})
-            _log("error", "job crashed", job_id=job_id, kind=kind, error=code)
-            return {"job_id": job_id, "kind": kind, "status": "FAILED", "error": code}
+            return self._fail_job(job, job_id, kind, code, code[:200], fence_token)
+        finally:
+            self._lease_lost = previous_lost
 
-    def _finish(self, job_id: str, status: str, error: str | None) -> None:
+    def _fail_job(self, job: dict, job_id: str, kind: str, code: str, error_text: str,
+                  fence_token: int | None) -> dict:
+        try:
+            self._finish(job_id, "FAILED", error_text, fence_token=fence_token)
+        except Exception as exc:
+            if self._is_stale(exc):
+                return self._stale_outcome(job_id, kind)
+            _log("error", "could not mark job failed", job_id=job_id, kind=kind, error=type(exc).__name__)
+            return {"job_id": job_id, "kind": kind, "status": "FAILED", "error": code}
+        self._append_job_event(job, False, {"error": code})
+        _log("warning", "job failed", job_id=job_id, kind=kind, error=code)
+        return {"job_id": job_id, "kind": kind, "status": "FAILED", "error": code}
+
+    def _finish(self, job_id: str, status: str, error: str | None,
+                fence_token: int | None = None) -> None:
         finish = getattr(self.store, "finish_job", None)
         if not callable(finish):
             raise WorkerError("STORE_UNSUPPORTED", "store does not support finish_job")
-        try:
+        if fence_token is not None and _accepts_keyword(finish, "fence_token"):
+            finish(job_id, status, error=error, fence_token=fence_token)
+        else:
             finish(job_id, status, error=error)
-        except TypeError:
-            finish(job_id, status, error)
 
     def run_forever(self, *, once: bool = False, sleep: Callable[[float], None] = time.sleep,
                     poll_interval: float = 1.0) -> int:
@@ -321,6 +416,7 @@ class JobRunner:
             sleep(poll_interval)
 
     def dispatch(self, job: dict) -> dict:
+        self._check_lease()
         kind = str(job.get("kind") or "")
         payload = job.get("payload")
         if not isinstance(payload, dict):
@@ -349,6 +445,7 @@ class JobRunner:
                 raise WorkerError("INVALID_PAYLOAD", f"missing or invalid {key}")
 
     def _handle_run(self, job: dict, payload: dict, *, resume: bool) -> dict:
+        self._check_lease()
         roe_doc = payload.get("roe")
         if not isinstance(roe_doc, dict):
             raise WorkerError("ROE_REQUIRED", "run job has no RoE document")
@@ -372,6 +469,7 @@ class JobRunner:
         out_dir.mkdir(parents=True, exist_ok=True)
 
         # Save the original payload so the control plane can request a resume.
+        self._check_lease()
         try:
             stored = dict(payload)
             stored.update({"run_id": run_id, "out_dir": str(out_dir), "tenant_id": tenant})
@@ -379,7 +477,9 @@ class JobRunner:
                 "runs", f"payload:{run_id}", stored,
                 tenant_id=tenant, engagement_id=engagement_id,
             )
-        except Exception:
+        except Exception as exc:
+            if self._is_stale(exc):
+                raise WorkerError("STALE_FENCE_TOKEN", "job attempt lost its lease") from exc
             pass  # not fatal: the run itself can still proceed
 
         if self.run_scan_fn is not None:
@@ -432,14 +532,28 @@ class JobRunner:
             self._derive_cipher_key(required=True)
         if "evidence_root" in params or has_var_kw:
             kwargs["evidence_root"] = str(self.evidence_root)
+        if "lease_check" in params or has_var_kw:
+            kwargs["lease_check"] = self._check_lease
+        if "engine" in params or has_var_kw:
+            raw_engine = payload.get("engine")
+            if raw_engine is not None:
+                if raw_engine not in ("deterministic", "autonomous"):
+                    raise WorkerError("INVALID_PAYLOAD", "engine must be deterministic or autonomous")
+                kwargs["engine"] = raw_engine
+        self._check_lease()
         try:
             result = scan_fn(**kwargs)
         except WorkerError:
             raise
         except (TypeError, ValueError) as exc:
+            if self._is_stale(exc):
+                raise WorkerError("STALE_FENCE_TOKEN", "job attempt lost its lease") from exc
             raise WorkerError("RUN_INVALID", str(exc)) from exc
         except Exception as exc:
+            if self._is_stale(exc):
+                raise WorkerError("STALE_FENCE_TOKEN", "job attempt lost its lease") from exc
             raise WorkerError("RUN_FAILED", type(exc).__name__) from exc
+        self._check_lease()
 
         if isinstance(result, dict):
             info = {
@@ -448,6 +562,7 @@ class JobRunner:
                 "exit_code": result.get("exit_code"),
                 "confirmed_findings": result.get("confirmed_findings"),
                 "finding_ids": result.get("finding_ids", []),
+                "error": result.get("error"),
             }
         else:
             info = {
@@ -456,7 +571,12 @@ class JobRunner:
                 "exit_code": getattr(result, "exit_code", None),
                 "confirmed_findings": getattr(result, "confirmed_findings", None),
                 "finding_ids": list(getattr(result, "finding_ids", []) or []),
+                "error": getattr(result, "error", None),
             }
+        # run_scan reports lease loss as a failed result with this marker (it
+        # writes no state or outputs after the lost-lease event is set).
+        if info.get("error") == "STALE_FENCE_TOKEN":
+            raise WorkerError("STALE_FENCE_TOKEN", "job attempt lost its lease")
         exit_code = info.get("exit_code")
         if exit_code in (1, 5) and info.get("status") in ("failed", "invalid", "error"):
             error = getattr(result, "error", None) if not isinstance(result, dict) else result.get("error")
@@ -671,6 +791,32 @@ class JobRunner:
         if publish:
             if record.get("status") != "VERIFIED":
                 raise WorkerError("REMEDIATION_NOT_VERIFIED", "patch must be VERIFIED before publishing a draft PR")
+            # Draft PR creation is an external side effect.  A deterministic
+            # key plus a durable ledger makes a retried job return the recorded
+            # PR instead of creating a second one.
+            ledger = SideEffectLedger(self.store)
+            key = ledger.key(
+                "forge.publish", provider, str(repo or ""), base_branch,
+                finding_id, str(record.get("remediation_id") or ""),
+            )
+            try:
+                claim = ledger.begin(
+                    key, "forge.publish",
+                    job_id=str(job.get("job_id") or ""),
+                    tenant_id=str(job.get("tenant_id") or ""),
+                    engagement_id=str(job.get("engagement_id") or ""),
+                    request_hash=str(record.get("patch_sha256") or ""),
+                )
+            except ValueError as exc:
+                if getattr(exc, "code", None) == "STALE_FENCE_TOKEN":
+                    raise WorkerError("STALE_FENCE_TOKEN", "job attempt lost its lease") from exc
+                code = str(exc) if str(exc) in ("IDEMPOTENCY_KEY_REUSED",) else "IDEMPOTENCY_KEY_REUSED"
+                raise WorkerError(code, str(exc)[:200]) from exc
+            if claim.get("replayed"):
+                result["publication"] = claim.get("result")
+                result["status"] = "PUBLISHED"
+                result["replayed"] = True
+                return result
             forge = self._build_forge(provider, payload, record)
             if hasattr(worker, "forge"):
                 worker.forge = forge
@@ -682,7 +828,9 @@ class JobRunner:
                 pub = published
             except Exception as exc:
                 code = getattr(exc, "code", None) or "PUBLISH_FAILED"
+                ledger.fail(key, str(code))
                 raise WorkerError(str(code), str(exc)[:300]) from exc
+            ledger.complete(key, pub)
             result["publication"] = pub
             result["status"] = "PUBLISHED"
         return result

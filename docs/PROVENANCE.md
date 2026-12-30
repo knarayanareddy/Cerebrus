@@ -4,11 +4,19 @@ Date: 2026-12-29 (updated for v1.0). Every module in this repository is new code
 for Cerebrus — AEGIS against `docs/ARCHITECTURE_MVP.md`, its addendum, and
 `docs/ARCHITECTURE_V1.md`. No upstream source file, prompt, or skill was copied.
 
-The AEGIS brief (`roadmap-app/src/data.ts`, `roadmap-app/src/utils/brief.ts`) and the review
-notes of Decepticon, PentAGI, ARTEX and Strix were used as design input. Design ideas are
-not code reuse. Upstream pins are recorded in `docs/pinned-sources.lock` and remain
-UNPINNED; no upstream code was imported. Third-party libraries and images are listed in
-[THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
+The AEGIS brief (`roadmap-app/src/data.ts`, `roadmap-app/src/utils/brief.ts`), the two
+attached v2 technical review reports dated 2026-12-29 (ZIPs
+`cerebrus-technical-review-and-comparison*.zip`; external attachments, not part of this
+repository), and the public documentation of Decepticon, PentAGI, ARTEX and Strix were
+used as design input. Design ideas are not code reuse.
+Upstream snapshots are pinned by commit SHA in `docs/pinned-sources.lock`, observed
+together with `git ls-remote` at 2026-12-29T23:17:26Z (Decepticon `4a2fe170`, PentAGI
+`bfe9bf15`, ARTEX `8afbb505`, Strix `0477eb6d`). No upstream code, prompt, or skill was
+imported. A pinned SHA records the compared baseline in `docs/UPSTREAM_MAPPING.md`; it
+does not mean the whole upstream tree was reviewed. The default branch is a moving ref;
+the pin is a timestamped snapshot. Run `python3 scripts/check_pin_drift.py` to report
+drift without changing the lock. ARTEX is AGPL-3.0 and stays semantics-only.
+Third-party libraries and images are listed in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
 
 ## Core module ledger (v0.1 + v1.0)
 

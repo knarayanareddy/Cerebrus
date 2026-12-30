@@ -28,12 +28,46 @@ func findMigrations(explicit string) string {
 	if explicit != "" {
 		return explicit
 	}
-	for _, candidate := range []string{"migrations/0001_init.sql", "../migrations/0001_init.sql", "../../migrations/0001_init.sql"} {
-		if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+	for _, candidate := range []string{"migrations", "../migrations", "../../migrations"} {
+		if st, err := os.Stat(candidate); err == nil {
+			if st.IsDir() {
+				if files, err := migrationFiles(candidate); err == nil && len(files) > 0 {
+					return candidate
+				}
+				continue
+			}
 			return candidate
 		}
 	}
 	return ""
+}
+
+// migrationFiles returns the ordered SQL files for a migration file or
+// directory path.  A directory is read in sorted file-name order so
+// 0001_init.sql is applied before 0002_job_fence.sql (and so on).
+func migrationFiles(path string) ([]string, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !st.IsDir() {
+		return []string{path}, nil
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+			continue
+		}
+		files = append(files, path+"/"+entry.Name())
+	}
+	if len(files) == 0 {
+		return nil, fmt.Errorf("no .sql migrations in %s", path)
+	}
+	return files, nil
 }
 
 func main() {
@@ -64,9 +98,16 @@ func main() {
 
 	migrations := findMigrations(strings.TrimSpace(os.Getenv("AEGIS_MIGRATIONS_PATH")))
 	if migrations != "" {
-		if err := pg.ApplyMigrationsFile(ctx, migrations); err != nil {
-			logger.Printf("{\"level\":\"error\",\"msg\":\"migration failed\",\"path\":%q}", migrations)
+		files, err := migrationFiles(migrations)
+		if err != nil {
+			logger.Printf("{\"level\":\"error\",\"msg\":\"migration list failed\",\"path\":%q,\"error\":%q}", migrations, err.Error())
 			os.Exit(1)
+		}
+		for _, file := range files {
+			if err := pg.ApplyMigrationsFile(ctx, file); err != nil {
+				logger.Printf("{\"level\":\"error\",\"msg\":\"migration failed\",\"path\":%q}", file)
+				os.Exit(1)
+			}
 		}
 	} else {
 		logger.Printf("{\"level\":\"warn\",\"msg\":\"migrations file not found; assuming the schema already exists\",\"ts\":%q}", time.Now().UTC().Format(time.RFC3339Nano))

@@ -12,9 +12,18 @@ import os
 from typing import Any, Callable, Protocol, runtime_checkable
 
 from aegis.models import utc_now
-from aegis.redaction import redact_text
+from aegis.redaction import redact_text, truncate_text
 
 TIERS = ("HIGH", "MID", "LOW")
+
+
+class SummarizationError(ValueError):
+    """ChainAST summarization failure with a stable code."""
+
+    def __init__(self, code: str, message: str = "") -> None:
+        self.code = str(code)
+        self.message = str(message) if message else self.code
+        super().__init__(f"{self.code}: {self.message}")
 
 
 class ProviderUnavailable(Exception):
@@ -442,10 +451,164 @@ def gateway_from_env(
     )
 
 
+def _ast_safe(value: Any, limit: int = 240) -> str:
+    text, _ = redact_text("" if value is None else str(value))
+    text = "".join(ch for ch in text if ch in "\n\t" or (ord(ch) >= 32 and ord(ch) != 127))
+    text = text.replace("\u200b", "").replace("\u200c", "").replace("\u200d", "").replace("\ufeff", "")
+    text = text.replace("<|", "< |").replace("|>", "| >")
+    return truncate_text(" ".join(text.split()), limit)
+
+
+def build_chain_ast(events: list[dict], actions: list[dict] | None = None, *,
+                    max_events: int = 20, max_actions: int = 20,
+                    max_chars: int = 4000, max_depth: int = 3) -> dict:
+    """Bounded, redacted, advisory ChainAST-style summary of an event/action chain.
+
+    The tree has depth at most ``max_depth`` (root -> phase -> leaf).  Every leaf
+    cites its source event or action id.  The result is never authoritative and
+    never creates state; prompt-injection markers inside events are neutralised.
+    """
+    if not isinstance(events, list):
+        raise SummarizationError("INVALID_EVENTS", "events must be a list")
+    if actions is None:
+        actions = []
+    if not isinstance(actions, list):
+        raise SummarizationError("INVALID_ACTIONS", "actions must be a list")
+    for name, value in (("max_events", max_events), ("max_actions", max_actions),
+                        ("max_chars", max_chars), ("max_depth", max_depth)):
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise SummarizationError("INVALID_LIMIT", f"{name} must be a positive integer")
+    if max_depth < 2:
+        raise SummarizationError("INVALID_LIMIT", "max_depth must be at least 2")
+    selected_events = [e for e in events if isinstance(e, dict)][-max_events:]
+    selected_actions = [a for a in actions if isinstance(a, dict)][-max_actions:]
+    phases: dict[str, dict] = {}
+    order: list[str] = []
+    event_ids: list[str] = []
+    for event in selected_events:
+        event_id = _ast_safe(event.get("event_id", ""), 80)
+        event_type = _ast_safe(event.get("type", "unknown"), 80) or "unknown"
+        occurred = _ast_safe(event.get("occurred_at", ""), 40)
+        if event_id:
+            event_ids.append(event_id)
+        phase_key = event_type.split(".", 1)[0] or "event"
+        phase = phases.get(phase_key)
+        if phase is None:
+            phase = {"node_id": f"phase:{phase_key}", "type": "phase", "label": phase_key,
+                     "children": []}
+            phases[phase_key] = phase
+            order.append(phase_key)
+        payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+        summary_bits = [f"{k}={_ast_safe(v, 80)}" for k, v in sorted(payload.items())[:6]]
+        label = _ast_safe(f"{occurred} {event_type}", 200)
+        if summary_bits:
+            label = _ast_safe(label + " " + " ".join(summary_bits), 240)
+        leaf = {"node_id": f"event:{event_id or len(phase['children'])}", "type": "event",
+                "label": label, "citations": [event_id] if event_id else []}
+        if max_depth >= 3:
+            phase["children"].append(leaf)
+        else:
+            phase.setdefault("citations", []).append(event_id)
+            phase.setdefault("summary_labels", []).append(label)
+    action_nodes: list[dict] = []
+    action_ids: list[str] = []
+    for action in selected_actions:
+        action_id = _ast_safe(action.get("action_id") or action.get("id") or "", 80)
+        tool = _ast_safe(action.get("tool", ""), 80)
+        status = _ast_safe(action.get("status") or action.get("outcome") or "", 40)
+        if action_id:
+            action_ids.append(action_id)
+        action_nodes.append({
+            "node_id": f"action:{action_id or len(action_nodes)}", "type": "action",
+            "label": _ast_safe(f"{tool or 'action'} status={status}", 200),
+            "citations": [action_id] if action_id else [],
+        })
+    nodes: list[dict] = []
+    for key in order:
+        phase = phases[key]
+        if max_depth >= 3:
+            nodes.append(phase)
+            nodes.extend(phase.get("children", []))
+        else:
+            summaries = phase.get("summary_labels", [])
+            label = _ast_safe(" | ".join(summaries), 300) if summaries else f"{len(phase.get('citations', []))} event(s)"
+            phase_node = {"node_id": f"phase:{key}", "type": "phase", "label": key,
+                          "children": [f"phase-leaf:{key}"]}
+            leaf_node = {"node_id": f"phase-leaf:{key}", "type": "leaf",
+                         "label": label, "citations": list(phase.get("citations", []))}
+            nodes.append(phase_node)
+            nodes.append(leaf_node)
+    nodes.extend(action_nodes)
+    root = {"node_id": "root", "type": "root", "label": "chain",
+            "children": [phases[key]["node_id"] for key in order],
+            "action_children": [node["node_id"] for node in action_nodes]}
+    lines = []
+    for key in order:
+        phase_nodes = phases[key].get("children") if max_depth >= 3 else []
+        if phase_nodes:
+            for leaf in phase_nodes:
+                cite = leaf["citations"][0] if leaf.get("citations") else ""
+                lines.append(f"{key}: {leaf['label']} [{cite}]")
+        else:
+            for cite in phases[key].get("citations", []):
+                lines.append(f"{key}: [{cite}]")
+    for node in action_nodes:
+        cite = node["citations"][0] if node.get("citations") else ""
+        lines.append(f"action: {node['label']} [{cite}]")
+    text = "\n".join(lines)
+    if len(text) > max_chars:
+        text = truncate_text(text, max_chars)
+    text, _ = redact_text(text)
+    return {
+        "root": root,
+        "nodes": nodes,
+        "event_ids": event_ids,
+        "action_ids": action_ids,
+        "citations": {"event_ids": list(event_ids), "action_ids": list(action_ids)},
+        "event_count": len(selected_events),
+        "action_count": len(selected_actions),
+        "source_event_count": len(events),
+        "source_action_count": len(actions),
+        "truncated": len(events) > len(selected_events) or len(actions) > len(selected_actions),
+        "text": text,
+        "token_estimate": max(1, len(text) // 4),
+        "max_depth": max_depth,
+        "authoritative": False,
+        "untrusted_content": True,
+        "advisory": True,
+    }
+
+
+# Roadmap name used by the Wave 3 contract.
+summarize_chain_ast = build_chain_ast
+
+
+class ChainAST:
+    """Bounded, redacted, advisory chain summarizer (never authoritative)."""
+
+    def __init__(self, *, max_events: int = 20, max_actions: int = 20,
+                 max_chars: int = 4000, max_depth: int = 3) -> None:
+        self.max_events = max_events
+        self.max_actions = max_actions
+        self.max_chars = max_chars
+        self.max_depth = max_depth
+
+    def build(self, events: list[dict], actions: list[dict] | None = None) -> dict:
+        return build_chain_ast(events, actions, max_events=self.max_events,
+                               max_actions=self.max_actions, max_chars=self.max_chars,
+                               max_depth=self.max_depth)
+
+    summarize = build
+
+
 __all__ = [
+    "ChainAST",
     "ModelGateway",
     "Provider",
     "ProviderUnavailable",
+    "SummarizationError",
     "TIERS",
+    "build_chain_ast",
     "gateway_from_env",
+    "summarize_chain_ast",
 ]

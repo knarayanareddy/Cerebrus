@@ -56,6 +56,7 @@ _VALID_STATUSES = {s.value for s in FindingStatus}
 _VALID_SEVERITIES = set(SEVERITY_ORDER)
 _VALID_PROOF = set(PROOF_ORDER)
 _VERIFYING_LEVEL = PROOF_ORDER[ProofLevel.REPRODUCED.value]
+PROOF_TOOLS = frozenset({"proof.lab_demo", "proof.harness"})
 
 
 class FindingError(Exception):
@@ -721,8 +722,9 @@ class FindingService:
     ) -> Finding:
         """Upgrade a VALIDATED finding to IMPACT_DEMONSTRATED with proof evidence.
 
-        The proof must come from at least two distinct ``proof.lab_demo``
-        actions, none of them a discovery action, run by distinct actors, with
+        The proof must come from at least two distinct trusted proof actions
+        (``proof.lab_demo`` or ``proof.harness``), none of them a discovery
+        action, run by distinct actors, with
         hash-valid evidence from this finding showing demonstrated impact and
         verified sandbox cleanup.  The recording actor must be one of the
         proof actors (the verifier).  Status does not change.
@@ -776,14 +778,14 @@ class FindingService:
         proof_artifacts: list[tuple[str, dict]] = []
         for ref, artifact in artifacts.items():
             source = artifact.get("source") if isinstance(artifact.get("source"), dict) else {}
-            if str(source.get("tool") or "") == "proof.lab_demo":
+            if str(source.get("tool") or "") in PROOF_TOOLS:
                 proof_artifacts.append((ref, artifact))
         proof_action_ids = {self._action_id(artifact) for _, artifact in proof_artifacts}
         proof_action_ids.discard("")
         if len(proof_action_ids) < 2:
             raise TransitionError(
                 "VALIDATION_ACTION_NOT_INDEPENDENT",
-                "proof needs at least two distinct independent proof.lab_demo actions",
+                "proof needs at least two distinct independent proof actions",
             )
         proof_actors: set[str] = set()
         for _, artifact in proof_artifacts:

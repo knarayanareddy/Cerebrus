@@ -307,6 +307,51 @@ class RecordProofTest(ProofTestCase):
             )
         self.assertEqual(ctx.exception.code, "PROOF_LEVEL_DOWNGRADE")
 
+    def test_harness_evidence_upgrades_finding_with_two_actors(self) -> None:
+        finding_id = self._validated_finding()
+        p1 = self._artifact(self._proof_payload(finding_id), action_id="act_harness_1",
+                            tool="proof.harness", actor="agent:prover")
+        p2 = self._artifact(self._proof_payload(finding_id), action_id="act_harness_2",
+                            tool="proof.harness", actor="agent:proof_verifier")
+        updated = self.findings.record_proof(
+            finding_id, proof_level="IMPACT_DEMONSTRATED", actor="agent:proof_verifier",
+            run_id="run_proof", verification_evidence_refs=[p1, p2],
+            verification_action_id="act_harness_2", reason="HARNESS_PROOF",
+        )
+        self.assertEqual(updated.status, "VALIDATED")
+        self.assertEqual(updated.proof_level, "IMPACT_DEMONSTRATED")
+        self.assertIn(p1, updated.evidence_refs)
+        self.assertIn(p2, updated.verification_evidence_refs)
+
+    def test_harness_evidence_single_actor_or_mismatched_rule_is_rejected(self) -> None:
+        finding_id = self._validated_finding()
+        p1 = self._artifact(self._proof_payload(finding_id), action_id="act_h1",
+                            tool="proof.harness", actor="agent:prover")
+        with self.assertRaises(TransitionError) as ctx:
+            self.findings.record_proof(
+                finding_id, proof_level="IMPACT_DEMONSTRATED", actor="agent:proof_verifier",
+                run_id="run_proof", verification_evidence_refs=[p1],
+            )
+        self.assertEqual(ctx.exception.code, "VALIDATION_ACTION_NOT_INDEPENDENT")
+        p2 = self._artifact(self._proof_payload(finding_id), action_id="act_h2",
+                            tool="proof.harness", actor="agent:prover")
+        with self.assertRaises(TransitionError) as ctx2:
+            self.findings.record_proof(
+                finding_id, proof_level="IMPACT_DEMONSTRATED", actor="agent:prover",
+                run_id="run_proof", verification_evidence_refs=[p1, p2],
+            )
+        self.assertEqual(ctx2.exception.code, "VALIDATION_ACTION_NOT_INDEPENDENT")
+        bad1 = self._artifact(self._proof_payload(finding_id, rule_id="AEGIS-SQL-001"), action_id="act_h3",
+                              tool="proof.harness", actor="agent:prover")
+        bad2 = self._artifact(self._proof_payload(finding_id, rule_id="AEGIS-SQL-001"), action_id="act_h4",
+                              tool="proof.harness", actor="agent:proof_verifier")
+        with self.assertRaises(TransitionError) as ctx3:
+            self.findings.record_proof(
+                finding_id, proof_level="IMPACT_DEMONSTRATED", actor="agent:proof_verifier",
+                run_id="run_proof", verification_evidence_refs=[bad1, bad2],
+            )
+        self.assertEqual(ctx3.exception.code, "PROOF_EVIDENCE_INVALID")
+
     def test_unvalidated_finding_cannot_be_upgraded(self) -> None:
         discovery = self._artifact(b"{}", action_id="act_disc", tool="code.scan", actor="agent:code_auditor")
         finding, _ = self.findings.create_finding(

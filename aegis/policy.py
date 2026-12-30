@@ -36,7 +36,7 @@ from .scope import (
 FILE_TOOLS = frozenset({"source.list", "source.read", "code.scan"})
 REQUIRED_PATH_TOOLS = frozenset({"source.read", "code.scan"})
 # v1.0 active validation / proof tools.
-ACTIVE_URL_TOOLS = frozenset({"http.active_probe", "browser.session", "proof.lab_demo"})
+ACTIVE_URL_TOOLS = frozenset({"http.active_probe", "browser.session", "proof.lab_demo", "proof.harness"})
 ACTIVE_ASSET_TOOLS = frozenset({"terminal.session", "python.session"})
 HTTP_ALLOWED_METHODS = frozenset({"GET", "HEAD"})
 HOST_RATE_WINDOW_SECONDS = 60
@@ -58,6 +58,8 @@ REASON_CODES: dict[str, str] = {
     "ASSET_EXCLUDED": "The target matches an RoE exclude entry.",
     "AMBIGUOUS_TARGET": "A required target parameter is missing.",
     "MALFORMED_TARGET": "The target, URL, method, or path is malformed.",
+    "METHOD_NOT_ALLOWED": "The HTTP method is not in the RoE method allowlist.",
+    "PROXY_BIND_DENIED": "The proxy bind address is not loopback.",
     "PROHIBITED_TARGET": "The target is a forbidden metadata/link-local/multicast address.",
     "LAB_ONLY_TARGET": "R3 proof validation is allowed only against a loopback lab target.",
     "RATE_LIMIT_EXCEEDED": "The per-host request rate limit is reached.",
@@ -335,26 +337,12 @@ def _evaluate(request: PolicyRequest) -> PolicyDecision:
                 if not isinstance(path, str) or not validate_relative_path(path):
                     add_unique(deny_codes, "MALFORMED_TARGET")
         elif tool_name == "http.observe":
-            url = params.get("url")
-            if url is None or url == "":
-                add_unique(deny_codes, "AMBIGUOUS_TARGET")
-            elif not isinstance(url, str):
-                add_unique(deny_codes, "MALFORMED_TARGET")
-            else:
-                parsed_target_url = parse_url(url)
-                if parsed_target_url is None:
-                    add_unique(deny_codes, "MALFORMED_TARGET")
-                else:
-                    if is_ip_literal(parsed_target_url.host) and is_forbidden_ip(parsed_target_url.host):
-                        add_unique(deny_codes, "PROHIBITED_TARGET")
-                    elif matcher is not None:
-                        result = matcher.check(url)
-                        if not result.allowed and result.reason_code:
-                            add_unique(deny_codes, result.reason_code)
             method = params.get("method", "GET")
             if not isinstance(method, str) or method.upper() not in HTTP_ALLOWED_METHODS:
                 add_unique(deny_codes, "MALFORMED_TARGET")
-        elif tool_name in ACTIVE_URL_TOOLS:
+                method_value: str | None = None
+            else:
+                method_value = method.upper()
             url = params.get("url")
             if url is None or url == "":
                 add_unique(deny_codes, "AMBIGUOUS_TARGET")
@@ -367,13 +355,54 @@ def _evaluate(request: PolicyRequest) -> PolicyDecision:
                 else:
                     if is_ip_literal(parsed_target_url.host) and is_forbidden_ip(parsed_target_url.host):
                         add_unique(deny_codes, "PROHIBITED_TARGET")
-                    elif matcher is not None:
-                        result = matcher.check(url)
+                    if matcher is not None:
+                        result = matcher.check_url(url, method=method_value)
                         if not result.allowed and result.reason_code:
                             add_unique(deny_codes, result.reason_code)
-                    if tool_name == "proof.lab_demo" and parsed_target_url.host not in ("127.0.0.1", "::1", "localhost"):
+        elif tool_name in ACTIVE_URL_TOOLS:
+            method = params.get("method", "GET")
+            if isinstance(method, str):
+                method_value = method.strip().upper()
+                if not method_value.isascii() or not method_value.isalpha() or not (1 <= len(method_value) <= 16):
+                    add_unique(deny_codes, "MALFORMED_TARGET")
+                    method_value = None
+            else:
+                add_unique(deny_codes, "MALFORMED_TARGET")
+                method_value = None
+            url = params.get("url")
+            if url is None or url == "":
+                add_unique(deny_codes, "AMBIGUOUS_TARGET")
+            elif not isinstance(url, str):
+                add_unique(deny_codes, "MALFORMED_TARGET")
+            else:
+                parsed_target_url = parse_url(url)
+                if parsed_target_url is None:
+                    add_unique(deny_codes, "MALFORMED_TARGET")
+                else:
+                    if is_ip_literal(parsed_target_url.host) and is_forbidden_ip(parsed_target_url.host):
+                        add_unique(deny_codes, "PROHIBITED_TARGET")
+                    if matcher is not None:
+                        result = matcher.check_url(url, method=method_value)
+                        if not result.allowed and result.reason_code:
+                            add_unique(deny_codes, result.reason_code)
+                    if tool_name in ("proof.lab_demo", "proof.harness") and parsed_target_url.host not in ("127.0.0.1", "::1", "localhost"):
                         add_unique(deny_codes, "LAB_ONLY_TARGET")
-            if tool_name in ("browser.session", "proof.lab_demo"):
+                    if tool_name == "proof.harness":
+                        control_url = params.get("control_url")
+                        if control_url is not None:
+                            if not isinstance(control_url, str) or not control_url:
+                                add_unique(deny_codes, "MALFORMED_TARGET")
+                            else:
+                                control_parsed = parse_url(control_url)
+                                if control_parsed is None:
+                                    add_unique(deny_codes, "MALFORMED_TARGET")
+                                elif control_parsed.host not in ("127.0.0.1", "::1", "localhost"):
+                                    add_unique(deny_codes, "LAB_ONLY_TARGET")
+                                elif matcher is not None:
+                                    control_result = matcher.check_url(control_url, method=method_value)
+                                    if not control_result.allowed and control_result.reason_code:
+                                        add_unique(deny_codes, control_result.reason_code)
+            if tool_name in ("browser.session", "proof.lab_demo", "proof.harness"):
                 asset = params.get("asset")
                 if asset is None or asset == "":
                     add_unique(deny_codes, "AMBIGUOUS_TARGET")
@@ -413,7 +442,14 @@ def _evaluate(request: PolicyRequest) -> PolicyDecision:
                     elif is_ip_literal(parsed_target_url.host) and is_forbidden_ip(parsed_target_url.host):
                         add_unique(deny_codes, "PROHIBITED_TARGET")
                     else:
-                        result = matcher.check(url)
+                        raw_method = params.get("method", "GET")
+                        method_value = raw_method.strip().upper() if isinstance(raw_method, str) else None
+                        if method_value is not None and (
+                            not method_value.isascii() or not method_value.isalpha() or not (1 <= len(method_value) <= 16)
+                        ):
+                            add_unique(deny_codes, "MALFORMED_TARGET")
+                            method_value = None
+                        result = matcher.check_url(url, method=method_value)
                         if not result.allowed and result.reason_code:
                             add_unique(deny_codes, result.reason_code)
 

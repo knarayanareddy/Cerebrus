@@ -1,0 +1,51 @@
+{
+  "binary": "nuclei",
+  "description": "Run pinned Nuclei templates against one in-scope URL (strict argv).",
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "asset": {
+        "type": "string"
+      },
+      "rate_limit": {
+        "maximum": 50,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "severity": {
+        "enum": [
+          "info",
+          "low",
+          "medium",
+          "high",
+          "critical"
+        ],
+        "type": "string"
+      },
+      "timeout_seconds": {
+        "maximum": 120,
+        "minimum": 5,
+        "type": "integer"
+      },
+      "url": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "asset",
+      "url"
+    ],
+    "type": "object"
+  },
+  "name": "nuclei.scan",
+  "network": "loopback",
+  "notes": "Strict argv wrapper; binary must be present and its version is verified against pinned_version at runtime (TOOL_VERSION_MISMATCH otherwise); no shell execution.",
+  "permissions": [
+    "net.egress",
+    "active.validation"
+  ],
+  "pinned_version": "3.3.5",
+  "risk_tier": "R2",
+  "schema_version": "1.0",
+  "version_flag": "-version"
+}

@@ -17,6 +17,7 @@ import os
 import platform
 import shutil
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -32,7 +33,12 @@ from aegis.agents import (
     WebTesterAgent,
 )
 from aegis.broker import ActionBroker
-from aegis.coverage import CoverageLedger
+from aegis.coverage import (
+    CoverageLedger,
+    record_scan_accounting,
+    scan_accounting,
+    truncation_reasons,
+)
 from aegis.egress import EgressGuard
 from aegis.evidence import EvidenceStore
 from aegis.findings import FindingService
@@ -83,7 +89,7 @@ LIMITATIONS = [
     "R0/R1 tools run in-process; R2/R3 tools use the OS namespace sandbox when available and fail closed otherwise",
     "rule-based defaults need no LLM; optional LLM specialists are never authoritative",
     "proof max REPRODUCED in the default scan; IMPACT_DEMONSTRATED only via an explicit R3 proof with strong approvals",
-    "host scope only, no port scope",
+    "scope is host/CIDR/repo by default; optional signed-RoE entries add port, protocol and HTTP-method limits",
     "remediation opens draft pull requests only; a human owns review, merge and deployment",
     "raw evidence may contain secrets; reports use redacted copies; evidence encryption at rest is optional",
     "operator key may be HMAC-SHA256 or Ed25519; HMAC shares one key between approver and verifier",
@@ -246,33 +252,90 @@ def _write_atomic(path: Path, data: str | bytes, mode: int = 0o600) -> None:
     os.replace(tmp, path)
 
 
-def _source_digest(root: Path, max_files: int = 500, max_bytes: int = 20_000_000) -> str:
-    """Stable digest of the mounted source tree (paths + file content hashes)."""
+SOURCE_DIGEST_MAX_WALK_ENTRIES = 50_000
+SOURCE_DIGEST_MAX_WALK_SECONDS = 10.0
+
+
+def _source_digest_with_details(
+    root: Path | None,
+    max_files: int = 500,
+    max_bytes: int = 20_000_000,
+    max_walk_entries: int = SOURCE_DIGEST_MAX_WALK_ENTRIES,
+    max_walk_seconds: float = SOURCE_DIGEST_MAX_WALK_SECONDS,
+) -> tuple[str, dict]:
+    """Stable digest of the mounted source tree plus visible cap accounting.
+
+    The digest value is unchanged for any tree.  The returned details record
+    files that were skipped because of size, total-byte, unreadable, file-count
+    or walk-budget caps so a truncated digest cannot look complete.  The walk
+    is bounded so a huge or slow tree cannot stall the runner.
+    """
+    details: dict = {
+        "discovered": 0,
+        "hashed": 0,
+        "unscanned": 0,
+        "truncated": False,
+        "walk_budget_hit": False,
+        "skipped": {
+            "over_file_size_cap": 0,
+            "over_total_byte_cap": 0,
+            "max_files_cap": 0,
+            "unreadable": 0,
+            "walk_budget": 0,
+        },
+    }
     if root is None or not root.is_dir():
-        return ""
+        return "", details
     entries: list[str] = []
     total = 0
+    visited = 0
+    skipped = details["skipped"]
+    deadline = time.monotonic() + max_walk_seconds if max_walk_seconds and max_walk_seconds > 0 else None
     for current, dirs, files in os.walk(root, followlinks=False):
+        visited += len(dirs) + len(files)
+        if visited > max_walk_entries or (deadline is not None and time.monotonic() > deadline):
+            # Remaining entries/directories were not walked.
+            skipped["walk_budget"] += 1
+            details["walk_budget_hit"] = True
+            break
         dirs[:] = sorted(d for d in dirs if d not in CODE_DIR_EXCLUDES and not (Path(current) / d).is_symlink())
         for name in sorted(files):
             file_path = Path(current) / name
             if file_path.is_symlink() or not file_path.is_file():
                 continue
+            details["discovered"] += 1
             try:
                 size = file_path.stat().st_size
-                if size > 1_000_000 or total + size > max_bytes:
-                    continue
+            except OSError:
+                skipped["unreadable"] += 1
+                continue
+            if size > 1_000_000:
+                skipped["over_file_size_cap"] += 1
+                continue
+            if total + size > max_bytes:
+                skipped["over_total_byte_cap"] += 1
+                continue
+            if len(entries) >= max_files:
+                skipped["max_files_cap"] += 1
+                continue
+            try:
                 data = file_path.read_bytes()
             except OSError:
+                skipped["unreadable"] += 1
                 continue
             total += size
             rel = file_path.relative_to(root).as_posix()
             entries.append(f"{rel}:{sha256_hex(data)}")
-            if len(entries) >= max_files:
-                break
-        if len(entries) >= max_files:
-            break
-    return sha256_prefixed(canonical_json(entries))
+    details["hashed"] = len(entries)
+    details["unscanned"] = sum(int(value) for value in skipped.values())
+    details["truncated"] = details["unscanned"] > 0
+    return sha256_prefixed(canonical_json(entries)), details
+
+
+def _source_digest(root: Path, max_files: int = 500, max_bytes: int = 20_000_000) -> str:
+    """Stable digest of the mounted source tree (paths + file content hashes)."""
+    digest, _details = _source_digest_with_details(root, max_files=max_files, max_bytes=max_bytes)
+    return digest
 
 
 # ---------------------------------------------------------------------------
@@ -410,6 +473,15 @@ def _collect_actions(bucket: dict[str, dict], entries: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _run_parameters(source_asset: str, canonical_target: str, fail_on: str, engine: str) -> dict:
+    # Default deterministic runs keep the v1 manifest shape; only a non-default
+    # engine adds its name to the parameters.
+    params = {"source_asset": source_asset, "target_url": canonical_target, "fail_on": fail_on}
+    if engine != "deterministic":
+        params["engine"] = engine
+    return params
+
+
 def _carried_over_entry(finding: Any) -> dict:
     return {
         "finding_id": finding.finding_id,
@@ -500,6 +572,7 @@ def _write_outputs(
     report_objective: dict | None = None,
     baseline: dict | None = None,
     encryption: str | None = None,
+    lease_check: Any | None = None,
 ) -> dict:
     """Write report.md, findings.json, findings.sarif, bundle, and run-manifest.json.
 
@@ -515,6 +588,13 @@ def _write_outputs(
     unaccounted = ledger.unaccounted(engagement_id, expected_coverage, tenant_id=tenant_id)
     coverage = ledger.summary(engagement_id, tenant_id=tenant_id)
     roe_h = roe_hash(roe)
+
+    accounting_docs = scan_accounting(store, engagement_id, tenant_id=tenant_id, run_id=run_id)
+    accounting_reasons = truncation_reasons(accounting_docs)
+    incomplete_all = list(incomplete_reasons)
+    for reason in accounting_reasons:
+        if reason not in incomplete_all:
+            incomplete_all.append(reason)
 
     manifest: dict = {
         "schema_version": "1.0",
@@ -538,7 +618,9 @@ def _write_outputs(
         "expected_coverage": {asset: list(dirs) for asset, dirs in expected_coverage.items()},
         "coverage": coverage,
         "coverage_unaccounted": unaccounted,
-        "incomplete_reasons": list(incomplete_reasons),
+        "coverage_accounting": accounting_docs,
+        "truncation_reasons": accounting_reasons,
+        "incomplete_reasons": incomplete_all,
         "denied_actions": list(denied_actions),
         "pending_approvals": list(pending_approvals),
         "limitations": list(LIMITATIONS),
@@ -555,13 +637,17 @@ def _write_outputs(
             baseline=baseline,
         )
         findings_doc = build_findings_json(
-            kept_findings, engagement_id=engagement_id, run_id=run_id, carried_over=carried
+            kept_findings, engagement_id=engagement_id, run_id=run_id, carried_over=carried,
+            incomplete_reasons=incomplete_all, coverage_accounting=accounting_docs, exit_code=exit_code,
         )
         findings_doc["baseline_suppressed"] = [
             {"finding_id": f.finding_id, "dedup_key": f.dedup_key, "status": f.status}
             for f in suppressed_findings
         ]
-        sarif_doc = build_sarif(run_findings, tool_version=__version__, run_id=run_id, baseline=baseline)
+        sarif_doc = build_sarif(
+            run_findings, tool_version=__version__, run_id=run_id, baseline=baseline,
+            incomplete_reasons=incomplete_all, coverage_accounting=accounting_docs, exit_code=exit_code,
+        )
         _write_atomic(stage_dir / "report.md", report_md)
         _write_atomic(stage_dir / "findings.json", json.dumps(findings_doc, indent=2, ensure_ascii=False) + "\n")
         _write_atomic(stage_dir / "findings.sarif", json.dumps(sarif_doc, indent=2, ensure_ascii=False) + "\n")
@@ -587,6 +673,8 @@ def _write_outputs(
         )
 
         # Publish: replace report files and the bundle, then the manifest.
+        if lease_check is not None:
+            lease_check()
         for name in ("report.md", "findings.json", "findings.sarif"):
             os.replace(stage_dir / name, out_dir / name)
         target_bundle = out_dir / "evidence-bundle"
@@ -594,10 +682,20 @@ def _write_outputs(
             shutil.rmtree(target_bundle)
         os.replace(staged_bundle, target_bundle)
         shutil.rmtree(stage_dir, ignore_errors=True)
+        if lease_check is not None:
+            lease_check()
         _write_atomic(out_dir / "run-manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
     except Exception as exc:
         if stage_dir.exists():
             shutil.rmtree(stage_dir, ignore_errors=True)
+        lease_exc: BaseException | None = None
+        if lease_check is not None:
+            try:
+                lease_check()
+            except BaseException as le:
+                lease_exc = le
+        if lease_exc is not None:
+            raise lease_exc from exc
         safe_error = f"{type(exc).__name__}: {exc}"[:300]
         failed_manifest = dict(manifest)
         failed_manifest.update(
@@ -654,8 +752,21 @@ def run_scan(
     telemetry: Any | None = None,
     control_file: str | Path | None = None,
     evidence_root: str | Path | None = None,
+    lease_check: Any | None = None,
+    engine: str = "deterministic",
 ) -> RunResult:
     """Run one authorized single-agent scan.  See module docstring for exit codes."""
+    lease_lost = False
+
+    def _leased() -> None:
+        nonlocal lease_lost
+        if lease_check is not None:
+            try:
+                lease_check()
+            except BaseException:
+                lease_lost = True
+                raise
+
     # ---- input validation (exit 5, no state written) -----------------------
     if not isinstance(roe, RoE):
         return RunResult(
@@ -667,6 +778,12 @@ def run_scan(
             run_id=run_id or "", engagement_id=roe.engagement_id,
             status="invalid", exit_code=EXIT_INVALID,
             error="INVALID_FAIL_ON: use critical, high, medium, low, or info",
+        )
+    if engine not in ("deterministic", "autonomous"):
+        return RunResult(
+            run_id=run_id or "", engagement_id=roe.engagement_id,
+            status="invalid", exit_code=EXIT_INVALID,
+            error="INVALID_ENGINE: use deterministic or autonomous",
         )
     if baseline is not None:
         try:
@@ -765,6 +882,7 @@ def run_scan(
         return contextlib.nullcontext()
 
     def _denied(reason: str, *, persist: bool = True) -> RunResult:
+        _leased()
         try:
             _event(store, engagement_id=roe.engagement_id, tenant_id=tenant, type_="run.failed",
                    payload={"run_id": chosen_run_id, "reason": reason, "exit_code": EXIT_POLICY})
@@ -805,7 +923,7 @@ def run_scan(
             "started_at": started_at,
             "finished_at": utc_now(),
             "versions": {"aegis": __version__, "python": platform.python_version()},
-            "parameters": {"source_asset": source_asset, "target_url": canonical_target, "fail_on": fail_on},
+            "parameters": _run_parameters(source_asset, canonical_target, fail_on, engine),
             "tools": [{"name": m.name, "version": m.version, "risk_tier": m.risk_tier} for m in registry.manifests()],
             "budgets": {},
             "counts": count_findings([]),
@@ -813,6 +931,8 @@ def run_scan(
             "expected_coverage": {},
             "coverage": {},
             "coverage_unaccounted": [],
+            "coverage_accounting": [],
+            "truncation_reasons": [],
             "incomplete_reasons": [],
             "denied_actions": [],
             "pending_approvals": [],
@@ -859,7 +979,8 @@ def run_scan(
     if target_url is not None:
         if canonical_target is None:
             return _denied("MALFORMED_TARGET")
-        egress_decision = egress.check_url(canonical_target)
+        # The passive target pre-flight uses the default http.observe method (GET).
+        egress_decision = egress.check_url(canonical_target, method="GET")
         if not egress_decision.allowed:
             return _denied(egress_decision.reason_code or "OUT_OF_SCOPE")
         parsed = parse_url(canonical_target)
@@ -872,10 +993,15 @@ def run_scan(
                          exit_code=EXIT_INVALID, error="NOTHING_TO_TEST: provide source_asset and/or target_url")
 
     # ---- environment + resume checks ---------------------------------------
+    digest_info: dict = {}
+    if source_asset and source_root:
+        source_digest_value, digest_info = _source_digest_with_details(Path(source_root))
+    else:
+        source_digest_value = ""
     environment = {
         "asset": source_asset,
         "target_url": canonical_target,
-        "source_digest": _source_digest(Path(source_root)) if source_asset and source_root else "",
+        "source_digest": source_digest_value,
         "tool_versions": {m.name: m.version for m in registry.manifests()},
     }
     environment_digest = sha256_prefixed(canonical_json(environment))
@@ -1025,10 +1151,33 @@ def run_scan(
         denied_actions: dict[str, dict] = {}
         pending_approvals: dict[str, dict] = {}
         incomplete_reasons: list[str] = []
+        if source_asset and digest_info.get("truncated"):
+            skipped_digest = digest_info.get("skipped") or {}
+            detail = ", ".join(f"{key}={value}" for key, value in sorted(skipped_digest.items()) if value)
+            digest_reason = (
+                f"source tree digest cap reached ({digest_info.get('hashed', 0)} files hashed, "
+                f"{digest_info.get('unscanned', 0)} skipped: {detail or 'see details'})"
+            )
+            try:
+                record_scan_accounting(
+                    store,
+                    engagement_id=roe.engagement_id,
+                    tenant_id=tenant,
+                    run_id=chosen_run_id,
+                    asset=source_asset,
+                    engine="source_digest",
+                    counts=digest_info,
+                    reasons=[digest_reason],
+                    incomplete=True,
+                )
+            except Exception:
+                if digest_reason not in incomplete_reasons:
+                    incomplete_reasons.append(digest_reason)
         tools_info = [{"name": m.name, "version": m.version, "risk_tier": m.risk_tier} for m in registry.manifests()]
-        parameters = {"source_asset": source_asset, "target_url": canonical_target, "fail_on": fail_on}
+        parameters = _run_parameters(source_asset, canonical_target, fail_on, engine)
 
         def _finalize(status: str, exit_code: int, *, report_done: bool = False) -> RunResult:
+            _leased()
             finished = utc_now()
             # Make sure every expected direction has a terminal state before final output.
             _ensure_coverage_terminal()
@@ -1045,6 +1194,7 @@ def run_scan(
                     report_objective=by_role.get("report") if report_done else None,
                     baseline=baseline,
                     encryption="chacha20-poly1305" if encrypt_evidence else "none",
+                    lease_check=_leased,
                 )
             if telemetry is not None and hasattr(telemetry, "record_metric"):
                 try:
@@ -1106,78 +1256,147 @@ def run_scan(
             return _finalize(RunStatus.PAUSED.value, EXIT_PAUSED)
 
         # ---- agent objectives ----------------------------------------------
-        for role in AGENT_ROLES:
-            doc = by_role.get(role)
-            if doc is None or doc.get("status") in (ObjectiveStatus.DONE.value, ObjectiveStatus.SKIPPED.value):
-                continue
-            state = control.check() if control is not None else "run"
-            if state == "cancel":
-                incomplete_reasons.append("run cancelled by operator")
-                return _finalize(RunStatus.CANCELLED.value, EXIT_CANCELLED)
-            if state == "pause":
-                return _finalize(RunStatus.PAUSED.value, EXIT_PAUSED)
+        if engine == "autonomous":
+            from aegis.planner import AutonomousEngine, PlannerError
 
-            limit_decision = supervisor.check_limits()
-            if not limit_decision.terminate:
-                limit_decision = supervisor.check_stall()
-            if limit_decision.terminate:
-                reason = limit_decision.reason or "SUPERVISOR_TERMINATED"
+            def _autonomous_start(intent: dict) -> None:
+                doc = by_role.get(str(intent.get("kind")))
+                if doc is not None and doc.get("status") == ObjectiveStatus.PENDING.value:
+                    try:
+                        _move_objective(store, doc, ObjectiveStatus.IN_PROGRESS.value,
+                                        tenant_id=tenant, engagement_id=roe.engagement_id)
+                    except ValueError:
+                        pass
+
+            def _autonomous_done(intent: dict, ok: bool, reason: str) -> None:
+                doc = by_role.get(str(intent.get("kind")))
+                if doc is None:
+                    return
+                to_status = ObjectiveStatus.DONE.value if ok else ObjectiveStatus.BLOCKED.value
                 try:
-                    _move_objective(store, doc, ObjectiveStatus.BLOCKED.value, tenant_id=tenant,
-                                    engagement_id=roe.engagement_id, note=reason)
+                    if doc.get("status") == ObjectiveStatus.PENDING.value:
+                        _move_objective(store, doc, ObjectiveStatus.IN_PROGRESS.value,
+                                        tenant_id=tenant, engagement_id=roe.engagement_id)
+                    if doc.get("status") == ObjectiveStatus.IN_PROGRESS.value:
+                        _move_objective(store, doc, to_status, tenant_id=tenant,
+                                        engagement_id=roe.engagement_id, note=reason)
                 except ValueError:
                     pass
-                incomplete_reasons.append(f"objective {role} blocked: {reason}")
-                _event(store, engagement_id=roe.engagement_id, tenant_id=tenant, type_="supervisor.intervention",
-                       payload={"reason": reason, "agent": f"agent:{role}", "objective_id": doc["objective_id"]},
-                       objective_id=doc["objective_id"])
-                continue
 
+            engine_result = None
             try:
-                _move_objective(store, doc, ObjectiveStatus.IN_PROGRESS.value, tenant_id=tenant,
-                                engagement_id=roe.engagement_id)
-            except ValueError:
-                continue
+                planner = AutonomousEngine(
+                    store=store,
+                    broker=broker,
+                    findings=findings_service,
+                    coverage=ledger,
+                    evidence_store=evidence_store,
+                    supervisor=supervisor,
+                    roe=roe,
+                    run_id=chosen_run_id,
+                    tenant_id=tenant,
+                    engagement_id=roe.engagement_id,
+                    handlers={role: _agent_for(role) for role in AGENT_ROLES},
+                    source_asset=source_asset,
+                    target_url=canonical_target,
+                    objective_for=lambda spec: (by_role.get(str(spec.get("kind"))) or {}).get("objective_id", ""),
+                    on_intent_start=_autonomous_start,
+                    on_intent_done=_autonomous_done,
+                    lease_check=_leased,
+                )
+                engine_result = planner.run()
+            except PlannerError as exc:
+                incomplete_reasons.append(f"planner error: {exc.code}")
+            except Exception as exc:
+                if lease_lost:
+                    raise
+                incomplete_reasons.append(f"planner failed: {type(exc).__name__}")
+            if engine_result is not None:
+                for reason in engine_result.get("incomplete_reasons") or []:
+                    if reason not in incomplete_reasons:
+                        incomplete_reasons.append(reason)
+                if not engine_result.get("completed"):
+                    if "autonomous goal did not complete with evidence" not in incomplete_reasons:
+                        incomplete_reasons.append("autonomous goal did not complete with evidence")
+        else:
+            for role in AGENT_ROLES:
+                _leased()
+                doc = by_role.get(role)
+                if doc is None or doc.get("status") in (ObjectiveStatus.DONE.value, ObjectiveStatus.SKIPPED.value):
+                    continue
+                state = control.check() if control is not None else "run"
+                if state == "cancel":
+                    incomplete_reasons.append("run cancelled by operator")
+                    return _finalize(RunStatus.CANCELLED.value, EXIT_CANCELLED)
+                if state == "pause":
+                    return _finalize(RunStatus.PAUSED.value, EXIT_PAUSED)
 
-            objective_id = doc["objective_id"]
-            ctx = AgentContext(
-                broker=broker,
-                findings=findings_service,
-                coverage=ledger,
-                store=store,
-                evidence_store=evidence_store,
-                supervisor=supervisor,
-                engagement_id=roe.engagement_id,
-                tenant_id=tenant,
-                objective_id=objective_id,
-                intent_id=new_id("int"),
-                run_id=chosen_run_id,
-                actor=f"agent:{role}",
-                source_asset=source_asset,
-                target_url=canonical_target,
-                environment_digest=environment_digest,
-            )
-            agent = _agent_for(role)
-            with _tel_span("agent.run", agent=role, run_id=chosen_run_id, engagement_id=roe.engagement_id):
-                result = agent.run(ctx)
-            _collect_actions(denied_actions, result.get("denied"))
-            _collect_actions(pending_approvals, result.get("pending"))
-            if result.get("terminated"):
-                reason = str(result.get("termination_reason") or "SUPERVISOR_TERMINATED")
+                limit_decision = supervisor.check_limits()
+                if not limit_decision.terminate:
+                    limit_decision = supervisor.check_stall()
+                if limit_decision.terminate:
+                    reason = limit_decision.reason or "SUPERVISOR_TERMINATED"
+                    try:
+                        _move_objective(store, doc, ObjectiveStatus.BLOCKED.value, tenant_id=tenant,
+                                        engagement_id=roe.engagement_id, note=reason)
+                    except ValueError:
+                        pass
+                    incomplete_reasons.append(f"objective {role} blocked: {reason}")
+                    _event(store, engagement_id=roe.engagement_id, tenant_id=tenant, type_="supervisor.intervention",
+                           payload={"reason": reason, "agent": f"agent:{role}", "objective_id": doc["objective_id"]},
+                           objective_id=doc["objective_id"])
+                    continue
+
                 try:
-                    _move_objective(store, doc, ObjectiveStatus.BLOCKED.value, tenant_id=tenant,
-                                    engagement_id=roe.engagement_id, note=reason)
-                except ValueError:
-                    pass
-                incomplete_reasons.append(f"objective {role} blocked: {reason}")
-            else:
-                try:
-                    _move_objective(store, doc, ObjectiveStatus.DONE.value, tenant_id=tenant,
+                    _move_objective(store, doc, ObjectiveStatus.IN_PROGRESS.value, tenant_id=tenant,
                                     engagement_id=roe.engagement_id)
                 except ValueError:
-                    pass
+                    continue
+
+                objective_id = doc["objective_id"]
+                ctx = AgentContext(
+                    broker=broker,
+                    findings=findings_service,
+                    coverage=ledger,
+                    store=store,
+                    evidence_store=evidence_store,
+                    supervisor=supervisor,
+                    engagement_id=roe.engagement_id,
+                    tenant_id=tenant,
+                    objective_id=objective_id,
+                    intent_id=new_id("int"),
+                    run_id=chosen_run_id,
+                    actor=f"agent:{role}",
+                    source_asset=source_asset,
+                    target_url=canonical_target,
+                    environment_digest=environment_digest,
+                    lease_check=_leased,
+                )
+                agent = _agent_for(role)
+                with _tel_span("agent.run", agent=role, run_id=chosen_run_id, engagement_id=roe.engagement_id):
+                    result = agent.run(ctx)
+                _collect_actions(denied_actions, result.get("denied"))
+                _collect_actions(pending_approvals, result.get("pending"))
+                if result.get("terminated"):
+                    reason = str(result.get("termination_reason") or "SUPERVISOR_TERMINATED")
+                    try:
+                        _move_objective(store, doc, ObjectiveStatus.BLOCKED.value, tenant_id=tenant,
+                                        engagement_id=roe.engagement_id, note=reason)
+                    except ValueError:
+                        pass
+                    incomplete_reasons.append(f"objective {role} blocked: {reason}")
+                else:
+                    try:
+                        _move_objective(store, doc, ObjectiveStatus.DONE.value, tenant_id=tenant,
+                                        engagement_id=roe.engagement_id)
+                    except ValueError:
+                        pass
 
         # ---- coverage completeness + incomplete reasons --------------------
+        accounting_docs = scan_accounting(store, roe.engagement_id, tenant_id=tenant, run_id=chosen_run_id)
+        for reason in truncation_reasons(accounting_docs):
+            if reason not in incomplete_reasons:
+                incomplete_reasons.append(reason)
         if pending_approvals:
             incomplete_reasons.append(
                 f"pending approvals: {len(pending_approvals)} action(s) require approval before execution"
@@ -1207,6 +1426,12 @@ def run_scan(
         return _finalize(RunStatus.COMPLETED.value, exit_code, report_done=True)
 
     except Exception as exc:  # infrastructure failure: never report a green result
+        if lease_lost:
+            return RunResult(
+                run_id=chosen_run_id, engagement_id=roe.engagement_id,
+                status=RunStatus.FAILED.value, exit_code=EXIT_INFRA,
+                out_dir=str(out_path), error="STALE_FENCE_TOKEN",
+            )
         safe_error = f"{type(exc).__name__}: {exc}"[:300]
         try:
             finished = utc_now()

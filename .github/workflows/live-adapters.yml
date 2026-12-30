@@ -1,0 +1,38 @@
+name: Live adapter smoke
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  live-adapters:
+    name: Live adapters (opt-in)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      AEGIS_GITHUB_TOKEN: ${{ secrets.AEGIS_LIVE_GITHUB_TOKEN }}
+      AEGIS_NEO4J_URI: ${{ secrets.AEGIS_LIVE_NEO4J_URI }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - uses: actions/setup-python@f677139bbe7f9c59b41e40162b753c062f5d49a3  # v5.2.0
+        with:
+          python-version: "3.12"
+      - name: Run live adapter connectivity checks
+        run: |
+          if [ -z "$OPENAI_API_KEY$ANTHROPIC_API_KEY$AEGIS_GITHUB_TOKEN$AEGIS_NEO4J_URI" ]; then
+            echo "No live adapter secrets configured; skipping live checks."
+            exit 0
+          fi
+          python3 scripts/live_adapter_smoke.py
+      - name: Record that results are unverified in this VM
+        run: echo "Live provider, GitHub and Neo4j checks run only in this scheduled workflow; local VM results remain unverified."

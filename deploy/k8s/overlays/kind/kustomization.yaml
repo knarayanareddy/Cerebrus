@@ -1,0 +1,21 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: aegis
+# Local kind overlay for CI (scripts/kind_smoke.py). It points the control-plane
+# and worker Deployments at locally built images loaded with `kind load`.
+# The real Secret (aegis-secrets) is created out-of-band before apply.
+resources:
+  - ../../00-namespace.yaml
+  - ../../01-configmap.yaml
+  - ../../03-postgres.yaml
+  - ../../04-controlplane.yaml
+  - ../../05-worker.yaml
+  - ../../06-networkpolicy.yaml
+  - ../../07-ingress.example.yaml
+images:
+  - name: ghcr.io/example/aegis-controlplane
+    newName: aegis-controlplane
+    newTag: ci
+  - name: ghcr.io/example/aegis-worker
+    newName: aegis-worker
+    newTag: ci

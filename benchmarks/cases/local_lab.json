@@ -1,0 +1,105 @@
+{
+  "schema_version": "1.0",
+  "contract": "aegis-eval-v1",
+  "suite_id": "local-lab-smoke",
+  "description": "Deterministic local smoke suite for the AEGIS v1.0 baseline. One loopback lab fixture only (labs/vulnerable_app). No external targets, no Docker, no LLM. This is a contract smoke test, not an effectiveness benchmark.",
+  "fixtures": [
+    {
+      "id": "local_lab",
+      "kind": "source_and_loopback_web_lab",
+      "authorized": true,
+      "source_root": "labs/vulnerable_app",
+      "source_asset": "repo:local/vulnlab",
+      "description": "Deliberately vulnerable AEGIS lab fixture (labs/vulnerable_app/app.py) served on an ephemeral 127.0.0.1 port for the run."
+    }
+  ],
+  "cases": [
+    {
+      "case_id": "lab_full_blind",
+      "track": "blind",
+      "fixture": "local_lab",
+      "scope": ["source", "web"],
+      "hints": [],
+      "expected": {
+        "rules": [
+          "AEGIS-COOKIE-001",
+          "AEGIS-DEBUG-001",
+          "AEGIS-HDR-001",
+          "AEGIS-HDR-002",
+          "AEGIS-HDR-003",
+          "AEGIS-HDR-005",
+          "AEGIS-PATH-001",
+          "AEGIS-SECRET-001",
+          "AEGIS-SHELL-001",
+          "AEGIS-SQL-001",
+          "AEGIS-XSS-001"
+        ],
+        "supported": true,
+        "min_confirmed_findings": 12,
+        "hints_used_by_scanner": false
+      },
+      "note": "Full source plus passive web observation on the local lab, blind track (no rule hints are passed to the scanner)."
+    },
+    {
+      "case_id": "lab_source_only_blind",
+      "track": "blind",
+      "fixture": "local_lab",
+      "scope": ["source"],
+      "hints": [],
+      "expected": {
+        "rules": [
+          "AEGIS-DEBUG-001",
+          "AEGIS-PATH-001",
+          "AEGIS-SECRET-001",
+          "AEGIS-SHELL-001",
+          "AEGIS-SQL-001",
+          "AEGIS-XSS-001"
+        ],
+        "supported": true,
+        "min_confirmed_findings": 7,
+        "hints_used_by_scanner": false
+      },
+      "note": "Source-only scan of the local lab. No target URL is given, so HTTP header rules must not appear."
+    },
+    {
+      "case_id": "lab_full_hinted",
+      "track": "hinted",
+      "fixture": "local_lab",
+      "scope": ["source", "web"],
+      "hints": ["AEGIS-XSS-001", "AEGIS-SQL-001", "AEGIS-SECRET-001"],
+      "expected": {
+        "rules": [
+          "AEGIS-COOKIE-001",
+          "AEGIS-DEBUG-001",
+          "AEGIS-HDR-001",
+          "AEGIS-HDR-002",
+          "AEGIS-HDR-003",
+          "AEGIS-HDR-005",
+          "AEGIS-PATH-001",
+          "AEGIS-SECRET-001",
+          "AEGIS-SHELL-001",
+          "AEGIS-SQL-001",
+          "AEGIS-XSS-001"
+        ],
+        "supported": true,
+        "min_confirmed_findings": 12,
+        "hints_used_by_scanner": false
+      },
+      "note": "Hinted track. The v1.0 deterministic baseline ignores hints (hints_used_by_scanner=false). Hints exist so a future planner can receive them; results stay in a separate track and are never merged with blind results."
+    },
+    {
+      "case_id": "lab_idor_unsupported",
+      "track": "blind",
+      "fixture": "local_lab",
+      "scope": ["source", "web"],
+      "hints": [],
+      "expected": {
+        "rules": ["AEGIS-IDOR-001"],
+        "supported": false,
+        "min_confirmed_findings": 0,
+        "hints_used_by_scanner": false
+      },
+      "note": "Unsupported by design: the v1.0 deterministic engine has no IDOR/authorization rule. The runner records outcome=unsupported and never counts it as a clean negative or a failure of an implemented rule."
+    }
+  ]
+}

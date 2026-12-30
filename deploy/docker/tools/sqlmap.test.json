@@ -1,0 +1,46 @@
+{
+  "binary": "sqlmap",
+  "description": "Run pinned sqlmap with bounded risk/level against one in-scope URL (strict argv).",
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "asset": {
+        "type": "string"
+      },
+      "level": {
+        "maximum": 2,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "risk": {
+        "maximum": 2,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "timeout_seconds": {
+        "maximum": 180,
+        "minimum": 5,
+        "type": "integer"
+      },
+      "url": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "asset",
+      "url"
+    ],
+    "type": "object"
+  },
+  "name": "sqlmap.test",
+  "network": "loopback",
+  "notes": "Strict argv wrapper; binary must be present and its version is verified against pinned_version at runtime (TOOL_VERSION_MISMATCH otherwise); no shell execution.",
+  "permissions": [
+    "net.egress",
+    "active.validation"
+  ],
+  "pinned_version": "1.8.10",
+  "risk_tier": "R3",
+  "schema_version": "1.0",
+  "version_flag": "--version"
+}

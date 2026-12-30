@@ -58,7 +58,7 @@ skills, baseline, telemetry) uses only the Python 3.12 standard library.
 Decepticon (Apache-2.0), PentAGI (MIT plus separate EULA), ARTEX (AGPL-3.0), Strix
 (Apache-2.0). Their documentation was used as design input. ARTEX code must never be copied
 into this repository. See `docs/LICENSE_DECISION.md`, `docs/PROVENANCE.md` and
-`docs/pinned-sources.lock` (upstream pins remain UNPINNED; no code was imported).
+`docs/pinned-sources.lock` (upstream snapshots pinned by commit SHA, observed 2026-12-29T23:17:26Z; no code, prompt or skill was imported).
 
 ## Trademarks
 

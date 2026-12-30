@@ -1,0 +1,43 @@
+{
+  "binary": "nmap",
+  "description": "Run pinned nmap with a strict port/service profile against one in-scope host (strict argv).",
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "asset": {
+        "type": "string"
+      },
+      "host": {
+        "type": "string"
+      },
+      "profile": {
+        "enum": [
+          "top-ports",
+          "service-only"
+        ],
+        "type": "string"
+      },
+      "timeout_seconds": {
+        "maximum": 180,
+        "minimum": 5,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "asset",
+      "host"
+    ],
+    "type": "object"
+  },
+  "name": "nmap.scan",
+  "network": "loopback",
+  "notes": "Strict argv wrapper; binary must be present and its version is verified against pinned_version at runtime (TOOL_VERSION_MISMATCH otherwise); no shell execution.",
+  "permissions": [
+    "net.egress",
+    "active.validation"
+  ],
+  "pinned_version": "7.95",
+  "risk_tier": "R2",
+  "schema_version": "1.0",
+  "version_flag": "--version"
+}

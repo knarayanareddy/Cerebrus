@@ -358,6 +358,53 @@ class HttpObserveTests(_Workdir):
         self.assertEqual(out["redirects"], [self.server.url("/")])
         self.assertEqual(out["url"], self.server.url("/redir"))
 
+    def _recording_ctx(self, include, exclude=None):
+        base = self.ctx(include=include, exclude=exclude)
+        guard = base.egress
+        calls = []
+
+        class RecordingEgress:
+            def check_url(self, url, method=None):
+                calls.append(("url", url, method))
+                return guard.check_url(url, method=method)
+
+            def check_redirect(self, from_url, to_url, method=None):
+                calls.append(("redirect", from_url, to_url, method))
+                return guard.check_redirect(from_url, to_url, method=method)
+
+        base.egress = RecordingEgress()
+        return base, calls
+
+    def test_connection_time_method_scope_matches_handler_method(self):
+        url = self.server.url("/")
+        base = f"http://127.0.0.1:{self.server.port}"
+        ctx, calls = self._recording_ctx([base, "method:HEAD"])
+        before = len(self.server.hits)
+        head = self.registry.execute("http.observe", ctx, {"url": url, "method": "HEAD"})
+        self.assertEqual(head["status"], 200)
+        self.assertEqual(head["body_text"], "")
+        self.assertEqual(calls[0], ("url", url, "HEAD"))
+        with self.assertRaises(ToolError) as err:
+            self.registry.execute("http.observe", ctx, {"url": url, "method": "GET"})
+        self.assertEqual(err.exception.code, "METHOD_NOT_ALLOWED")
+        self.assertEqual(len(self.server.hits), before + 1)
+
+        ctx_get, calls_get = self._recording_ctx([base, "method:GET"])
+        get = self.registry.execute("http.observe", ctx_get, {"url": url})
+        self.assertEqual(get["status"], 200)
+        self.assertEqual(calls_get[0], ("url", url, "GET"))
+        with self.assertRaises(ToolError) as err2:
+            self.registry.execute("http.observe", ctx_get, {"url": url, "method": "HEAD"})
+        self.assertEqual(err2.exception.code, "METHOD_NOT_ALLOWED")
+
+        # Redirect checks carry the same effective method as the request.
+        ctx_redir, calls_redir = self._recording_ctx([base, "method:GET"])
+        redir = self.registry.execute("http.observe", ctx_redir, {"url": self.server.url("/redir")})
+        self.assertEqual(redir["status"], 200)
+        self.assertEqual(calls_redir[0], ("url", self.server.url("/redir"), "GET"))
+        self.assertEqual(calls_redir[1][0], "redirect")
+        self.assertEqual(calls_redir[1][3], "GET")
+
     def test_max_bytes_truncation_and_method_rules(self):
         ctx = self.ctx()
         out = self.registry.execute("http.observe", ctx, {"url": self.server.url("/big"), "max_bytes": 100})

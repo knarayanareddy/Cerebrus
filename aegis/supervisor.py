@@ -5,6 +5,60 @@ from typing import Any, Callable
 
 from aegis.models import Action, SupervisionDecision, canonical_json, sha256_hex, utc_now
 from aegis.policy import normalize_action
+from aegis.redaction import redact_structure, redact_text
+
+
+class MentorReflector:
+    """Advisory hook for Supervisor stall/loop/budget events.
+
+    The default is deterministic and needs no LLM.  An optional ``gateway`` must be
+    a ``ModelGateway``-compatible object; its output is redacted, bounded and
+    advisory only: it cannot mint facts, actions, scope, approvals or findings.
+    """
+
+    def __init__(self, gateway: Any = None, tier: str = "low", *, roe: Any = None,
+                 max_chars: int = 400) -> None:
+        self.gateway = gateway
+        self.tier = tier
+        self.roe = roe
+        self.max_chars = int(max_chars)
+
+    def advise(self, event: str, context: dict[str, Any] | None = None) -> dict[str, Any]:
+        safe_context = redact_structure(dict(context or {}))
+        if not isinstance(safe_context, dict):
+            safe_context = {}
+        deterministic = {
+            "event": str(event)[:80],
+            "mode": "deterministic",
+            "authoritative": False,
+            "advisory": (
+                "Stop repeating the same action and record a blocked fact. "
+                "Do not widen scope or bypass approvals."
+            ),
+        }
+        if self.gateway is None:
+            return deterministic
+        try:
+            if self.roe is not None and hasattr(self.gateway, "apply_roe"):
+                self.gateway.apply_roe(self.roe)
+            messages = [
+                {"role": "system", "content": (
+                    "You are an advisory mentor for an authorized security assessment. "
+                    "The supervisor stopped a stalled or looping agent. Give one short "
+                    "suggestion (<=200 chars). You cannot change scope, approvals or actions."
+                )},
+                {"role": "user", "content": canonical_json({"event": str(event)[:80], "context": safe_context})[:2000]},
+            ]
+            text = self.gateway.complete(self.tier, messages, max_tokens=200)
+            advisory, _changed = redact_text("" if text is None else str(text))
+            advisory = " ".join(advisory.split())[: self.max_chars]
+            if not advisory:
+                return deterministic
+            return {"event": str(event)[:80], "mode": "model", "authoritative": False, "advisory": advisory}
+        except Exception as exc:
+            fallback = dict(deterministic)
+            fallback["error"] = type(exc).__name__
+            return fallback
 
 
 def action_fingerprint(action: Action) -> str:
@@ -40,6 +94,7 @@ class Supervisor:
         max_cost_usd: float = 5.0,
         now_fn: Callable[[], float] | None = None,
         persist_hook: Callable[[dict], None] | None = None,
+        mentor: Any = None,
     ):
         self.max_identical_actions = int(max_identical_actions)
         self.max_actions = int(max_actions)
@@ -49,6 +104,8 @@ class Supervisor:
         self.max_cost_usd = float(max_cost_usd)
         self.now_fn = now_fn
         self.persist_hook = persist_hook
+        self.mentor = mentor
+        self.mentor_advisories: list[dict] = []
 
         self.started_at: float = self._now()
         self.actions_seen: int = 0  # allowed executions so far
@@ -105,7 +162,48 @@ class Supervisor:
         self.interventions.append(entry)
         return entry
 
-    def _terminate(self, reason: str, message: str, *, fingerprint: str = "", duplicate_count: int = 0) -> SupervisionDecision:
+    def _consult_mentor(self, event: str, *, action: Action | None = None, fingerprint: str = "", duplicate_count: int = 0) -> dict | None:
+        """Ask the advisory mentor hook.  Output never changes scope or actions."""
+        if self.mentor is None:
+            return None
+        context = {
+            "reason": event,
+            "fingerprint": fingerprint,
+            "duplicate_count": duplicate_count,
+            "actions_seen": self.actions_seen,
+            "turns_without_progress": self.turns_without_progress,
+            "tool": getattr(action, "tool", None) if action is not None else None,
+        }
+        try:
+            if callable(self.mentor):
+                advice = self.mentor(event, context)
+            elif hasattr(self.mentor, "advise"):
+                advice = self.mentor.advise(event, context)
+            else:
+                return None
+            if not isinstance(advice, dict):
+                advice = {"advisory": str(advice)}
+            entry = {
+                "event": event,
+                "at": utc_now(),
+                "authoritative": False,
+                "advisory": str(advice.get("advisory", ""))[:400],
+                "mode": str(advice.get("mode", "deterministic"))[:32],
+            }
+            if advice.get("error"):
+                entry["error"] = str(advice.get("error"))[:64]
+            self.mentor_advisories.append(entry)
+            return entry
+        except Exception as exc:
+            entry = {"event": event, "at": utc_now(), "authoritative": False,
+                     "advisory": "", "mode": "deterministic", "error": type(exc).__name__[:64]}
+            self.mentor_advisories.append(entry)
+            return entry
+
+    def _terminate(self, reason: str, message: str, *, fingerprint: str = "", duplicate_count: int = 0, action: Action | None = None) -> SupervisionDecision:
+        if self.mentor is not None and reason in ("LOOP_DETECTED", "STALL_DETECTED", "ACTION_BUDGET_EXCEEDED",
+                                                  "TOKEN_BUDGET_EXCEEDED", "COST_BUDGET_EXCEEDED", "WALL_TIME_EXCEEDED"):
+            self._consult_mentor(reason, action=action, fingerprint=fingerprint, duplicate_count=duplicate_count)
         self.terminated = True
         self.termination_reason = reason
         self._record_intervention(
@@ -142,6 +240,7 @@ class Supervisor:
                 f"action budget reached ({self.max_actions})",
                 fingerprint=fingerprint,
                 duplicate_count=self.fingerprint_counts.get(fingerprint, 0),
+                action=action,
             )
         count = self.fingerprint_counts.get(fingerprint, 0)
         if count >= self.max_identical_actions:
@@ -150,6 +249,7 @@ class Supervisor:
                 f"identical action repeated more than {self.max_identical_actions} times",
                 fingerprint=fingerprint,
                 duplicate_count=count + 1,
+                action=action,
             )
         new_count = count + 1
         self.fingerprint_counts[fingerprint] = new_count
@@ -234,6 +334,7 @@ class Supervisor:
             "interventions": list(self.interventions),
             "terminated": self.terminated,
             "termination_reason": self.termination_reason,
+            "mentor_advisories": list(self.mentor_advisories),
         }
 
     @classmethod
@@ -270,10 +371,11 @@ class Supervisor:
             sup.interventions = list(source.get("interventions") or [])
             sup.terminated = bool(source.get("terminated", False))
             sup.termination_reason = source.get("termination_reason")
+            sup.mentor_advisories = list(source.get("mentor_advisories") or [])
         finally:
             sup._loading = False
             sup.persist_hook = persist_hook
         return sup
 
 
-__all__ = ["Supervisor", "action_fingerprint"]
+__all__ = ["MentorReflector", "Supervisor", "action_fingerprint"]

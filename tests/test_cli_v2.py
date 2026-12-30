@@ -134,7 +134,7 @@ class CliEd25519AndEncryptionTests(unittest.TestCase):
         raw_files = list((out / "evidence-store").rglob("raw/*"))
         self.assertTrue(raw_files)
         for raw in raw_files:
-            self.assertTrue(raw.read_bytes().startswith(b"AEGIS1"))
+            self.assertTrue(raw.read_bytes().startswith(b"AEGIS2"))
 
         proc = run_cli("evidence", "verify", "--bundle", str(out / "evidence-bundle"), "--key", str(key_path))
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -170,6 +170,133 @@ class CliEd25519AndEncryptionTests(unittest.TestCase):
         bad = json.loads(proc.stdout)
         self.assertFalse(bad["valid"])
         self.assertFalse(bad["signature_valid"])
+
+    def test_evidence_previous_key_and_rekey(self) -> None:
+        from aegis.crypto import derive_key
+        from aegis.evidence import EvidenceArtifact, EvidenceIntegrityError, EvidenceStore
+
+        roe_path, key_path, key = write_roe(self.root, engagement_id="eng_cli_rot")
+        out = self.root / "rot"
+        proc = run_cli(
+            "run", "--roe", str(roe_path), "--key", str(key_path), "--out", str(out),
+            "--source-asset", SOURCE_ASSET, "--source-root", str(SOURCE_ROOT),
+            "--fail-on", "critical", "--encrypt-evidence",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        store_dir = out / "evidence-store"
+        metas = sorted(store_dir.glob("*/meta/*.json"))
+        self.assertTrue(metas)
+        old_art = EvidenceArtifact.from_dict(json.loads(metas[0].read_text(encoding="utf-8")))
+        self.assertEqual(old_art.encryption, "chacha20-poly1305:v2:pure")
+        old_cipher = derive_key(key.material, "aegis-evidence-v1")
+        plain = EvidenceStore(store_dir, cipher_key=old_cipher).get_raw(old_art)
+
+        new_key_path = self.root / "new.key"
+        new_key = write_key(new_key_path)
+        proc = run_cli(
+            "evidence", "rekey", "--dir", str(store_dir),
+            "--key", str(key_path), "--new-key", str(new_key_path),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        summary = json.loads(proc.stdout)
+        self.assertGreater(summary["rekeyed"], 0)
+        self.assertEqual(summary["encryption_labels"], ["chacha20-poly1305:v2:pure"])
+        rotated = EvidenceArtifact.from_dict(json.loads(metas[0].read_text(encoding="utf-8")))
+        self.assertEqual(rotated.encryption, "chacha20-poly1305:v2:pure")
+        new_cipher = derive_key(new_key.material, "aegis-evidence-v1")
+        new_store = EvidenceStore(store_dir, cipher_key=new_cipher)
+        self.assertTrue(new_store.verify(rotated))
+        self.assertEqual(new_store.get_raw(rotated), plain)
+        with self.assertRaises(EvidenceIntegrityError):
+            EvidenceStore(store_dir, cipher_key=old_cipher).get_raw(rotated)
+
+        # Previous-key option: bundle ciphertext under the old key, signed by the new key.
+        legacy_store = EvidenceStore(self.root / "legacy-evidence", cipher_key=old_cipher)
+        art = legacy_store.put(
+            "status ok", kind="tool_output", media_type="text/plain",
+            engagement_id="eng_old", tenant_id="t1", actor="agent",
+        )
+        bundle = legacy_store.export_bundle(self.root / "old-bundle", "eng_old", [art], key=new_key)
+        dest = self.root / "prev-decrypt"
+        proc = run_cli(
+            "evidence", "verify", "--bundle", str(bundle), "--key", str(new_key_path),
+            "--previous-key", str(key_path), "--decrypt-to", str(dest),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout)
+        self.assertTrue(result["valid"], result.get("errors"))
+        self.assertTrue(result["signature_valid"])
+        self.assertGreater(result["decrypted"]["files"], 0)
+        self.assertTrue(any(b"status ok" in path.read_bytes() for path in dest.iterdir()))
+        # Without the previous key, the old ciphertext cannot be read.
+        proc = run_cli("evidence", "verify", "--bundle", str(bundle), "--key", str(new_key_path))
+        self.assertEqual(proc.returncode, 1)
+        missing = json.loads(proc.stdout)
+        self.assertFalse(missing["valid"])
+        self.assertTrue(any(e.startswith("DECRYPT_FAILED") for e in missing["errors"]))
+
+    def test_evidence_rekey_with_store_updates_legacy_persisted_record(self) -> None:
+        from aegis.crypto import AEAD_LABEL_LEGACY, AEAD_LABEL_V2_PURE, aead_encrypt, derive_key
+        from aegis.evidence import _aad, EvidenceArtifact, EvidenceStore
+        from aegis.store import Store
+
+        roe_path, key_path, key = write_roe(self.root, engagement_id="eng_cli_rekey_store")
+        out = self.root / "rekey-store"
+        proc = run_cli(
+            "run", "--roe", str(roe_path), "--key", str(key_path), "--out", str(out),
+            "--source-asset", SOURCE_ASSET, "--source-root", str(SOURCE_ROOT),
+            "--fail-on", "critical", "--encrypt-evidence",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        store_dir = out / "evidence-store"
+        db_path = out / "aegis.db"
+        db = Store(db_path)
+        self.addCleanup(db.close)
+        metas = sorted(store_dir.glob("*/meta/*.json"))
+        self.assertTrue(metas)
+        old_art = EvidenceArtifact.from_dict(json.loads(metas[0].read_text(encoding="utf-8")))
+        old_cipher = derive_key(key.material, "aegis-evidence-v1")
+        reader = EvidenceStore(store_dir, cipher_key=old_cipher)
+        plain_raw = reader.get_raw(old_art)
+        plain_red = reader.get_redacted(old_art)
+        # Rewrite this artifact to the legacy AEGIS1 format and label in files, meta and DB.
+        raw_file = store_dir / old_art.engagement_id / "raw" / old_art.sha256
+        red_file = store_dir / old_art.engagement_id / "redacted" / old_art.redacted_sha256
+        for path, plain, part in (
+            (raw_file, plain_raw, "raw"),
+            (red_file, plain_red, "redacted"),
+        ):
+            os.chmod(path, 0o600)
+            path.write_bytes(aead_encrypt(old_cipher, plain, aad=_aad(part), algorithm=AEAD_LABEL_LEGACY))
+        legacy = EvidenceArtifact.from_dict(dict(old_art.to_dict(), encryption=AEAD_LABEL_LEGACY))
+        meta_file = store_dir / old_art.engagement_id / "meta" / f"{old_art.evidence_id}.json"
+        os.chmod(meta_file, 0o600)
+        meta_file.write_text(json.dumps(legacy.to_dict()), encoding="utf-8")
+        db.put(
+            "evidence", legacy.evidence_id, legacy.to_dict(),
+            tenant_id=legacy.tenant_id, engagement_id=legacy.engagement_id,
+        )
+        self.assertTrue(reader.verify(legacy))
+        self.assertEqual(db.get("evidence", legacy.evidence_id)["encryption"], AEAD_LABEL_LEGACY)
+
+        new_key_path = self.root / "rekey-new.key"
+        new_key = write_key(new_key_path)
+        proc = run_cli(
+            "evidence", "rekey", "--dir", str(store_dir),
+            "--key", str(key_path), "--new-key", str(new_key_path),
+            "--store", str(db_path),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        summary = json.loads(proc.stdout)
+        self.assertTrue(summary["store_updated"])
+        updated_doc = db.get("evidence", legacy.evidence_id)
+        self.assertEqual(updated_doc["encryption"], AEAD_LABEL_V2_PURE)
+        new_cipher = derive_key(new_key.material, "aegis-evidence-v1")
+        new_store = EvidenceStore(store_dir, cipher_key=new_cipher)
+        self.assertTrue(new_store.verify(updated_doc))
+        self.assertEqual(new_store.get_raw(updated_doc), plain_raw)
+        # The stale legacy record is not silently accepted under the new key.
+        self.assertFalse(new_store.verify(legacy))
 
 
 class CliControlTests(unittest.TestCase):
