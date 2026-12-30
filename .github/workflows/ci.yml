@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -34,7 +35,7 @@ jobs:
       - name: Run deterministic evaluation smoke
         run: python3 benchmarks/run_benchmark.py --out /tmp/aegis-benchmark.json
       - name: Install optional native crypto backend (test-only, pinned)
-        run: python3 -m pip install "cryptography==44.0.0"
+        run: python3 -m pip install "cryptography==51.0.1"
       - name: Run native crypto parity tests
         run: python3 -m unittest tests.test_crypto_native tests.test_crypto tests.test_ed25519 tests.test_evidence_encryption
 
@@ -196,14 +197,14 @@ jobs:
           docker build -f deploy/docker/console.Dockerfile -t aegis-console:ci .
       - name: Install pinned Trivy and scan images (HIGH/CRITICAL fail)
         env:
-          TRIVY_VERSION: "0.58.2"
+          TRIVY_VERSION: "0.77.0"
         run: |
           curl -fsSLo trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          curl -fsSLo trivy.tar.gz.sha256 "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz.sha256"
-          sha256sum -c trivy.tar.gz.sha256
+          curl -fsSLo trivy_checksums.txt "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_checksums.txt"
+          grep " trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz\$" trivy_checksums.txt | sha256sum -c -
           tar -xzf trivy.tar.gz trivy
           sudo install -m 0755 trivy /usr/local/bin/trivy
-          rm -f trivy trivy.tar.gz trivy.tar.gz.sha256
+          rm -f trivy trivy.tar.gz trivy_checksums.txt
           trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile /tmp/trivyignore aegis-controlplane:ci
           trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile /tmp/trivyignore aegis-worker:ci
           trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile /tmp/trivyignore aegis-console:ci
