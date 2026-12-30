@@ -7,7 +7,7 @@
     },
     "aegis-controlplane/internal/api": {
       "minimum_percent": 70,
-      "justification": "REST, SSE ticket, GraphQL and RBAC handlers enforce tenant and role boundaries; observed local baseline is 74.9% (2026-12-30) and tests cover allowed/denied/tenant-isolation paths."
+      "justification": "REST, SSE ticket, GraphQL and RBAC handlers enforce tenant and role boundaries; observed local baseline is 75.1% (2026-12-30) and tests cover allowed/denied/tenant-isolation paths."
     }
   }
 }

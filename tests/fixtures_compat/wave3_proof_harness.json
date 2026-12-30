@@ -1,0 +1,15 @@
+{
+  "harness": "lab_impact",
+  "url": "http://127.0.0.1:18080/reflect?q=aegis-proof-canary",
+  "control_url": "http://127.0.0.1:18080/",
+  "finding_id": "fnd_compat_harness",
+  "rule_id": "reflected-xss",
+  "canary": "aegis-proof-canary",
+  "observations": ["control clean", "impact reflected"],
+  "requests_made": 2,
+  "impact_demonstrated": true,
+  "impact_result": "impact_demonstrated",
+  "cleanup": "sandbox_destroyed",
+  "control_result": "clean",
+  "_note": "Synthetic frozen pre-Wave-4 proof.harness payload; no contract_version/plugin fields."
+}

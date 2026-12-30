@@ -54,13 +54,9 @@ def _url_scope(data: bytes) -> None:
     matcher.check(text)
     matcher.check_url(text)
     for pattern in (text, "http://" + text, "method:" + text, "repo:" + text):
-        try:
-            ScopeMatcher([pattern], []).check_url("http://127.0.0.1/")
-        except Exception:
-            # Invalid pattern syntax is expected to fail closed at construction
-            # or check time only via documented error types; re-raise anything
-            # unexpected.
-            raise
+        # Scope patterns fail closed with MALFORMED_TARGET/None return values,
+        # not documented exceptions; any raised exception is an unexpected crash.
+        ScopeMatcher([pattern], []).check_url("http://127.0.0.1/")
 
 
 class _RegistryProbe:

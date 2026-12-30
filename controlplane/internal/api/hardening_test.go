@@ -219,3 +219,84 @@ func TestTrustedProxyClientIPHandling(t *testing.T) {
 		t.Fatalf("same client should be rate limited: %d", code)
 	}
 }
+
+func TestMFAConfirmAndDisableReplayIsRejected(t *testing.T) {
+	env := newTestEnv(t)
+	now := time.Now().UTC().Add(time.Second)
+	env.srv.SetClock(func() time.Time { return now })
+	resp := env.do("POST", "/api/v1/users", env.token, map[string]string{
+		"username": "replayuser", "password": "replayuser-password-123", "role": "viewer",
+	})
+	userID := decodeBody(t, resp)["user_id"].(string)
+	userToken := env.login("replayuser", "replayuser-password-123")
+	resp = env.do("POST", "/api/v1/users/"+userID+"/mfa/enroll", userToken, nil)
+	secret := decodeBody(t, resp)["secret"].(string)
+
+	step := now.Unix() / auth.TOTPPeriodSeconds
+	code, codeErr := auth.TOTPCodeAt(secret, step)
+	if codeErr != nil {
+		t.Fatal(codeErr)
+	}
+	resp = env.do("POST", "/api/v1/users/"+userID+"/mfa/confirm", userToken, map[string]string{"code": code})
+	if resp.StatusCode != 200 {
+		t.Fatalf("confirm: %d %v", resp.StatusCode, decodeBody(t, resp))
+	}
+	before, err := env.st.GetUserByID(context.Background(), userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !before.MFAEnabled || before.MFALastStep != step {
+		t.Fatalf("confirm state: enabled=%v step=%d", before.MFAEnabled, before.MFALastStep)
+	}
+	// Replaying the confirm request after success is rejected with 409
+	// MFA_ALREADY_ENABLED (the state guard runs before code verification) and
+	// must not alter the enabled state or step.
+	resp = env.do("POST", "/api/v1/users/"+userID+"/mfa/confirm", userToken, map[string]string{"code": code})
+	body := decodeBody(t, resp)
+	if resp.StatusCode != http.StatusConflict || body["error"].(map[string]any)["code"] != "MFA_ALREADY_ENABLED" {
+		t.Fatalf("confirm replay: %d %v", resp.StatusCode, body)
+	}
+	after, err := env.st.GetUserByID(context.Background(), userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.MFAEnabled || after.MFALastStep != before.MFALastStep || after.MFASecret != before.MFASecret {
+		t.Fatal("confirm replay changed MFA state")
+	}
+	// The atomic step guard also rejects reuse of an already-used code step.
+	advanced, err := env.st.AdvanceUserMFAStep(context.Background(), userID, step)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if advanced {
+		t.Fatal("atomic MFA step guard accepted a replayed step")
+	}
+
+	now = now.Add(30 * time.Second)
+	disableCode, _ := auth.TOTPCodeAt(secret, now.Unix()/auth.TOTPPeriodSeconds)
+	resp = env.do("DELETE", "/api/v1/users/"+userID+"/mfa", userToken, map[string]string{"code": disableCode})
+	if resp.StatusCode != 200 {
+		t.Fatalf("disable: %d %v", resp.StatusCode, decodeBody(t, resp))
+	}
+	disabled, err := env.st.GetUserByID(context.Background(), userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disabled.MFAEnabled || disabled.MFASecret != "" {
+		t.Fatal("disable did not clear MFA state")
+	}
+	// Replaying the disable request is rejected with 409 MFA_NOT_ENABLED and
+	// must not change state a second time.
+	resp = env.do("DELETE", "/api/v1/users/"+userID+"/mfa", userToken, map[string]string{"code": disableCode})
+	body = decodeBody(t, resp)
+	if resp.StatusCode != http.StatusConflict || body["error"].(map[string]any)["code"] != "MFA_NOT_ENABLED" {
+		t.Fatalf("disable replay: %d %v", resp.StatusCode, body)
+	}
+	stillDisabled, err := env.st.GetUserByID(context.Background(), userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stillDisabled.MFAEnabled || stillDisabled.MFASecret != "" {
+		t.Fatal("disable replay changed MFA state")
+	}
+}

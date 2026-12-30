@@ -37,9 +37,10 @@ publishing (V2-12), SSE stream tickets/metrics protection/tenancy tests and data
 retention/key-rotation tooling (V2-13), fuzz/race/coverage/supply-chain/upgrade checks
 (V2-14) and local SQLite chaos/scale drills (V2-15).
 
-**Published evaluation result (local smoke only):** a clean-tree frozen local
-result is published under `releases/benchmarks/` for the Wave 4 commit; see
-`releases/benchmarks/README.md` for the exact path, source commit and SHA-256
+**Published evaluation result (local smoke only):**
+`releases/benchmarks/v2.0.0-rc.1/local-lab-smoke-3872c3bb.json`, source commit
+`3872c3bb44269e07f0006b99e4bfe01f73ad271d` (clean tree), SHA-256
+`56c2f35e66ffe252b8ece8715d7c5e25ac6c368a0874fd8903a41f12d3045cad`
 (blind: 2 passed, 1 unsupported, 0 failed/incomplete/error; hinted: 1 passed).
 This is a deterministic local fixture contract result, **not** a comparative result. Reference-project
 baselines (Decepticon, PentAGI, ARTEX, Strix) and the XBOW 104-challenge track were

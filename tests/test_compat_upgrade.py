@@ -9,6 +9,7 @@ from pathlib import Path
 
 from aegis.evidence import EvidenceStore
 from aegis.models import Finding, SCHEMA_VERSION
+from aegis.proof_harnesses import verify_harness_payload
 from aegis.store import Store
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -101,12 +102,24 @@ class LegacyStateTests(unittest.TestCase):
         self.assertEqual(SCHEMA_VERSION, "1.0")
 
 
+class LegacyProofHarnessTests(unittest.TestCase):
+    def test_pre_wave4_harness_payload_fails_closed_with_version_error(self) -> None:
+        fixture = FIXTURES / "wave3_proof_harness.json"
+        payload = json.loads(fixture.read_text(encoding="utf-8"))
+        self.assertNotIn("contract_version", payload)
+        valid, code = verify_harness_payload(payload)
+        self.assertFalse(valid)
+        self.assertEqual(code, "PROOF_CONTRACT_VERSION_INVALID")
+
+
 class UpgradePolicyDocumentTests(unittest.TestCase):
     def test_supply_chain_doc_records_upgrade_policy(self) -> None:
         text = (ROOT / "docs" / "SUPPLY_CHAIN.md").read_text(encoding="utf-8")
         self.assertIn("tests/fixtures_compat", text)
         self.assertIn("tests/test_compat_upgrade.py", text)
         self.assertIn("unverified", text.lower())
+        self.assertIn("PROOF_CONTRACT_VERSION_INVALID", text)
+        self.assertIn("wave3_proof_harness.json", text)
 
 
 if __name__ == "__main__":

@@ -14,6 +14,10 @@ signed evidence and stored state still read and verify after an upgrade.
 - `v1_state/finding.json` and `v1_state/run.json` — v1.0-era stored document
   shapes without Wave 3 planner fields. Tests load them with current models and
   store code.
+- `wave3_proof_harness.json` — a frozen pre-Wave-4/Wave-3 `proof.harness` payload
+  without the Wave 4 `contract_version`/plugin/control fields. Wave 4 deliberately
+  tightened verification to fail closed: this payload must return
+  `PROOF_CONTRACT_VERSION_INVALID` (no silent legacy re-verification).
 
 ## Rules
 

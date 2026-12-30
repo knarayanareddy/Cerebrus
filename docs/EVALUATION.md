@@ -208,9 +208,11 @@ It exits non-zero if schema validation fails or any case is `fail`, `incomplete`
 
 ## 12. Full results, immutability, and linking
 
-**Published frozen local result (2026-12-30, V2-12):** the clean-tree result for
-the Wave 4 commit is under `releases/benchmarks/` with its exact path, source
-commit and SHA-256 in `releases/benchmarks/README.md` and sidecar `.sha256`. Every
+**Published frozen local result (2026-12-30, V2-12):**
+`releases/benchmarks/v2.0.0-rc.1/local-lab-smoke-3872c3bb.json` (sidecar
+`local-lab-smoke-3872c3bb.json.sha256`), source commit
+`3872c3bb44269e07f0006b99e4bfe01f73ad271d` (clean tree), SHA-256
+`56c2f35e66ffe252b8ece8715d7c5e25ac6c368a0874fd8903a41f12d3045cad`. Every
 published result now carries `provenance` (`source_commit`, `dirty`, runner/schema
 hashes, scanner ruleset version); `publish_result.py` refuses dirty or mismatched
 provenance, and the result is a deterministic local smoke result, not a

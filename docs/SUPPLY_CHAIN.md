@@ -22,9 +22,13 @@ govulncheck, Trivy and Docker image scans were **not run in this VM** and stay
   `-fuzztime` runs. Scheduled runs use a longer budget (see
   `.github/workflows/security.yml`).
 - A crash record is never deleted to make CI pass. Fix the defect, add a
-  regression test, and keep the record so CI replays it. If a target fails
-  closed by raising a documented error, the harness treats that as expected;
-  only unhandled exceptions are crashes.
+  regression test, and keep the record so CI replays it. Scope and MCP targets
+  fail closed by returning `None`/`ScopeResult`/JSON-RPC error objects and do
+  not raise documented error types; therefore any uncaught `Exception` in a
+  target is an unexpected crash and is recorded. `RecursionError` from parsed
+  JSON/MCP input is handled as interpreter resource-limit exhaustion, not a
+  crash. Tests cover both malformed inputs that return without a crash and an
+  unexpected `RuntimeError` that writes a crash record.
 
 ## 2. Severity policy and exception registry
 
@@ -75,7 +79,7 @@ In `controlplane`:
 | Package | Minimum | Why |
 |---|---|---|
 | `aegis-controlplane/internal/auth` | 80% | Password hashing, token hashing, RBAC, scopes and TOTP MFA are security-critical; observed local baseline is 87.7% (2026-12-30). |
-| `aegis-controlplane/internal/api` | 70% | REST, SSE ticket, GraphQL and RBAC handlers enforce tenant and role boundaries; observed local baseline is 74.9% (2026-12-30). |
+| `aegis-controlplane/internal/api` | 70% | REST, SSE ticket, GraphQL and RBAC handlers enforce tenant and role boundaries; observed local baseline is 75.1% (2026-12-30). |
 
 A missing package in the profile fails closed. Threshold changes require a
 justification update in the same pull request. PostgreSQL store SQL is exercised
@@ -91,6 +95,11 @@ package is not gated locally to avoid a misleading low threshold.
     verify, reject a wrong key and reject tampering.
   - `v1_state/` holds v1.0 finding and run documents without Wave 3 planner
     fields. They must load in current models and round-trip through the store.
+  - `wave3_proof_harness.json` is a pre-Wave-4 `proof.harness` payload without
+    `contract_version`. Wave 4 deliberately tightened `verify_harness_payload()`
+    to require `contract_version == "aegis-proof-v1"`; legacy payloads fail
+    closed with `PROOF_CONTRACT_VERSION_INVALID` and are not re-verified under
+    the new contract. The fixture test pins that behavior.
 - Do not edit an old fixture to make a new release pass. When a format changes,
   add a new fixture and keep verifying the previous one.
 - Generated fixtures contain no real target data, keys or secrets.
@@ -107,7 +116,7 @@ Verified locally on 2026-12-30:
 - `python3 scripts/scan_secrets.py` — 0 findings on the working tree.
 - `python3 scripts/check_exceptions.py` — registry valid (active entries: 2).
 - `python3 scripts/check_go_coverage.py --profile ...` — passes with the
-  thresholds above (observed local run: api 74.9%, auth 87.7%; threshold values
+  thresholds above (observed local run: api 75.1%, auth 87.7%; threshold values
   stay at 70% / 80%).
 - `go test ./...` including the new Go seed fuzz tests, `go vet ./...`,
   `go build ./...` and `go test -race -count=1 ./...` — all pass locally.

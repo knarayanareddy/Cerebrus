@@ -60,13 +60,29 @@ Round 2.
   Random secrets use `secrets.token_urlsafe`/`secrets.token_bytes`; no
   time-based fallback remains for ticket or challenge values.
 - **ASSUR4-8 (Low) — MFA confirm/enroll state update not atomic: fixed.**
-  Confirm/enroll updates are atomic for code replay (conditional update).
-- **ASSUR4-9 (Low) — fuzz error classification narrower than documented: fixed.**
-  Fuzz classification and docs agree.
+  Confirm uses the atomic conditional `AdvanceUserMFAStep` before `SetUserMFA`
+  (disable also uses the guard). Sequential replay after success is rejected with
+  409 `MFA_ALREADY_ENABLED`/`MFA_NOT_ENABLED` and leaves state unchanged; a
+  same-step race returns `MFA_CODE_REPLAYED`. Added Go test
+  `TestMFAConfirmAndDisableReplayIsRejected` covering confirm/disable replay, state
+  once, and the atomic step guard (wording updated in Round 2).
+- **ASSUR4-9 (Low) — fuzz error classification narrower than documented: fixed in
+  Round 2 by narrowing the policy to the implementation.** Scope/MCP fail closed by
+  return values, not documented exceptions, so any uncaught target `Exception` is a
+  crash; `RecursionError` is handled as interpreter resource exhaustion. Added
+  tests for malformed inputs returning without a crash and an unexpected
+  `RuntimeError` writing a crash record. The Round 1 wording claiming agreement was
+  premature.
 - **ASSUR4-10 (Low) — scale duplicate metric counted attempts: fixed.**
-  `duplicate_completions` counts duplicate completions, not extra attempts.
-- **ASSUR4-11 (Low) — pre-Wave-4 `proof.harness` compatibility missing: fixed.**
-  Compatibility fixtures/tests cover pre-Wave-4 proof.harness evidence.
+  `duplicate_completions` was renamed to `extra_attempts` (extra attempts, not
+  duplicate completions), with the reclaim duplicate-object check kept separate and
+  tests asserting the old field is absent.
+- **ASSUR4-11 (Low) — pre-Wave-4 `proof.harness` compatibility missing: fixed in
+  Round 2.** Added frozen `tests/fixtures_compat/wave3_proof_harness.json` (no
+  `contract_version`), a test asserting `PROOF_CONTRACT_VERSION_INVALID`, and
+  fail-closed tightening policy in `docs/SUPPLY_CHAIN.md` §4 and
+  `tests/fixtures_compat/README.md`. The Round 1 claim of existing compatibility
+  coverage was incorrect.
 - **ASSUR4-12 (Low) — stale docs after Wave 4: fixed.** README, ROADMAP,
   EXPERTS, THREAT_MODEL, PRODUCT_CHARTER, EVALUATION, UPSTREAM_MAPPING and
   RELEASE were updated for Wave 4 scope and caps.

@@ -56,6 +56,21 @@ class FuzzCorpusTests(unittest.TestCase):
         self.assertGreaterEqual(summary["seeds_run"], 100)
         self.assertLessEqual(summary["cases_run"], 120)
 
+    def test_malformed_inputs_fail_closed_without_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            crashes = Path(tmp) / "crashes"
+            for target in sorted(run_fuzz.TARGETS):
+                run_fuzz.TARGETS[target](b"\x00\xff{not-json")
+            summary = run_fuzz.run(
+                seconds=0.0,
+                max_cases=120,
+                crashes_dir=crashes,
+                replay_committed=False,
+            )
+            self.assertTrue(summary["ok"], summary)
+            self.assertEqual(summary["crashes"], [])
+            self.assertEqual(list(crashes.glob("crash-*.json")), [])
+
     def test_crash_record_is_saved_and_replayed(self) -> None:
         def explode(payload: bytes) -> None:
             raise RuntimeError(f"boom on {len(payload)} bytes")
