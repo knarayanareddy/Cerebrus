@@ -86,7 +86,7 @@ class DeployFilesTest(unittest.TestCase):
 class DockerTest(unittest.TestCase):
     def test_controlplane_dockerfile(self) -> None:
         text = _read(DEPLOY / "docker" / "controlplane.Dockerfile")
-        self.assertIn("golang:1.23", text)
+        self.assertIn("golang:1.27.5", text)
         self.assertIn("go build", text)
         self.assertIn("USER 10001:10001", text)
         self.assertIn("HEALTHCHECK", text)
@@ -98,7 +98,7 @@ class DockerTest(unittest.TestCase):
 
     def test_worker_dockerfile(self) -> None:
         text = _read(DEPLOY / "docker" / "worker.Dockerfile")
-        self.assertIn("python:3.12-slim", text)
+        self.assertIn("python:3.12-alpine", text)
         self.assertIn("USER 10001:10001", text)
         self.assertIn("psycopg", text)
         self.assertIn("aegis.worker", text)
@@ -115,7 +115,11 @@ class DockerTest(unittest.TestCase):
         self.assertIn("USER 101:101", text)
         self.assertIn("HEALTHCHECK", text)
         self.assertIn("npm run build", text)
-        self.assertNotRegex(text, r"(?m)^USER\s+(root|0)\b")
+        # The runtime image upgrades Alpine packages as a temporary build user,
+        # then drops to UID 101; the final USER instruction must stay non-root.
+        users = re.findall(r"(?m)^USER\s+(\S+)", text)
+        self.assertTrue(users, "expected at least one USER instruction")
+        self.assertEqual(users[-1], "101:101")
 
     def test_nginx_conf_disables_sse_buffering(self) -> None:
         text = _read(DEPLOY / "docker" / "console-nginx.conf")

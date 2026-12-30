@@ -67,9 +67,9 @@ Third-party libraries and images are listed in [THIRD_PARTY_NOTICES.md](../THIRD
   packages; versions pinned in `console/package-lock.json`.
 - **Test-only tools:** `pgserver` (PostgreSQL 16.2 + pgvector 0.6.2) and `PyYAML` in the
   local `.tools/venv` (git-ignored, not shipped).
-- **Container/observability references:** `pgvector/pgvector:pg16`, `python:3.12-slim`,
-  `node`, `golang`, optional `nginxinc/nginx-unprivileged`, OpenTelemetry Collector,
-  Prometheus, Grafana. No images are vendored.
+- **Container/observability references:** `pgvector/pgvector:pg16`, `python:3.12-alpine`,
+  `node`, `golang`, distroless control-plane runtime, optional `nginxinc/nginx-unprivileged`,
+  OpenTelemetry Collector, Prometheus, Grafana. No images are vendored.
 
 See [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) for licences and usage.
 

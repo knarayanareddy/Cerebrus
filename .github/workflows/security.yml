@@ -51,7 +51,7 @@ jobs:
           pip-audit -r security/audit-requirements.txt
       - name: Audit Go modules with govulncheck (pinned)
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           cd controlplane
           "$(go env GOPATH)/bin/govulncheck" ./...
 

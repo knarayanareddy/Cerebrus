@@ -71,7 +71,27 @@ func migrationFiles(path string) ([]string, error) {
 	return files, nil
 }
 
+func runHealthcheck() int {
+	url := strings.TrimSpace(os.Getenv("AEGIS_HEALTHCHECK_URL"))
+	if url == "" {
+		url = "http://127.0.0.1:8080/healthz"
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get(url)
+	if err != nil {
+		return 1
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 1
+	}
+	return 0
+}
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		os.Exit(runHealthcheck())
+	}
 	logger := log.New(os.Stderr, "", 0)
 	dsn := strings.TrimSpace(os.Getenv("AEGIS_DATABASE_URL"))
 	if dsn == "" {

@@ -4,17 +4,16 @@
 # Build context: repository root.
 #   docker build -f deploy/docker/worker.Dockerfile -t aegis-worker .
 
-FROM python:3.12-slim AS runtime
+FROM python:3.12-alpine AS runtime
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git \
-    && rm -rf /var/lib/apt/lists/* \
+RUN apk upgrade --no-cache \
+    && apk add --no-cache ca-certificates git \
     && pip install --no-cache-dir "psycopg[binary]>=3.2,<4" \
-    && groupadd --system --gid 10001 aegis \
-    && useradd --system --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin aegis
+    && addgroup -S -g 10001 aegis \
+    && adduser -S -D -H -u 10001 -G aegis -h /nonexistent -s /sbin/nologin aegis
 
 WORKDIR /app
 COPY aegis/ /app/aegis/
