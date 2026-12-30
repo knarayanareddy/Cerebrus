@@ -11,18 +11,17 @@ A frozen result is published only from a clean git tree. Each result JSON carrie
 `scanner_ruleset_version`); `publish_result.py` refuses dirty or mismatched
 provenance, and `--check` verifies the schema, summary counts and SHA-256.
 
-The clean-tree result for the Wave 4 commit is published under `v2.0.0-rc.1/`; its
-exact file name, source commit and SHA-256 are recorded below after publication
-(see `releases/benchmarks/v2.0.0-rc.1/`). No reference-project baseline or XBOW
-track was run.
+| Version | File | Source commit | SHA-256 | Notes |
+|---|---|---|---|---|
+| `v2.0.0-rc.1` | `v2.0.0-rc.1/local-lab-smoke-3872c3bb.json` | `3872c3bb44269e07f0006b99e4bfe01f73ad271d` (clean tree) | `56c2f35e66ffe252b8ece8715d7c5e25ac6c368a0874fd8903a41f12d3045cad` | Deterministic local lab smoke baseline (blind: 2 passed, 1 unsupported; hinted: 1 passed; 0 failed/incomplete/error). No reference-project baseline or XBOW track was run. |
 
 ## Verify
 
 ```bash
 python3 benchmarks/publish_result.py --check \
-  releases/benchmarks/v2.0.0-rc.1/local-lab-smoke-<commit>.json
+  releases/benchmarks/v2.0.0-rc.1/local-lab-smoke-3872c3bb.json
 # or directly:
-sha256sum -c releases/benchmarks/v2.0.0-rc.1/local-lab-smoke-<commit>.json.sha256
+sha256sum -c releases/benchmarks/v2.0.0-rc.1/local-lab-smoke-3872c3bb.json.sha256
 ```
 
 ## What this result is not
