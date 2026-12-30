@@ -403,9 +403,9 @@ Wave status:
   embeddings, real Chromium runs and CI runs are unverified here; the V2-09
   memory-on/off benchmark was not run. See `docs/reviews/v2-wave-3-loop-summary.md`
   for the final loop record and residual risks.
-- Wave 4 (V2-11, V2-12, V2-13, V2-14, V2-15): **round 2 fixes done; round 3
-  fresh-critic review pending; caps recorded; critic loop records in
-  `docs/reviews/v2-wave-4-*` and `v2-wave-4-loop-summary.md`.**
+- Wave 4 (V2-11, V2-12, V2-13, V2-14, V2-15): **closed at round 3; all three
+  fresh critics returned `NO FURTHER REQUIRED CHANGES`; caps recorded; critic
+  loop records in `docs/reviews/v2-wave-4-*` and `v2-wave-4-loop-summary.md`.**
   Contract: `docs/ARCHITECTURE_V4.md`. Delivered scope: per-class proof plugin
   contracts with preconditions/control/impact/cleanup/artifact hashes accepted via
   unchanged trusted `record_proof()` checks, AST-class static rules (`AEGIS-AST-*`),
