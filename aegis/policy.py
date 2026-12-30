@@ -36,7 +36,7 @@ from .scope import (
 FILE_TOOLS = frozenset({"source.list", "source.read", "code.scan"})
 REQUIRED_PATH_TOOLS = frozenset({"source.read", "code.scan"})
 # v1.0 active validation / proof tools.
-ACTIVE_URL_TOOLS = frozenset({"http.active_probe", "browser.session", "proof.lab_demo"})
+ACTIVE_URL_TOOLS = frozenset({"http.active_probe", "browser.session", "proof.lab_demo", "proof.harness"})
 ACTIVE_ASSET_TOOLS = frozenset({"terminal.session", "python.session"})
 HTTP_ALLOWED_METHODS = frozenset({"GET", "HEAD"})
 HOST_RATE_WINDOW_SECONDS = 60
@@ -385,9 +385,24 @@ def _evaluate(request: PolicyRequest) -> PolicyDecision:
                         result = matcher.check_url(url, method=method_value)
                         if not result.allowed and result.reason_code:
                             add_unique(deny_codes, result.reason_code)
-                    if tool_name == "proof.lab_demo" and parsed_target_url.host not in ("127.0.0.1", "::1", "localhost"):
+                    if tool_name in ("proof.lab_demo", "proof.harness") and parsed_target_url.host not in ("127.0.0.1", "::1", "localhost"):
                         add_unique(deny_codes, "LAB_ONLY_TARGET")
-            if tool_name in ("browser.session", "proof.lab_demo"):
+                    if tool_name == "proof.harness":
+                        control_url = params.get("control_url")
+                        if control_url is not None:
+                            if not isinstance(control_url, str) or not control_url:
+                                add_unique(deny_codes, "MALFORMED_TARGET")
+                            else:
+                                control_parsed = parse_url(control_url)
+                                if control_parsed is None:
+                                    add_unique(deny_codes, "MALFORMED_TARGET")
+                                elif control_parsed.host not in ("127.0.0.1", "::1", "localhost"):
+                                    add_unique(deny_codes, "LAB_ONLY_TARGET")
+                                elif matcher is not None:
+                                    control_result = matcher.check_url(control_url, method=method_value)
+                                    if not control_result.allowed and control_result.reason_code:
+                                        add_unique(deny_codes, control_result.reason_code)
+            if tool_name in ("browser.session", "proof.lab_demo", "proof.harness"):
                 asset = params.get("asset")
                 if asset is None or asset == "":
                     add_unique(deny_codes, "AMBIGUOUS_TARGET")

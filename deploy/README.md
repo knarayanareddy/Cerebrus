@@ -15,8 +15,8 @@ here was deployed or run in a cluster**. CI runs the checks that are
 smoke, after building `console/dist`), `scripts/kind_smoke.py` (kind deploy
 with `deploy/k8s/overlays/kind`), and the Playwright console suite under
 `tests/e2e/`. The control-plane image copies all of `migrations/` and the Go
-entry point applies each `*.sql` file in sorted order (`0001_init.sql`, then
-`0002_job_fence.sql`). See `docs/RELEASE.md` for the release, upgrade,
+entry point applies each `*.sql` file in sorted order (`0001_init.sql`,
+`0002_job_fence.sql`, `0003_planner.sql`). See `docs/RELEASE.md` for the release, upgrade,
 rollback and backup/restore procedures and the recorded V2-06 cap.
 
 ## Components
@@ -27,10 +27,23 @@ rollback and backup/restore procedures and the recorded V2-06 cap.
 | Worker | `deploy/docker/worker.Dockerfile` | Python 3.12, claims jobs from PostgreSQL, holds the operator signing key at `/run/secrets/operator.key`. |
 | PostgreSQL | `pgvector/pgvector:pg16` | Shared state, append-only events/decisions, transactional outbox, job queue, pgvector memory. |
 | Console (optional standalone) | `deploy/docker/console.Dockerfile` | Non-root nginx proxy. The control plane can serve the same `console/dist` directly. |
+| Recording proxy (draft, Wave 3) | `deploy/docker/proxy/Dockerfile` | Loopback-only recording forward proxy (refuses `CONNECT`), enforces egress per request/redirect and writes redacted receipts. Requires `AEGIS_PROXY_SCOPE_INCLUDE`, `AEGIS_STORE_PATH`, `AEGIS_EVIDENCE_DIR`, `AEGIS_TENANT_ID`, `AEGIS_ENGAGEMENT_ID`. **Not built or run here.** |
+| Browser driver (draft, Wave 3) | `deploy/docker/browser/Dockerfile` | Pinned Playwright/Chromium driver container implementing `BROWSER_DRIVER`; live view disabled by default. **Not built or run here.** |
 
 The worker image installs `psycopg[binary]` for the PostgreSQL store. The Python
 core itself stays standard-library only; `psycopg` is an optional adapter
 dependency used at runtime by the worker.
+
+## Wave 3 draft images
+
+Both build from the repository root (they copy `aegis/` and the entrypoint from the repo tree). They were **not built or run here** (no Docker daemon); CI or a real host must build and smoke-test them:
+
+```bash
+docker build -f deploy/docker/proxy/Dockerfile -t aegis-proxy:local .
+docker build -f deploy/docker/browser/Dockerfile -t aegis-browser:local .
+```
+
+The proxy entrypoint fails closed (exit 2) when its scope or persistence environment variables are missing. The browser image installs a pinned Playwright/Chromium at build time (network required) and its driver refuses cross-origin redirects; matrix/Compose wiring for these draft images is not included yet.
 
 ## Local evaluation with Compose
 

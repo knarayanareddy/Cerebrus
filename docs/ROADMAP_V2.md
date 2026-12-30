@@ -213,13 +213,14 @@ binding: no "enterprise-grade", "autonomous exploitation", or "tamper-proof" wor
   - Cross-engagement recall is opt-in, tenant-filtered, and tested against leakage and
     injection.
   - A benchmark shows memory-on versus memory-off outcomes; if it shows no benefit,
-    the feature stays optional.
+    the feature stays optional. **Wave 3 cap:** this benchmark was not run in this
+    wave; memory stays an optional adapter and no benefit is claimed.
 
 #### V2-10 — Default recording proxy, browser runtime, persistent sessions, and real tools
 - Sources: B `F-03`, `R-10`; A pillars 2 and 3; A gaps "tools/proxy" and "R3 lab".
 - Work: Ship a recording MITM egress proxy sidecar that enforces `EgressGuard` per
   request and writes redacted request/response receipts to `EvidenceStore`. Ship a
-  hardened Playwright/Chromium driver container implementing `BROWSER_DRIVER` with
+  Playwright/Chromium driver container implementing `BROWSER_DRIVER` with
   optional live view and operator take-over. Upgrade `SessionManager` terminal and
   Python sessions to persistent PTY/tmux sessions in isolated containers. Wrap Nuclei,
   sqlmap, Semgrep, and nmap in versioned manifest tools with strict argv schemas. Add
@@ -227,6 +228,14 @@ binding: no "enterprise-grade", "autonomous exploitation", or "tamper-proof" wor
   `proof.lab_demo` into capability-scoped reversible harnesses (OOB canary, auth-diff
   /IDOR oracle, canary SQL/XSS probes) gated by strong R3 approvals and two-actor
   `FindingService.record_proof()`.
+  **Delivered in Wave 3 as:** a recording forward proxy (refuses `CONNECT`, not a
+  MITM/TLS interception proxy), a draft unverified browser driver container manifest
+  with live view disabled by default (origin-checked; container runtime must supply
+  isolation), persisted session chunks/redacted URLs (no PTY/tmux containers or
+  operator take-over), pinned manifest tools with runtime version checks, JSON
+  OpenAPI/Swagger/Postman intake, and reversible harnesses (auth-diff/IDOR, canary
+  SQL/XSS, and an in-band `reflected_canary` instead of OOB) wired to
+  `record_proof()`. The undelivered parts are explicit Wave 3/4 caps, not claims.
 - Files: `aegis/egress.py`, `aegis/sessions.py`, `aegis/tools.py`,
   `aegis/tools_active.py`, `aegis/proof.py`, `aegis/policy.py`, `deploy/docker/**`,
   tests, new tool manifests.
@@ -371,8 +380,29 @@ Wave status:
   GitHub Actions runs and upgrade/rollback/backup/restore drills were **not run** in
   this VM. V2-06 is therefore **not fully done** until CI and a real host run those
   checks; see `docs/RELEASE.md` for the recorded cap and residual risks.
-- Wave 3 (V2-07, V2-08, V2-09, V2-10): not started. Needs ADR for model changes and
-  new runtime images.
+- Wave 3 (V2-07, V2-08, V2-09, V2-10): **closed at round 3** — all three critics
+  returned `NO FURTHER REQUIRED CHANGES` (ADR-0014 accepted for additive
+  `aegis/models.py` changes; contract `docs/ARCHITECTURE_V2.md`; migration
+  `0003_planner.sql`). Records: `docs/reviews/v2-wave-3-*` and
+  `v2-wave-3-loop-summary.md`. Delivered scope: durable goals/facts/frontier with
+  atomic cross-process claims, leases, fence tokens and idempotent execution
+  records (V2-07); optional autonomous engine with deterministic default and
+  unchanged default manifest shape, advisory Mentor/Reflector hook, constraint-gated
+  `PatchSpecialist` wiring (V2-08); versioned embeddings with fail-closed mixed
+  versions, explicit reindex/invalidation, opt-in cross-engagement recall, advisory
+  `ChainAST` summarization, anchors and worker trace search (V2-09); loopback-only
+  recording forward proxy (refuses `CONNECT`, egress on requests/redirects, pinned
+  IPs, redacted receipts), draft browser driver container manifest (unbuilt here),
+  persisted session chunks/redacted URLs, pinned manifest tools with runtime version
+  checks, JSON OpenAPI/Swagger/Postman intake, and reversible proof harnesses
+  (auth-diff/IDOR, canary SQL/XSS; the canary probe is in-band `reflected_canary`,
+  not OOB) wired to `record_proof()` (V2-10). **Wave 3 caps:** not a MITM/TLS
+  interception proxy; no persistent PTY/tmux containers or operator browser
+  take-over; Docker images, PostgreSQL/pgvector execution of migration 0003 and
+  `PgVectorMemoryStore` parity, real external tool binaries, live OpenAI/Ollama
+  embeddings, real Chromium runs and CI runs are unverified here; the V2-09
+  memory-on/off benchmark was not run. See `docs/reviews/v2-wave-3-loop-summary.md`
+  for the final loop record and residual risks.
 - Wave 4 (V2-11, V2-12, V2-13, V2-14, V2-15): not started.
 
 This roadmap is the plan, not evidence of parity. Until Waves 2-4 pass, Cerebrus is

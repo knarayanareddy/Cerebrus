@@ -469,6 +469,70 @@ class RemediationWorker:
     def _now(self) -> str:
         return self.now_fn() if self.now_fn else utc_now()
 
+    def _review_specialist_proposal(
+        self, finding: Any, original_text: str, rel_path: str, remediation_id: str,
+    ) -> dict:
+        """Ask PatchSpecialist for an advisory diff and check it against PatchConstraints.
+
+        The proposal is never applied: deterministic fixers stay authoritative.  Any
+        constraint failure records a rejection and the advisory diff is not kept.
+        """
+        result: dict = {"status": "REJECTED", "reasons": [], "applied": False}
+        try:
+            from aegis.specialists import PatchSpecialist, SpecialistError
+
+            specialist = PatchSpecialist(self.gateway)
+            proposal = specialist.propose(finding, original_text[:8000])
+        except SpecialistError as exc:
+            result["reasons"] = [exc.code]
+            return result
+        except Exception as exc:
+            result["reasons"] = [f"SPECIALIST_FAILED:{type(exc).__name__}"]
+            return result
+        diff = str(proposal.get("diff") or "")
+        root_cause = str(proposal.get("root_cause") or "")
+        reasons: list[str] = []
+        files: list[str] = []
+        added_lines: list[str] = []
+        removed = 0
+        for line in diff.splitlines():
+            if line.startswith("--- ") or line.startswith("+++ "):
+                name = line[4:].strip()
+                if name.startswith("a/") or name.startswith("b/"):
+                    name = name[2:]
+                if name and name not in files and name != "/dev/null":
+                    files.append(name)
+            elif line.startswith("+") and not line.startswith("+++"):
+                added_lines.append(line[1:])
+            elif line.startswith("-") and not line.startswith("---"):
+                removed += 1
+        if not diff.strip():
+            reasons.append("EMPTY_DIFF")
+        if files and any(name != rel_path for name in files):
+            reasons.append("SPECIALIST_TOO_MANY_FILES")
+        if len(added_lines) > self.constraints.max_new_lines:
+            reasons.append("TOO_MANY_NEW_LINES")
+        if len(added_lines) + removed > self.constraints.max_changed_lines:
+            reasons.append("TOO_MANY_CHANGED_LINES")
+        dep = _added_line_violations(rel_path, added_lines, self.constraints.allow_new_dependencies)
+        if dep:
+            reasons.extend(dep)
+        if reasons:
+            result["reasons"] = sorted(set(reasons))
+            result["root_cause"] = root_cause[:200]
+            return result
+        result["status"] = "ACCEPTED_ADVISORY"
+        result["changed_lines"] = len(added_lines) + removed
+        result["files"] = files
+        result["root_cause"] = root_cause[:500]
+        self._event(
+            finding,
+            "remediation.created",
+            "system",
+            {"remediation_id": remediation_id, "patch_specialist": "ACCEPTED_ADVISORY"},
+        )
+        return result
+
     def _sandbox(self, argv: list[str], cwd: Path, env: dict | None = None, timeout_seconds: int = 60) -> Any:
         runner = self._sandbox_runner
         if runner is None:
@@ -741,6 +805,12 @@ class RemediationWorker:
         line_index = int(hit.get("line", 0) or 0) - 1
         if line_index < 0 or line_index >= len(lines):
             return self._reject(record, finding, "FINDING_NOT_REPRODUCIBLE", actor=actor)
+        if self.gateway is not None:
+            record["patch_specialist"] = self._review_specialist_proposal(
+                finding, original_text, rel_path, remediation_id,
+            )
+            self._save(record)
+
         fix = _apply_fixer(rule_id, lines[line_index], sink, original_text, rel_path)
         if fix is None:
             return self._reject(record, finding, "UNSUPPORTED_RULE", actor=actor)

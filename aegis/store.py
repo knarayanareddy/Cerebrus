@@ -43,6 +43,10 @@ class Store:
                 pass
         self._conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
+        try:
+            self._conn.execute("PRAGMA busy_timeout=10000")
+        except sqlite3.DatabaseError:
+            pass
         if self.path != ":memory:":
             try:
                 self._conn.execute("PRAGMA journal_mode=WAL")
@@ -154,6 +158,58 @@ class Store:
                 "DELETE FROM documents WHERE collection = ? AND obj_id = ?",
                 (collection, obj_id),
             )
+
+    def atomic_change(
+        self,
+        collection: str,
+        choose: Callable[[list[dict]], tuple[str, dict, str, str] | None],
+    ) -> dict | None:
+        """Atomically read a collection, choose one document, and persist it.
+
+        Runs under ``BEGIN IMMEDIATE`` so concurrent threads and processes sharing
+        the SQLite file serialize their read-modify-write.  ``choose`` receives all
+        documents in the collection (insertion order) and must return
+        ``(obj_id, data, tenant_id, engagement_id)`` or ``None`` for no change.
+        """
+        if not isinstance(collection, str) or not collection:
+            raise ValueError("COLLECTION_REQUIRED")
+        if collection in _APPEND_ONLY_COLLECTIONS:
+            raise ValueError("DECISIONS_APPEND_ONLY")
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._conn.execute(
+                    "SELECT json FROM documents WHERE collection = ? ORDER BY rowid",
+                    (collection,),
+                ).fetchall()
+                docs = [json.loads(row["json"]) for row in rows]
+                change = choose(docs)
+                if change is None:
+                    self._conn.execute("ROLLBACK")
+                    return None
+                obj_id, data, tenant_id, engagement_id = change
+                if not isinstance(obj_id, str) or not obj_id:
+                    raise ValueError("OBJ_ID_REQUIRED")
+                if not isinstance(data, dict):
+                    raise TypeError("data must be a dict")
+                payload = json.dumps(data, ensure_ascii=False, default=str)
+                self._conn.execute(
+                    "INSERT INTO documents (collection, obj_id, tenant_id, engagement_id, json, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(collection, obj_id) DO UPDATE SET "
+                    "tenant_id = excluded.tenant_id, engagement_id = excluded.engagement_id, "
+                    "json = excluded.json, updated_at = excluded.updated_at",
+                    (collection, obj_id, tenant_id, engagement_id, payload, utc_now()),
+                )
+                self._conn.execute("COMMIT")
+                return data
+            except Exception:
+                try:
+                    if self._conn.in_transaction:
+                        self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
 
     def list(
         self,

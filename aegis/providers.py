@@ -364,11 +364,219 @@ class StaticProvider:
         return self.reply
 
 
+MAX_EMBEDDING_DIMENSIONS = 4096
+
+
+def _validate_embedding_vector(vector: Any, *, provider_name: str) -> list[float]:
+    if not isinstance(vector, (list, tuple)) or not vector:
+        raise ProviderError("PROVIDER_BAD_RESPONSE", f"provider {provider_name} returned no embedding vector")
+    if len(vector) > MAX_EMBEDDING_DIMENSIONS:
+        raise ProviderError("PROVIDER_BAD_RESPONSE", f"provider {provider_name} returned too many dimensions")
+    out: list[float] = []
+    for value in vector:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ProviderError("PROVIDER_BAD_RESPONSE", f"provider {provider_name} returned non-numeric embedding")
+        number = float(value)
+        if number != number or number in (float("inf"), float("-inf")):
+            raise ProviderError("PROVIDER_BAD_RESPONSE", f"provider {provider_name} returned non-finite embedding")
+        out.append(number)
+    return out
+
+
+class HashedEmbeddingProvider:
+    """Deterministic offline hashed bag-of-words embedding (64 dimensions by default)."""
+
+    name = "hashed"
+    external: bool = False
+
+    def __init__(self, *, dimensions: int = 64, model: str = "hashed-bag-of-words-v1") -> None:
+        if isinstance(dimensions, bool) or not isinstance(dimensions, int) or not (1 <= dimensions <= MAX_EMBEDDING_DIMENSIONS):
+            raise ProviderError("INVALID_DIMENSIONS", "dimensions must be in 1..4096")
+        if not isinstance(model, str) or not model.strip():
+            raise ProviderError("MODEL_REQUIRED", "model must be a non-empty string")
+        self.dimensions = dimensions
+        self.model = model.strip()
+
+    def embedding_version(self, dimensions: int | None = None) -> str:
+        dims = dimensions or self.dimensions
+        return f"hashed:{self.model}:{dims}"
+
+    def embed(self, text: str) -> list[float]:
+        if not isinstance(text, str):
+            raise ProviderError("INVALID_INPUT", "embedding input must be text")
+        from aegis.memory import embed_text
+
+        return embed_text(text, dimensions=self.dimensions)
+
+
+class OpenAIEmbeddingProvider:
+    """OpenAI-compatible ``/embeddings`` provider (external classification)."""
+
+    external: bool = True
+
+    def __init__(
+        self,
+        name: str = "openai-embeddings",
+        *,
+        model: str = "text-embedding-3-small",
+        api_key: str | None = None,
+        api_key_env: str = "OPENAI_API_KEY",
+        base_url: str = "https://api.openai.com/v1",
+        timeout: float = 30.0,
+        opener: Opener | None = None,
+        dimensions: int | None = None,
+    ) -> None:
+        self.name = str(name)
+        if not isinstance(model, str) or not model.strip():
+            raise ProviderError("MODEL_REQUIRED", "model must be a non-empty string")
+        self.model = model.strip()
+        self._api_key = api_key
+        self._api_key_env = api_key_env
+        self.base_url = _validate_base_url(base_url)
+        self.timeout = _validate_timeout(timeout)
+        self._opener = opener
+        if dimensions is not None and (isinstance(dimensions, bool) or not isinstance(dimensions, int)
+                                       or not (1 <= dimensions <= MAX_EMBEDDING_DIMENSIONS)):
+            raise ProviderError("INVALID_DIMENSIONS", "dimensions must be in 1..4096")
+        self.dimensions = dimensions
+        self._last_dimensions: int | None = dimensions
+
+    def __repr__(self) -> str:
+        return f"OpenAIEmbeddingProvider(name={self.name!r}, model={self.model!r}, base_url={self.base_url!r})"
+
+    def _key(self) -> str | None:
+        key = self._api_key
+        if key is None:
+            key = os.environ.get(self._api_key_env) or None
+        return key
+
+    def embedding_version(self, dimensions: int | None = None) -> str:
+        dims = dimensions or self._last_dimensions or self.dimensions
+        return f"openai:{self.model}:{dims}" if dims else f"openai:{self.model}"
+
+    def embed(self, text: str) -> list[float]:
+        if not isinstance(text, str):
+            raise ProviderError("INVALID_INPUT", "embedding input must be text")
+        key = self._key()
+        if not key:
+            raise ProviderError("API_KEY_MISSING", f"no API key configured for provider {self.name}")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {key}",
+        }
+        body = _post_json(
+            f"{self.base_url}/embeddings",
+            {"model": self.model, "input": text},
+            headers,
+            timeout=self.timeout,
+            opener=self._opener,
+            provider_name=self.name,
+        )
+        try:
+            vector = body["data"][0]["embedding"]
+        except (KeyError, IndexError, TypeError):
+            raise ProviderError("PROVIDER_BAD_RESPONSE", f"provider {self.name} response missing embedding") from None
+        out = _validate_embedding_vector(vector, provider_name=self.name)
+        self._last_dimensions = len(out)
+        return out
+
+
+class OllamaEmbeddingProvider:
+    """Local Ollama ``/api/embeddings`` provider (local classification)."""
+
+    external: bool = False
+
+    def __init__(
+        self,
+        name: str = "ollama-embeddings",
+        *,
+        model: str = "nomic-embed-text",
+        base_url: str | None = None,
+        timeout: float = 30.0,
+        opener: Opener | None = None,
+        dimensions: int | None = None,
+    ) -> None:
+        self.name = str(name)
+        if not isinstance(model, str) or not model.strip():
+            raise ProviderError("MODEL_REQUIRED", "model must be a non-empty string")
+        self.model = model.strip()
+        raw_base = base_url if base_url is not None else (os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434")
+        if "://" not in raw_base:
+            raw_base = "http://" + raw_base
+        self.base_url = _validate_base_url(raw_base)
+        self.timeout = _validate_timeout(timeout)
+        self._opener = opener
+        if dimensions is not None and (isinstance(dimensions, bool) or not isinstance(dimensions, int)
+                                       or not (1 <= dimensions <= MAX_EMBEDDING_DIMENSIONS)):
+            raise ProviderError("INVALID_DIMENSIONS", "dimensions must be in 1..4096")
+        self.dimensions = dimensions
+        self._last_dimensions: int | None = dimensions
+
+    def __repr__(self) -> str:
+        return f"OllamaEmbeddingProvider(name={self.name!r}, model={self.model!r}, base_url={self.base_url!r})"
+
+    def embedding_version(self, dimensions: int | None = None) -> str:
+        dims = dimensions or self._last_dimensions or self.dimensions
+        return f"ollama:{self.model}:{dims}" if dims else f"ollama:{self.model}"
+
+    def embed(self, text: str) -> list[float]:
+        if not isinstance(text, str):
+            raise ProviderError("INVALID_INPUT", "embedding input must be text")
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        body = _post_json(
+            f"{self.base_url}/api/embeddings",
+            {"model": self.model, "prompt": text},
+            headers,
+            timeout=self.timeout,
+            opener=self._opener,
+            provider_name=self.name,
+        )
+        vector = body.get("embedding")
+        if vector is None:
+            raise ProviderError("PROVIDER_BAD_RESPONSE", f"provider {self.name} response missing embedding")
+        out = _validate_embedding_vector(vector, provider_name=self.name)
+        self._last_dimensions = len(out)
+        return out
+
+
+def embedding_provider_from_env(env: dict[str, str] | None = None):
+    """Build an embedding provider from environment variables, or None.
+
+    Recognized: ``OLLAMA_EMBED_MODEL`` (with optional ``OLLAMA_HOST``) and
+    ``OPENAI_EMBED_MODEL`` (with ``OPENAI_API_KEY`` and optional
+    ``OPENAI_EMBED_BASE_URL``).  Construction performs no network calls.
+    """
+    source = dict(os.environ if env is None else env)
+    ollama_model = str(source.get("OLLAMA_EMBED_MODEL", "")).strip()
+    if ollama_model:
+        try:
+            return OllamaEmbeddingProvider(model=ollama_model, base_url=source.get("OLLAMA_HOST") or None)
+        except Exception:
+            pass
+    openai_model = str(source.get("OPENAI_EMBED_MODEL", "")).strip()
+    openai_key = source.get("OPENAI_API_KEY")
+    if openai_model and openai_key:
+        try:
+            return OpenAIEmbeddingProvider(
+                model=openai_model, api_key=openai_key,
+                base_url=source.get("OPENAI_EMBED_BASE_URL") or "https://api.openai.com/v1",
+            )
+        except Exception:
+            pass
+    return None
+
+
 __all__ = [
     "AnthropicProvider",
+    "HashedEmbeddingProvider",
+    "MAX_EMBEDDING_DIMENSIONS",
     "MAX_RESPONSE_BYTES",
+    "OllamaEmbeddingProvider",
     "OllamaProvider",
     "OpenAICompatibleProvider",
+    "OpenAIEmbeddingProvider",
     "ProviderError",
     "StaticProvider",
+    "embedding_provider_from_env",
 ]

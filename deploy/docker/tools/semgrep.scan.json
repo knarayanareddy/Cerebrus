@@ -1,0 +1,42 @@
+{
+  "binary": "semgrep",
+  "description": "Run pinned Semgrep over a registered source asset with a fixed config (strict argv).",
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "asset": {
+        "type": "string"
+      },
+      "config": {
+        "enum": [
+          "p/security-audit",
+          "p/owasp-top-ten"
+        ],
+        "type": "string"
+      },
+      "path": {
+        "type": "string"
+      },
+      "timeout_seconds": {
+        "maximum": 180,
+        "minimum": 5,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "asset",
+      "path"
+    ],
+    "type": "object"
+  },
+  "name": "semgrep.scan",
+  "network": "none",
+  "notes": "Strict argv wrapper; binary must be present and its version is verified against pinned_version at runtime (TOOL_VERSION_MISMATCH otherwise); no shell execution.",
+  "permissions": [
+    "fs.read"
+  ],
+  "pinned_version": "1.95.0",
+  "risk_tier": "R1",
+  "schema_version": "1.0",
+  "version_flag": "--version"
+}

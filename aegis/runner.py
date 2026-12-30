@@ -473,6 +473,15 @@ def _collect_actions(bucket: dict[str, dict], entries: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _run_parameters(source_asset: str, canonical_target: str, fail_on: str, engine: str) -> dict:
+    # Default deterministic runs keep the v1 manifest shape; only a non-default
+    # engine adds its name to the parameters.
+    params = {"source_asset": source_asset, "target_url": canonical_target, "fail_on": fail_on}
+    if engine != "deterministic":
+        params["engine"] = engine
+    return params
+
+
 def _carried_over_entry(finding: Any) -> dict:
     return {
         "finding_id": finding.finding_id,
@@ -744,6 +753,7 @@ def run_scan(
     control_file: str | Path | None = None,
     evidence_root: str | Path | None = None,
     lease_check: Any | None = None,
+    engine: str = "deterministic",
 ) -> RunResult:
     """Run one authorized single-agent scan.  See module docstring for exit codes."""
     lease_lost = False
@@ -768,6 +778,12 @@ def run_scan(
             run_id=run_id or "", engagement_id=roe.engagement_id,
             status="invalid", exit_code=EXIT_INVALID,
             error="INVALID_FAIL_ON: use critical, high, medium, low, or info",
+        )
+    if engine not in ("deterministic", "autonomous"):
+        return RunResult(
+            run_id=run_id or "", engagement_id=roe.engagement_id,
+            status="invalid", exit_code=EXIT_INVALID,
+            error="INVALID_ENGINE: use deterministic or autonomous",
         )
     if baseline is not None:
         try:
@@ -907,7 +923,7 @@ def run_scan(
             "started_at": started_at,
             "finished_at": utc_now(),
             "versions": {"aegis": __version__, "python": platform.python_version()},
-            "parameters": {"source_asset": source_asset, "target_url": canonical_target, "fail_on": fail_on},
+            "parameters": _run_parameters(source_asset, canonical_target, fail_on, engine),
             "tools": [{"name": m.name, "version": m.version, "risk_tier": m.risk_tier} for m in registry.manifests()],
             "budgets": {},
             "counts": count_findings([]),
@@ -1158,7 +1174,7 @@ def run_scan(
                 if digest_reason not in incomplete_reasons:
                     incomplete_reasons.append(digest_reason)
         tools_info = [{"name": m.name, "version": m.version, "risk_tier": m.risk_tier} for m in registry.manifests()]
-        parameters = {"source_asset": source_asset, "target_url": canonical_target, "fail_on": fail_on}
+        parameters = _run_parameters(source_asset, canonical_target, fail_on, engine)
 
         def _finalize(status: str, exit_code: int, *, report_done: bool = False) -> RunResult:
             _leased()
@@ -1240,78 +1256,141 @@ def run_scan(
             return _finalize(RunStatus.PAUSED.value, EXIT_PAUSED)
 
         # ---- agent objectives ----------------------------------------------
-        for role in AGENT_ROLES:
-            _leased()
-            doc = by_role.get(role)
-            if doc is None or doc.get("status") in (ObjectiveStatus.DONE.value, ObjectiveStatus.SKIPPED.value):
-                continue
-            state = control.check() if control is not None else "run"
-            if state == "cancel":
-                incomplete_reasons.append("run cancelled by operator")
-                return _finalize(RunStatus.CANCELLED.value, EXIT_CANCELLED)
-            if state == "pause":
-                return _finalize(RunStatus.PAUSED.value, EXIT_PAUSED)
+        if engine == "autonomous":
+            from aegis.planner import AutonomousEngine, PlannerError
 
-            limit_decision = supervisor.check_limits()
-            if not limit_decision.terminate:
-                limit_decision = supervisor.check_stall()
-            if limit_decision.terminate:
-                reason = limit_decision.reason or "SUPERVISOR_TERMINATED"
+            def _autonomous_start(intent: dict) -> None:
+                doc = by_role.get(str(intent.get("kind")))
+                if doc is not None and doc.get("status") == ObjectiveStatus.PENDING.value:
+                    try:
+                        _move_objective(store, doc, ObjectiveStatus.IN_PROGRESS.value,
+                                        tenant_id=tenant, engagement_id=roe.engagement_id)
+                    except ValueError:
+                        pass
+
+            def _autonomous_done(intent: dict, ok: bool, reason: str) -> None:
+                doc = by_role.get(str(intent.get("kind")))
+                if doc is None:
+                    return
+                to_status = ObjectiveStatus.DONE.value if ok else ObjectiveStatus.BLOCKED.value
                 try:
-                    _move_objective(store, doc, ObjectiveStatus.BLOCKED.value, tenant_id=tenant,
-                                    engagement_id=roe.engagement_id, note=reason)
+                    if doc.get("status") == ObjectiveStatus.PENDING.value:
+                        _move_objective(store, doc, ObjectiveStatus.IN_PROGRESS.value,
+                                        tenant_id=tenant, engagement_id=roe.engagement_id)
+                    if doc.get("status") == ObjectiveStatus.IN_PROGRESS.value:
+                        _move_objective(store, doc, to_status, tenant_id=tenant,
+                                        engagement_id=roe.engagement_id, note=reason)
                 except ValueError:
                     pass
-                incomplete_reasons.append(f"objective {role} blocked: {reason}")
-                _event(store, engagement_id=roe.engagement_id, tenant_id=tenant, type_="supervisor.intervention",
-                       payload={"reason": reason, "agent": f"agent:{role}", "objective_id": doc["objective_id"]},
-                       objective_id=doc["objective_id"])
-                continue
 
+            engine_result = None
             try:
-                _move_objective(store, doc, ObjectiveStatus.IN_PROGRESS.value, tenant_id=tenant,
-                                engagement_id=roe.engagement_id)
-            except ValueError:
-                continue
+                planner = AutonomousEngine(
+                    store=store,
+                    broker=broker,
+                    findings=findings_service,
+                    coverage=ledger,
+                    evidence_store=evidence_store,
+                    supervisor=supervisor,
+                    roe=roe,
+                    run_id=chosen_run_id,
+                    tenant_id=tenant,
+                    engagement_id=roe.engagement_id,
+                    handlers={role: _agent_for(role) for role in AGENT_ROLES},
+                    source_asset=source_asset,
+                    target_url=canonical_target,
+                    objective_for=lambda spec: (by_role.get(str(spec.get("kind"))) or {}).get("objective_id", ""),
+                    on_intent_start=_autonomous_start,
+                    on_intent_done=_autonomous_done,
+                    lease_check=_leased,
+                )
+                engine_result = planner.run()
+            except PlannerError as exc:
+                incomplete_reasons.append(f"planner error: {exc.code}")
+            except Exception as exc:
+                if lease_lost:
+                    raise
+                incomplete_reasons.append(f"planner failed: {type(exc).__name__}")
+            if engine_result is not None:
+                for reason in engine_result.get("incomplete_reasons") or []:
+                    if reason not in incomplete_reasons:
+                        incomplete_reasons.append(reason)
+                if not engine_result.get("completed"):
+                    if "autonomous goal did not complete with evidence" not in incomplete_reasons:
+                        incomplete_reasons.append("autonomous goal did not complete with evidence")
+        else:
+            for role in AGENT_ROLES:
+                _leased()
+                doc = by_role.get(role)
+                if doc is None or doc.get("status") in (ObjectiveStatus.DONE.value, ObjectiveStatus.SKIPPED.value):
+                    continue
+                state = control.check() if control is not None else "run"
+                if state == "cancel":
+                    incomplete_reasons.append("run cancelled by operator")
+                    return _finalize(RunStatus.CANCELLED.value, EXIT_CANCELLED)
+                if state == "pause":
+                    return _finalize(RunStatus.PAUSED.value, EXIT_PAUSED)
 
-            objective_id = doc["objective_id"]
-            ctx = AgentContext(
-                broker=broker,
-                findings=findings_service,
-                coverage=ledger,
-                store=store,
-                evidence_store=evidence_store,
-                supervisor=supervisor,
-                engagement_id=roe.engagement_id,
-                tenant_id=tenant,
-                objective_id=objective_id,
-                intent_id=new_id("int"),
-                run_id=chosen_run_id,
-                actor=f"agent:{role}",
-                source_asset=source_asset,
-                target_url=canonical_target,
-                environment_digest=environment_digest,
-                lease_check=_leased,
-            )
-            agent = _agent_for(role)
-            with _tel_span("agent.run", agent=role, run_id=chosen_run_id, engagement_id=roe.engagement_id):
-                result = agent.run(ctx)
-            _collect_actions(denied_actions, result.get("denied"))
-            _collect_actions(pending_approvals, result.get("pending"))
-            if result.get("terminated"):
-                reason = str(result.get("termination_reason") or "SUPERVISOR_TERMINATED")
+                limit_decision = supervisor.check_limits()
+                if not limit_decision.terminate:
+                    limit_decision = supervisor.check_stall()
+                if limit_decision.terminate:
+                    reason = limit_decision.reason or "SUPERVISOR_TERMINATED"
+                    try:
+                        _move_objective(store, doc, ObjectiveStatus.BLOCKED.value, tenant_id=tenant,
+                                        engagement_id=roe.engagement_id, note=reason)
+                    except ValueError:
+                        pass
+                    incomplete_reasons.append(f"objective {role} blocked: {reason}")
+                    _event(store, engagement_id=roe.engagement_id, tenant_id=tenant, type_="supervisor.intervention",
+                           payload={"reason": reason, "agent": f"agent:{role}", "objective_id": doc["objective_id"]},
+                           objective_id=doc["objective_id"])
+                    continue
+
                 try:
-                    _move_objective(store, doc, ObjectiveStatus.BLOCKED.value, tenant_id=tenant,
-                                    engagement_id=roe.engagement_id, note=reason)
-                except ValueError:
-                    pass
-                incomplete_reasons.append(f"objective {role} blocked: {reason}")
-            else:
-                try:
-                    _move_objective(store, doc, ObjectiveStatus.DONE.value, tenant_id=tenant,
+                    _move_objective(store, doc, ObjectiveStatus.IN_PROGRESS.value, tenant_id=tenant,
                                     engagement_id=roe.engagement_id)
                 except ValueError:
-                    pass
+                    continue
+
+                objective_id = doc["objective_id"]
+                ctx = AgentContext(
+                    broker=broker,
+                    findings=findings_service,
+                    coverage=ledger,
+                    store=store,
+                    evidence_store=evidence_store,
+                    supervisor=supervisor,
+                    engagement_id=roe.engagement_id,
+                    tenant_id=tenant,
+                    objective_id=objective_id,
+                    intent_id=new_id("int"),
+                    run_id=chosen_run_id,
+                    actor=f"agent:{role}",
+                    source_asset=source_asset,
+                    target_url=canonical_target,
+                    environment_digest=environment_digest,
+                    lease_check=_leased,
+                )
+                agent = _agent_for(role)
+                with _tel_span("agent.run", agent=role, run_id=chosen_run_id, engagement_id=roe.engagement_id):
+                    result = agent.run(ctx)
+                _collect_actions(denied_actions, result.get("denied"))
+                _collect_actions(pending_approvals, result.get("pending"))
+                if result.get("terminated"):
+                    reason = str(result.get("termination_reason") or "SUPERVISOR_TERMINATED")
+                    try:
+                        _move_objective(store, doc, ObjectiveStatus.BLOCKED.value, tenant_id=tenant,
+                                        engagement_id=roe.engagement_id, note=reason)
+                    except ValueError:
+                        pass
+                    incomplete_reasons.append(f"objective {role} blocked: {reason}")
+                else:
+                    try:
+                        _move_objective(store, doc, ObjectiveStatus.DONE.value, tenant_id=tenant,
+                                        engagement_id=roe.engagement_id)
+                    except ValueError:
+                        pass
 
         # ---- coverage completeness + incomplete reasons --------------------
         accounting_docs = scan_accounting(store, roe.engagement_id, tenant_id=tenant, run_id=chosen_run_id)

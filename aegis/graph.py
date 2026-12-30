@@ -18,9 +18,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+from aegis.models import new_id, utc_now
 from aegis.redaction import redact_structure, redact_text
 
 MAX_LABEL_CHARS = 160
+MAX_TRACE_LIMIT = 1000
 MAX_BATCH_STATEMENTS = 200
 _DB_NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 
@@ -51,6 +53,69 @@ def _safe_attr(value: Any, *, max_len: int = 120) -> Any:
         return redacted
     text = json.dumps(redacted, ensure_ascii=False, sort_keys=True, default=str)
     return text[:max_len]
+
+
+class AnchorStore:
+    """Durable exploration anchors attached to assets and evidence."""
+
+    def __init__(self, store: Any) -> None:
+        self.store = store
+
+    def add(self, *, tenant_id: str, engagement_id: str, asset: str, anchor: str,
+            kind: str = "asset", evidence_refs: list[str] | None = None,
+            actor: str = "system") -> dict:
+        if not isinstance(tenant_id, str) or not tenant_id.strip():
+            raise GraphError("TENANT_REQUIRED", "tenant_id is required")
+        if not isinstance(engagement_id, str) or not engagement_id.strip():
+            raise GraphError("ENGAGEMENT_REQUIRED", "engagement_id is required")
+        if not isinstance(asset, str) or not asset.strip():
+            raise GraphError("ASSET_REQUIRED", "asset is required")
+        if not isinstance(anchor, str) or not anchor.strip():
+            raise GraphError("ANCHOR_REQUIRED", "anchor is required")
+        if evidence_refs is None:
+            refs: list[str] = []
+        elif isinstance(evidence_refs, list) and all(isinstance(r, str) for r in evidence_refs):
+            refs = list(evidence_refs)
+        else:
+            raise GraphError("INVALID_EVIDENCE_REFS", "evidence_refs must be a list of strings")
+        # Anchors must cite evidence that exists in the same tenant/engagement.
+        for ref in refs:
+            if not isinstance(ref, str) or not ref.strip():
+                raise GraphError("INVALID_EVIDENCE_REFS", "evidence refs must be non-empty strings")
+            doc = self.store.get("evidence", ref) if hasattr(self.store, "get") else None
+            if not isinstance(doc, dict):
+                raise GraphError("EVIDENCE_NOT_FOUND", f"evidence does not exist in store: {ref}")
+            if doc.get("tenant_id") != tenant_id or doc.get("engagement_id") != engagement_id:
+                raise GraphError("EVIDENCE_SCOPE_MISMATCH", f"evidence belongs to another scope: {ref}")
+        anchor_safe, _ = redact_text(anchor.strip())
+        anchor_safe = anchor_safe[:MAX_LABEL_CHARS]
+        doc = {
+            "anchor_id": new_id("anc"),
+            "tenant_id": tenant_id,
+            "engagement_id": engagement_id,
+            "asset": asset.strip()[:200],
+            "anchor": anchor_safe,
+            "kind": str(kind or "asset")[:64],
+            "evidence_refs": refs[:50],
+            "created_by": str(actor)[:120],
+            "created_at": utc_now(),
+        }
+        self.store.put("anchors", doc["anchor_id"], doc, tenant_id=tenant_id,
+                       engagement_id=engagement_id)
+        return doc
+
+    def list(self, *, tenant_id: str, engagement_id: str) -> list[dict]:
+        if not isinstance(tenant_id, str) or not tenant_id.strip():
+            raise GraphError("TENANT_REQUIRED", "tenant_id is required")
+        if not isinstance(engagement_id, str) or not engagement_id.strip():
+            raise GraphError("ENGAGEMENT_REQUIRED", "engagement_id is required")
+        docs = self.store.list("anchors", tenant_id=tenant_id, engagement_id=engagement_id)
+        return sorted(
+            (doc for doc in docs if isinstance(doc, dict)
+             and doc.get("tenant_id") == tenant_id
+             and doc.get("engagement_id") == engagement_id),
+            key=lambda d: str(d.get("anchor_id", "")),
+        )
 
 
 class GraphRepository:
@@ -161,10 +226,94 @@ class GraphRepository:
                 "tool": action.get("tool", ""),
                 "outcome": action.get("outcome", ""),
                 "actor": action.get("actor", ""),
+                "intent_id": action.get("intent_id", ""),
             })
             objective_id = action.get("objective_id")
             if isinstance(objective_id, str) and f"objective:{objective_id}" in nodes:
                 add_edge(f"objective:{objective_id}", node_id, "USED_ACTION")
+            intent_id_ref = action.get("intent_id")
+            if isinstance(intent_id_ref, str) and f"intent:{intent_id_ref}" in nodes:
+                add_edge(f"intent:{intent_id_ref}", node_id, "EXECUTED_ACTION")
+
+        goals = self._list("goals", engagement_id, effective_tenant)
+        for goal in goals:
+            goal_id = goal.get("goal_id")
+            if not isinstance(goal_id, str) or not goal_id:
+                continue
+            node_id = f"goal:{goal_id}"
+            add_node(node_id, "goal", goal.get("title") or goal_id, {
+                "goal_id": goal_id, "status": goal.get("status", ""),
+                "run_id": goal.get("run_id", ""),
+            })
+            add_edge(f"engagement:{engagement_id}", node_id, "HAS_GOAL")
+
+        intents = self._list("intents", engagement_id, effective_tenant)
+        for intent in intents:
+            intent_id = intent.get("intent_id")
+            if not isinstance(intent_id, str) or not intent_id:
+                continue
+            node_id = f"intent:{intent_id}"
+            add_node(node_id, "intent", intent.get("kind") or intent.get("description") or intent_id, {
+                "intent_id": intent_id, "kind": intent.get("kind", ""),
+                "tool": intent.get("tool", ""), "status": intent.get("status", ""),
+                "goal_id": intent.get("goal_id", ""),
+                "worker": intent.get("lease_owner") or "",
+            })
+            goal_id = intent.get("goal_id")
+            source = f"goal:{goal_id}" if isinstance(goal_id, str) and f"goal:{goal_id}" in nodes \
+                else f"engagement:{engagement_id}"
+            add_edge(source, node_id, "HAS_INTENT")
+        for action in actions:
+            action_id = action.get("id") or action.get("action_id")
+            intent_ref = action.get("intent_id")
+            if (isinstance(action_id, str) and isinstance(intent_ref, str)
+                    and f"intent:{intent_ref}" in nodes and f"action:{action_id}" in nodes):
+                add_edge(f"intent:{intent_ref}", f"action:{action_id}", "EXECUTED_ACTION")
+
+        facts = self._list("facts", engagement_id, effective_tenant)
+        for fact in facts:
+            fact_id = fact.get("fact_id")
+            if not isinstance(fact_id, str) or not fact_id:
+                continue
+            node_id = f"fact:{fact_id}"
+            add_node(node_id, "fact", fact.get("statement") or fact.get("kind") or fact_id, {
+                "fact_id": fact_id, "kind": fact.get("kind", ""),
+                "asset": fact.get("asset", ""), "intent_id": fact.get("intent_id", ""),
+                "action_id": fact.get("action_id", ""), "goal_id": fact.get("goal_id", ""),
+                "worker": ((fact.get("provenance") or {}).get("worker")
+                           or (fact.get("provenance") or {}).get("actor") or "")
+                if isinstance(fact.get("provenance"), dict) else "",
+                "evidence_count": len(fact.get("evidence_refs") or []),
+            })
+            intent_id = fact.get("intent_id")
+            if isinstance(intent_id, str) and f"intent:{intent_id}" in nodes:
+                add_edge(f"intent:{intent_id}", node_id, "PRODUCED_FACT")
+            elif isinstance(fact.get("goal_id"), str) and f"goal:{fact.get('goal_id')}" in nodes:
+                add_edge(f"goal:{fact.get('goal_id')}", node_id, "PRODUCED_FACT")
+            else:
+                add_edge(f"engagement:{engagement_id}", node_id, "HAS_FACT")
+            action_id = fact.get("action_id")
+            if isinstance(action_id, str) and f"action:{action_id}" in nodes:
+                add_edge(node_id, f"action:{action_id}", "RECORDED_BY_ACTION")
+            asset_identifier = fact.get("asset")
+            if isinstance(asset_identifier, str) and f"asset:{asset_identifier}" in nodes:
+                add_edge(node_id, f"asset:{asset_identifier}", "ABOUT_ASSET")
+
+        anchors = self._list("anchors", engagement_id, effective_tenant)
+        for anchor in anchors:
+            anchor_id = anchor.get("anchor_id")
+            if not isinstance(anchor_id, str) or not anchor_id:
+                continue
+            node_id = f"anchor:{anchor_id}"
+            add_node(node_id, "anchor", anchor.get("anchor") or anchor_id, {
+                "anchor_id": anchor_id, "asset": anchor.get("asset", ""),
+                "kind": anchor.get("kind", ""),
+                "evidence_count": len(anchor.get("evidence_refs") or []),
+            })
+            asset_id_ref = anchor.get("asset")
+            source = f"asset:{asset_id_ref}" if isinstance(asset_id_ref, str) and f"asset:{asset_id_ref}" in nodes \
+                else f"engagement:{engagement_id}"
+            add_edge(source, node_id, "HAS_ANCHOR")
 
         findings = self._list("findings", engagement_id, effective_tenant)
         finding_ids: set[str] = set()
@@ -225,6 +374,79 @@ class GraphRepository:
     def export_cypher(self, engagement_id: str, tenant_id: str | None = None) -> dict:
         graph = self.build(engagement_id, tenant_id=tenant_id)
         return {"statements": _graph_to_statements(graph)}
+
+    def search_trace(self, engagement_id: str, *, tenant_id: str | None = None,
+                     worker: str | None = None, action_id: str | None = None,
+                     intent_id: str | None = None, fact_id: str | None = None,
+                     node_type: str | None = None, query: str | None = None,
+                     limit: int = 200) -> list[dict]:
+        """Search worker trace nodes (intents, facts, actions) deterministically.
+
+        Results are redacted graph nodes with citations.  A tenant filter is always
+        applied; facts/intents never grant scope or trust.
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= MAX_TRACE_LIMIT):
+            raise GraphError("INVALID_LIMIT", f"limit must be in 1..{MAX_TRACE_LIMIT}")
+        for name, value in (("worker", worker), ("action_id", action_id),
+                            ("intent_id", intent_id), ("fact_id", fact_id),
+                            ("node_type", node_type), ("query", query)):
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise GraphError("INVALID_QUERY", f"{name} must be a non-empty string")
+        graph = self.build(engagement_id, tenant_id=tenant_id)
+        needle = query.lower() if query else None
+        results: list[dict] = []
+        for node in graph.get("nodes", []):
+            if not isinstance(node, dict):
+                continue
+            node_type_value = node.get("type", "")
+            node_id = str(node.get("id", ""))
+            attrs = node.get("attributes") if isinstance(node.get("attributes"), dict) else {}
+            if node_type not in (None, "intent", "fact", "action", "anchor"):
+                continue
+            if node_type is not None and node_type_value != node_type:
+                continue
+            if action_id is not None:
+                if node_type_value not in ("action", "fact") or attrs.get("action_id") != action_id:
+                    continue
+            if intent_id is not None:
+                if attrs.get("intent_id") != intent_id:
+                    continue
+            if fact_id is not None:
+                if node_type_value != "fact" or attrs.get("fact_id") != fact_id:
+                    continue
+            if worker is not None:
+                if node_type_value in ("intent", "fact"):
+                    if attrs.get("worker") != worker:
+                        continue
+                elif node_type_value == "action":
+                    if attrs.get("actor") != worker:
+                        continue
+                else:
+                    continue
+            if needle is not None:
+                haystack = " ".join([node_id, str(node.get("label", "")),
+                                    " ".join(f"{k}={v}" for k, v in attrs.items())]).lower()
+                if needle not in haystack:
+                    continue
+            citation = ""
+            if node_type_value == "fact":
+                citation = str(attrs.get("fact_id", ""))
+            elif node_type_value == "intent":
+                citation = str(attrs.get("intent_id", ""))
+            elif node_type_value == "action":
+                citation = str(attrs.get("action_id", ""))
+            elif node_type_value == "anchor":
+                citation = str(attrs.get("anchor_id", ""))
+            results.append({
+                "node_id": node_id,
+                "type": node_type_value,
+                "label": node.get("label", ""),
+                "attributes": attrs,
+                "citations": [citation] if citation else [],
+            })
+            if len(results) >= limit:
+                break
+        return results
 
 
 _NODE_STATEMENT = (
@@ -400,6 +622,7 @@ class Neo4jSync:
 
 
 __all__ = [
+    "AnchorStore",
     "GraphError",
     "GraphRepository",
     "Neo4jSync",

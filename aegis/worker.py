@@ -534,6 +534,12 @@ class JobRunner:
             kwargs["evidence_root"] = str(self.evidence_root)
         if "lease_check" in params or has_var_kw:
             kwargs["lease_check"] = self._check_lease
+        if "engine" in params or has_var_kw:
+            raw_engine = payload.get("engine")
+            if raw_engine is not None:
+                if raw_engine not in ("deterministic", "autonomous"):
+                    raise WorkerError("INVALID_PAYLOAD", "engine must be deterministic or autonomous")
+                kwargs["engine"] = raw_engine
         self._check_lease()
         try:
             result = scan_fn(**kwargs)

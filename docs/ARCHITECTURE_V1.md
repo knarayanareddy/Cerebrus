@@ -5,6 +5,10 @@ This file is binding for the v1.0 expansion. It extends `docs/ARCHITECTURE_MVP.m
 Read `AGENTS.md`, the v0.1 contract, and this file before you edit code.
 
 Date: 2026-12-29. Core language: Python 3.12, standard library only.
+
+v2 extension: `docs/ARCHITECTURE_V2.md` (Wave 3, V2-07..V2-10) and
+`docs/adr/0014-planner-state-models.md` (additive `aegis/models.py` contract change)
+extend this contract. They do not weaken any trust rule here.
 Optional adapters may import `psycopg` lazily when present and must fail closed with a
 clear error when it is missing. Go and Node code live in `controlplane/` and `console/`.
 

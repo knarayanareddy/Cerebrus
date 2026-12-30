@@ -60,6 +60,24 @@ class StoreDocumentTests(unittest.TestCase):
         self.assertEqual([d["i"] for d in self.store.list("findings", tenant_id="t1", engagement_id="eng_1")], [0])
         self.assertEqual([d["i"] for d in self.store.list("findings", predicate=lambda d: d["i"] > 0)], [1, 2])
 
+    def test_atomic_change_read_modify_write(self):
+        self.store.put("counters", "c1", {"n": 1}, tenant_id="t1", engagement_id="e1")
+
+        def increment(docs):
+            doc = docs[0]
+            updated = dict(doc)
+            updated["n"] = doc["n"] + 1
+            return ("c1", updated, "t1", "e1")
+
+        result = self.store.atomic_change("counters", increment)
+        self.assertEqual(result["n"], 2)
+        self.assertEqual(self.store.get("counters", "c1")["n"], 2)
+        self.assertIsNone(self.store.atomic_change("counters", lambda docs: None))
+        with self.assertRaises(RuntimeError):
+            self.store.atomic_change("counters", lambda docs: (_ for _ in ()).throw(RuntimeError("boom")))
+        # Failed change rolled back and left the stored document unchanged.
+        self.assertEqual(self.store.get("counters", "c1")["n"], 2)
+
     def test_validation(self):
         with self.assertRaises(ValueError):
             self.store.put("", "x", {})
