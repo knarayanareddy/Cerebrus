@@ -1,0 +1,20 @@
+{
+  "evidence_id": "ev_01MB3DKN8FBWPGKBCT8RK8QDS7",
+  "tenant_id": "t1",
+  "engagement_id": "eng_compat",
+  "kind": "tool_output",
+  "media_type": "application/json",
+  "size_bytes": 44,
+  "sha256": "dd28f669d7854b3e0443bf864e60ee46aabde10dc9e3e4ba97005e6edcf6b1ab",
+  "redacted_sha256": "dd28f669d7854b3e0443bf864e60ee46aabde10dc9e3e4ba97005e6edcf6b1ab",
+  "redacted": false,
+  "actor": "agent:recon",
+  "created_at": "2026-12-30T12:08:14.351Z",
+  "source": {
+    "tool": "code.scan",
+    "action_id": "act_compat_v1"
+  },
+  "encrypted": false,
+  "encryption": "",
+  "schema_version": "1.0"
+}

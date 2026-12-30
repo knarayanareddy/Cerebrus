@@ -35,6 +35,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -366,6 +367,299 @@ class EvidenceStore:
             return True
         except Exception:
             return False
+
+    # -- retention planning/deletion ----------------------------------------
+
+    @staticmethod
+    def _retention_ts(value: Any) -> datetime | None:
+        if isinstance(value, datetime):
+            dt = value
+        elif isinstance(value, str) and value.strip():
+            text = value.strip().replace("Z", "+00:00")
+            try:
+                dt = datetime.fromisoformat(text)
+            except ValueError:
+                return None
+        else:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    @staticmethod
+    def retention_policy_days(*, roe: Any = None) -> dict[str, int]:
+        """Data-class retention defaults with an optional signed-RoE raw override."""
+        days = dict(DATA_CLASS_RETENTION_DAYS)
+        override = None
+        if roe is not None:
+            if isinstance(roe, dict):
+                override = roe.get("raw_evidence_retention_days")
+            else:
+                override = getattr(roe, "raw_evidence_retention_days", None)
+        if override is not None:
+            if isinstance(override, bool) or not isinstance(override, int) or not (1 <= override <= 3650):
+                raise EvidenceError("INVALID_RETENTION_OVERRIDE", "raw retention must be an integer from 1 to 3650 days")
+            days["raw"] = override
+        return days
+
+    @staticmethod
+    def _timestamp(now: Any) -> datetime:
+        if now is None:
+            return datetime.now(timezone.utc)
+        parsed = EvidenceStore._retention_ts(now)
+        if parsed is None:
+            raise EvidenceError("INVALID_RETENTION_TIME", "now must be an ISO timestamp or datetime")
+        return parsed
+
+    def retention_plan(
+        self,
+        *,
+        now: Any = None,
+        roe: Any = None,
+        engagement_id: str | None = None,
+        tenant_id: str | None = None,
+    ) -> dict:
+        """Return expired evidence files by data class without deleting anything.
+
+        Planning is read-only and fails closed on symlinks, unreadable metadata
+        and paths outside the store root. Shared content-addressed blobs stay
+        until the newest artifact that references them has expired. If any
+        metadata entry in an in-scope engagement cannot be read or validated,
+        that engagement is blocked: no raw, redacted or meta deletion candidates
+        are emitted for it and apply is refused by the retention job.
+        """
+        now_dt = self._timestamp(now)
+        days = self.retention_policy_days(roe=roe)
+        root = self.root.resolve()
+        skipped_symlinks = 0
+        skipped_invalid = 0
+        blobs: dict[tuple[str, str, str], dict[str, Any]] = {}
+        metas: list[dict[str, Any]] = []
+        blocked_engagements: set[str] = set()
+        skipped_entries: list[dict[str, str]] = []
+
+        def block(engagement: str, relative_path: str, reason: str, *, symlink: bool = False) -> None:
+            nonlocal skipped_symlinks, skipped_invalid
+            if symlink:
+                skipped_symlinks += 1
+            else:
+                skipped_invalid += 1
+            blocked_engagements.add(engagement)
+            skipped_entries.append({
+                "engagement_id": engagement,
+                "relative_path": relative_path,
+                "reason": reason,
+            })
+
+        if not self.root.is_dir():
+            return {
+                "now": now_dt.isoformat().replace("+00:00", "Z"),
+                "policies_days": days,
+                "candidates": [],
+                "counts": {"raw": 0, "redacted": 0, "meta": 0},
+                "total_expired_bytes": 0,
+                "skipped_symlinks": 0,
+                "skipped_invalid": 0,
+                "blocked_engagements": [],
+                "skipped": [],
+            }
+        for eng_dir in sorted(self.root.iterdir()):
+            if engagement_id is not None and eng_dir.name != engagement_id:
+                continue
+            if eng_dir.is_symlink():
+                block(eng_dir.name, eng_dir.name, "SYMLINK", symlink=True)
+                continue
+            if not eng_dir.is_dir():
+                continue
+            meta_dir = eng_dir / "meta"
+            if meta_dir.is_symlink():
+                block(eng_dir.name, f"{eng_dir.name}/meta", "SYMLINK", symlink=True)
+                continue
+            if not meta_dir.is_dir():
+                if meta_dir.exists():
+                    block(eng_dir.name, f"{eng_dir.name}/meta", "INVALID_METADATA_DIR")
+                continue
+            for meta_file in sorted(meta_dir.glob("*.json")):
+                rel_meta = f"{eng_dir.name}/meta/{meta_file.name}"
+                if meta_file.is_symlink() or meta_file.parent.is_symlink():
+                    block(eng_dir.name, rel_meta, "SYMLINK", symlink=True)
+                    continue
+                try:
+                    resolved_meta = meta_file.resolve(strict=True)
+                except OSError:
+                    block(eng_dir.name, rel_meta, "UNREADABLE_METADATA")
+                    continue
+                if not resolved_meta.is_relative_to(root) or not resolved_meta.is_file():
+                    block(eng_dir.name, rel_meta, "OUTSIDE_ROOT")
+                    continue
+                try:
+                    raw = json.loads(resolved_meta.read_text(encoding="utf-8"))
+                    if not isinstance(raw, dict):
+                        raise ValueError("meta is not an object")
+                    art = EvidenceArtifact.from_dict(raw)
+                except (OSError, ValueError, KeyError):
+                    block(eng_dir.name, rel_meta, "INVALID_METADATA")
+                    continue
+                if art.engagement_id != eng_dir.name:
+                    block(eng_dir.name, rel_meta, "ENGAGEMENT_MISMATCH")
+                    continue
+                if tenant_id is not None and art.tenant_id != tenant_id:
+                    continue
+                created = self._retention_ts(art.created_at)
+                if created is None:
+                    block(eng_dir.name, rel_meta, "INVALID_CREATED_AT")
+                    continue
+                if eng_dir.name in blocked_engagements:
+                    continue
+                metas.append({
+                    "evidence_id": art.evidence_id,
+                    "engagement_id": art.engagement_id,
+                    "created": created,
+                    "bytes": resolved_meta.stat().st_size,
+                })
+                for data_class, sha in (("raw", art.sha256), ("redacted", art.redacted_sha256)):
+                    if not isinstance(sha, str) or not sha:
+                        continue
+                    key = (art.engagement_id, data_class, sha)
+                    entry = blobs.get(key)
+                    if entry is None:
+                        blobs[key] = {
+                            "newest": created,
+                            "evidence_ids": {art.evidence_id},
+                        }
+                    else:
+                        if created > entry["newest"]:
+                            entry["newest"] = created
+                        entry["evidence_ids"].add(art.evidence_id)
+        candidates: list[dict[str, Any]] = []
+        counts = {"raw": 0, "redacted": 0, "meta": 0}
+        total_bytes = 0
+        for (eng, data_class, sha), entry in sorted(blobs.items()):
+            if eng in blocked_engagements:
+                continue
+            newest = entry["newest"]
+            expires = newest + timedelta(days=days[data_class])
+            if now_dt < expires:
+                continue
+            rel = f"{eng}/{data_class}/{sha}"
+            target = self.root / rel
+            if target.is_symlink():
+                skipped_symlinks += 1
+                continue
+            try:
+                resolved_target = target.resolve(strict=True)
+                size = resolved_target.stat().st_size if resolved_target.is_relative_to(root) else 0
+            except OSError:
+                continue
+            if not resolved_target.is_relative_to(root) or not resolved_target.is_file():
+                skipped_invalid += 1
+                continue
+            candidates.append({
+                "data_class": data_class,
+                "engagement_id": eng,
+                "relative_path": rel,
+                "sha256": sha,
+                "evidence_ids": sorted(entry["evidence_ids"]),
+                "bytes": size,
+                "created_at": newest.isoformat().replace("+00:00", "Z"),
+                "expires_at": expires.isoformat().replace("+00:00", "Z"),
+                "age_days": round((now_dt - newest).total_seconds() / 86400.0, 2),
+            })
+            counts[data_class] += 1
+            total_bytes += size
+        for item in sorted(metas, key=lambda m: (m["engagement_id"], m["evidence_id"])):
+            if item["engagement_id"] in blocked_engagements:
+                continue
+            expires = item["created"] + timedelta(days=days["meta"])
+            if now_dt < expires:
+                continue
+            rel = f"{item['engagement_id']}/meta/{item['evidence_id']}.json"
+            target = self.root / rel
+            if target.is_symlink():
+                skipped_symlinks += 1
+                continue
+            try:
+                resolved_target = target.resolve(strict=True)
+            except OSError:
+                continue
+            if not resolved_target.is_relative_to(root) or not resolved_target.is_file():
+                skipped_invalid += 1
+                continue
+            candidates.append({
+                "data_class": "meta",
+                "engagement_id": item["engagement_id"],
+                "relative_path": rel,
+                "sha256": "",
+                "evidence_ids": [item["evidence_id"]],
+                "bytes": item["bytes"],
+                "created_at": item["created"].isoformat().replace("+00:00", "Z"),
+                "expires_at": expires.isoformat().replace("+00:00", "Z"),
+                "age_days": round((now_dt - item["created"]).total_seconds() / 86400.0, 2),
+            })
+            counts["meta"] += 1
+            total_bytes += item["bytes"]
+        candidates.sort(key=lambda c: c["relative_path"])
+        return {
+            "now": now_dt.isoformat().replace("+00:00", "Z"),
+            "policies_days": days,
+            "candidates": candidates,
+            "counts": counts,
+            "total_expired_bytes": total_bytes,
+            "skipped_symlinks": skipped_symlinks,
+            "skipped_invalid": skipped_invalid,
+            "blocked_engagements": sorted(blocked_engagements),
+            "skipped": skipped_entries,
+        }
+
+    def apply_retention(self, candidates: list[dict]) -> dict:
+        """Delete only validated candidate files inside the evidence store root."""
+        root = self.root.resolve()
+        deleted: list[str] = []
+        refused: list[dict] = []
+        missing: list[str] = []
+        for item in candidates if isinstance(candidates, list) else []:
+            rel = item.get("relative_path") if isinstance(item, dict) else None
+            if not _safe_rel_path(rel):
+                refused.append({"relative_path": rel, "reason": "INVALID_PATH"})
+                continue
+            parts = rel.split("/")
+            if len(parts) != 3 or parts[1] not in ("raw", "redacted", "meta"):
+                refused.append({"relative_path": rel, "reason": "INVALID_PATH"})
+                continue
+            if parts[1] == "meta" and not parts[2].endswith(".json"):
+                refused.append({"relative_path": rel, "reason": "INVALID_PATH"})
+                continue
+            target = self.root / rel
+            current = self.root
+            symlink = False
+            for part in parts:
+                current = current / part
+                if current.is_symlink():
+                    symlink = True
+                    break
+            if symlink:
+                refused.append({"relative_path": rel, "reason": "SYMLINK_REFUSED"})
+                continue
+            try:
+                resolved = target.resolve(strict=True)
+            except OSError:
+                missing.append(rel)
+                continue
+            if not resolved.is_relative_to(root) or not resolved.is_file():
+                refused.append({"relative_path": rel, "reason": "OUTSIDE_ROOT"})
+                continue
+            try:
+                resolved.unlink()
+            except OSError:
+                refused.append({"relative_path": rel, "reason": "DELETE_FAILED"})
+                continue
+            deleted.append(rel)
+        return {
+            "deleted": deleted,
+            "deleted_count": len(deleted),
+            "missing": missing,
+            "refused": refused,
+        }
 
     # -- key rotation --------------------------------------------------------
 

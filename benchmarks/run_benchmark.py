@@ -11,9 +11,11 @@ reference-project score is produced or claimed here.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import platform
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -38,6 +40,7 @@ from aegis.models import (  # noqa: E402
 )
 from aegis.roe import approve_roe  # noqa: E402
 from aegis.runner import run_scan  # noqa: E402
+from aegis.tools import RULESET_VERSION  # noqa: E402
 from labs.vulnerable_app.app import make_server  # noqa: E402
 
 RUNNER_NAME = "local-lab-smoke"
@@ -442,6 +445,44 @@ def load_cases(case_file: Path, *, repo_root: Path | None = None) -> dict:
     return spec
 
 
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _provenance() -> dict[str, Any]:
+    """Record the exact code tree and runner/schema hashes for this result.
+
+    A source checkout with a clean git tree records the full HEAD commit and
+    ``dirty: false``. A checkout without git (for example the clean-install
+    tarball) or with modified tracked/untracked files records ``dirty: true``;
+    ``publish_result.py`` refuses dirty/unknown provenance for frozen results.
+    """
+    commit = "unknown-no-git"
+    dirty = True
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "--verify", "HEAD"],
+            capture_output=True, text=True, timeout=10,
+        )
+        status = subprocess.run(
+            ["git", "-C", str(ROOT), "status", "--porcelain"],
+            capture_output=True, text=True, timeout=10,
+        )
+        candidate = (head.stdout or "").strip()
+        if head.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", candidate) and status.returncode == 0:
+            commit = candidate
+            dirty = bool((status.stdout or "").strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return {
+        "source_commit": commit,
+        "dirty": dirty,
+        "runner_sha256": _file_sha256(Path(__file__)),
+        "schema_sha256": _file_sha256(ROOT / "benchmarks" / "schema.json"),
+        "scanner_ruleset_version": str(RULESET_VERSION),
+    }
+
+
 def run_suite(case_file: Path, *, tracks: list[str], seed: int) -> dict[str, Any]:
     spec = load_cases(case_file)
     fixtures = {fixture["id"]: fixture for fixture in spec["fixtures"]}
@@ -452,6 +493,7 @@ def run_suite(case_file: Path, *, tracks: list[str], seed: int) -> dict[str, Any
         "contract": CONTRACT,
         "suite_id": str(spec.get("suite_id") or case_file.stem),
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "provenance": _provenance(),
         "runner": {
             "name": RUNNER_NAME,
             "version": RUNNER_VERSION,

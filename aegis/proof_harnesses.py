@@ -25,9 +25,11 @@ is provided in this wave.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 import secrets
+from dataclasses import dataclass
 from typing import Any
 
 from aegis.scope import parse_url
@@ -41,6 +43,354 @@ HARNESS_TIMEOUT_SECONDS = 30
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 CANARY_RE = re.compile(r"^[A-Za-z0-9_-]{8,32}$")
 FINDING_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+PROOF_CONTRACT_VERSION = "aegis-proof-v1"
+PROOF_CONTRACT_FIELDS = (
+    "preconditions",
+    "control_result",
+    "impact_result",
+    "cleanup",
+    "artifact_hashes",
+)
+
+
+@dataclass(frozen=True)
+class ProofPlugin:
+    """Declarative proof contract for one proof class (V2-11)."""
+
+    name: str
+    tool: str
+    harness: str | None
+    rule_ids: tuple[str, ...]
+    vulnerability_classes: tuple[str, ...]
+    preconditions: tuple[str, ...]
+    setup: str
+    control: str
+    exploit: str
+    cleanup_requirement: str
+    evidence_fields: tuple[str, ...]
+
+
+_HARNESS_PRECONDITIONS = (
+    "loopback_target",
+    "finding_in_scope",
+    "r3_strong_approval",
+    "bounded_requests",
+    "redirects_disabled",
+)
+_HARNESS_EVIDENCE = (
+    "contract_version",
+    "plugin",
+    "harness",
+    "preconditions",
+    "control_result",
+    "impact_result",
+    "artifact_hashes",
+    "impact_demonstrated",
+    "cleanup",
+    "rule_id",
+    "asset",
+    "finding_id",
+    "canary",
+)
+
+PROOF_PLUGINS: dict[str, ProofPlugin] = {
+    "lab_demo": ProofPlugin(
+        name="lab_demo",
+        tool="proof.lab_demo",
+        harness=None,
+        rule_ids=("AEGIS-XSS-001", "AEGIS-SECRET-001", "AEGIS-SQL-001"),
+        vulnerability_classes=("cross_site_scripting", "hardcoded_secret", "sql_injection"),
+        preconditions=(
+            "loopback_lab_target",
+            "finding_validated",
+            "r3_strong_approval",
+            "pinned_lab_source_hash",
+        ),
+        setup="fresh OS sandbox copy of the SHA-256-pinned lab fixture",
+        control="pinned lab fixture baseline",
+        exploit="lab_demo_impact",
+        cleanup_requirement="sandbox_destroyed",
+        evidence_fields=(
+            "impact_demonstrated",
+            "cleanup",
+            "rule_id",
+            "asset",
+            "finding_id",
+            "source_sha256",
+            "canary",
+            "observations",
+            "requests_made",
+            "backend",
+        ),
+    ),
+    "xss_canary": ProofPlugin(
+        name="xss_canary",
+        tool=PROOF_HARNESS_TOOL,
+        harness="xss_canary",
+        rule_ids=("AEGIS-XSS-001",),
+        vulnerability_classes=("cross_site_scripting",),
+        preconditions=_HARNESS_PRECONDITIONS,
+        setup="fixed reversible GET with a canary HTML tag",
+        control="baseline_not_required (single bounded reflection probe)",
+        exploit="canary_tag_reflection",
+        cleanup_requirement="sandbox_destroyed",
+        evidence_fields=_HARNESS_EVIDENCE,
+    ),
+    "sql_canary": ProofPlugin(
+        name="sql_canary",
+        tool=PROOF_HARNESS_TOOL,
+        harness="sql_canary",
+        rule_ids=("AEGIS-SQL-001",),
+        vulnerability_classes=("sql_injection",),
+        preconditions=_HARNESS_PRECONDITIONS,
+        setup="fixed reversible injected and control GET requests",
+        control="control query with a non-matching canary value (zero rows)",
+        exploit="injected query returns rows while the control returns none",
+        cleanup_requirement="sandbox_destroyed",
+        evidence_fields=_HARNESS_EVIDENCE,
+    ),
+    "reflected_canary": ProofPlugin(
+        name="reflected_canary",
+        tool=PROOF_HARNESS_TOOL,
+        harness="reflected_canary",
+        rule_ids=("AEGIS-XSS-001",),
+        vulnerability_classes=("cross_site_scripting",),
+        preconditions=_HARNESS_PRECONDITIONS,
+        setup="fixed reversible GET carrying an exact canary token",
+        control="baseline_not_required (in-band reflection check, no out-of-band callback)",
+        exploit="canary_reflection",
+        cleanup_requirement="sandbox_destroyed",
+        evidence_fields=_HARNESS_EVIDENCE,
+    ),
+    "auth_diff": ProofPlugin(
+        name="auth_diff",
+        tool=PROOF_HARNESS_TOOL,
+        harness="auth_diff",
+        rule_ids=("AEGIS-IDOR-001",),
+        vulnerability_classes=("access_control", "idor", "broken_access_control"),
+        preconditions=_HARNESS_PRECONDITIONS,
+        setup="fixed reversible probe and control URLs",
+        control="control URL returns 401/403 while the probe URL returns 2xx",
+        exploit="auth_diff_access",
+        cleanup_requirement="sandbox_destroyed",
+        evidence_fields=_HARNESS_EVIDENCE,
+    ),
+}
+
+
+def proof_plugin(name: str) -> ProofPlugin | None:
+    return PROOF_PLUGINS.get(name)
+
+
+def proof_plugin_allows_finding(plugin: ProofPlugin, rule_id: str, vulnerability_class: str = "") -> bool:
+    """True only when the plugin is declared for this finding rule/class."""
+    if not isinstance(rule_id, str) or not rule_id or rule_id not in plugin.rule_ids:
+        return False
+    if vulnerability_class:
+        allowed = {item.lower() for item in plugin.vulnerability_classes}
+        return vulnerability_class.strip().lower() in allowed
+    return True
+
+
+def proof_plugin_for_tool(tool: str, rule_id: str | None = None) -> ProofPlugin | None:
+    for plugin in PROOF_PLUGINS.values():
+        if plugin.tool != tool:
+            continue
+        if rule_id is None or rule_id in plugin.rule_ids:
+            return plugin
+    return None
+
+
+def plugin_contract_summary(plugin: ProofPlugin) -> dict[str, Any]:
+    return {
+        "contract_version": PROOF_CONTRACT_VERSION,
+        "plugin": plugin.name,
+        "tool": plugin.tool,
+        "preconditions": list(plugin.preconditions),
+        "setup": plugin.setup,
+        "control": plugin.control,
+        "exploit": plugin.exploit,
+        "cleanup_requirement": plugin.cleanup_requirement,
+        "evidence_fields": list(plugin.evidence_fields),
+    }
+
+
+def _json_safe(value: Any, *, depth: int = 0) -> Any:
+    """Bound and normalize contract values to JSON-safe data."""
+    if depth > 4:
+        return "[truncated]"
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return value[:400]
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item, depth=depth + 1) for item in list(value)[:32]]
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in list(value.items())[:32]:
+            out[str(key)[:64]] = _json_safe(item, depth=depth + 1)
+        return out
+    return str(value)[:200]
+
+
+def _observable_digest(
+    *,
+    harness: str,
+    url: str,
+    control_url: str,
+    finding_id: str,
+    rule_id: str,
+    canary: str,
+    impact_demonstrated: bool,
+    observations: list[str],
+    requests_made: int,
+    control_result: Any,
+    impact_result: Any,
+) -> str:
+    observable = {
+        "contract_version": PROOF_CONTRACT_VERSION,
+        "plugin": harness,
+        "harness": harness,
+        "url": url,
+        "control_url": control_url,
+        "finding_id": finding_id,
+        "rule_id": rule_id,
+        "canary": canary,
+        "impact_demonstrated": bool(impact_demonstrated),
+        "observations": list(observations),
+        "requests_made": int(requests_made),
+        "control_result": control_result,
+        "impact_result": impact_result,
+    }
+    encoded = json.dumps(observable, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def build_harness_contract(
+    base: dict[str, Any],
+    *,
+    harness: str,
+    url: str,
+    control_url: str,
+    finding_id: str,
+    rule_id: str,
+    canary: str,
+    impact_demonstrated: bool,
+    observations: list[str],
+    requests_made: int,
+    control_result: Any,
+    impact_result: Any,
+) -> dict[str, Any]:
+    """Attach the declared proof contract, results and observable hash."""
+    plugin = proof_plugin(harness)
+    if plugin is None or plugin.tool != PROOF_HARNESS_TOOL:
+        raise ToolError("PROOF_UNAVAILABLE", f"no proof plugin for {harness}")
+    if not proof_plugin_allows_finding(plugin, str(rule_id)):
+        raise ToolError(
+            "PROOF_UNAVAILABLE",
+            f"proof plugin {harness} is not allowed for rule {rule_id or 'unknown'}",
+        )
+    safe_control = _json_safe(control_result)
+    safe_impact = _json_safe(impact_result)
+    digest = _observable_digest(
+        harness=harness,
+        url=url,
+        control_url=control_url,
+        finding_id=finding_id,
+        rule_id=rule_id,
+        canary=canary,
+        impact_demonstrated=impact_demonstrated,
+        observations=observations,
+        requests_made=requests_made,
+        control_result=safe_control,
+        impact_result=safe_impact,
+    )
+    out = dict(base)
+    out.update(
+        {
+            "harness": harness,
+            "url": url,
+            "control_url": control_url,
+            "finding_id": finding_id,
+            "rule_id": rule_id,
+            "canary": canary,
+            "observations": list(observations),
+            "requests_made": int(requests_made),
+            "contract_version": PROOF_CONTRACT_VERSION,
+            "plugin": plugin.name,
+            "preconditions": list(plugin.preconditions),
+            "control_result": safe_control,
+            "impact_result": safe_impact,
+            "artifact_hashes": {"observable_sha256": digest},
+        }
+    )
+    return out
+
+
+def verify_harness_payload(payload: Any) -> tuple[bool, str]:
+    """Fail-closed verification of a proof.harness evidence payload."""
+    if not isinstance(payload, dict):
+        return False, "PROOF_HARNESS_PAYLOAD_INVALID"
+    if payload.get("contract_version") != PROOF_CONTRACT_VERSION:
+        return False, "PROOF_CONTRACT_VERSION_INVALID"
+    name = payload.get("plugin")
+    if not isinstance(name, str):
+        return False, "PROOF_PLUGIN_MISSING"
+    plugin = proof_plugin(name)
+    if plugin is None or plugin.tool != PROOF_HARNESS_TOOL or plugin.harness != name:
+        return False, "PROOF_PLUGIN_UNKNOWN"
+    if payload.get("harness") != plugin.name:
+        return False, "PROOF_HARNESS_MISMATCH"
+    payload_rule = payload.get("rule_id")
+    if not isinstance(payload_rule, str) or not proof_plugin_allows_finding(plugin, payload_rule):
+        return False, "PROOF_PLUGIN_RULE_MISMATCH"
+    preconditions = payload.get("preconditions")
+    if not isinstance(preconditions, list) or preconditions != list(plugin.preconditions):
+        return False, "PROOF_PRECONDITIONS_INVALID"
+    if payload.get("impact_demonstrated") is not True:
+        return False, "PROOF_IMPACT_REQUIRED"
+    if payload.get("impact_result") != "impact_demonstrated":
+        return False, "PROOF_IMPACT_RESULT_INVALID"
+    if payload.get("cleanup") != "sandbox_destroyed":
+        return False, "PROOF_CLEANUP_UNVERIFIED"
+    control = payload.get("control_result")
+    if control is None or control == "":
+        return False, "PROOF_CONTROL_RESULT_MISSING"
+    url = payload.get("url")
+    control_url = payload.get("control_url")
+    finding_id = payload.get("finding_id")
+    rule_id = payload.get("rule_id")
+    canary = payload.get("canary")
+    observations = payload.get("observations")
+    requests_made = payload.get("requests_made")
+    if not all(isinstance(value, str) for value in (url, control_url, finding_id, rule_id, canary)):
+        return False, "PROOF_OBSERVABLE_FIELDS_INVALID"
+    if not isinstance(observations, list) or not all(isinstance(item, str) for item in observations):
+        return False, "PROOF_OBSERVATIONS_INVALID"
+    if isinstance(requests_made, bool) or not isinstance(requests_made, int):
+        return False, "PROOF_REQUESTS_INVALID"
+    hashes = payload.get("artifact_hashes")
+    if not isinstance(hashes, dict):
+        return False, "PROOF_ARTIFACT_HASH_MISSING"
+    claimed = hashes.get("observable_sha256")
+    if not isinstance(claimed, str) or not re.match(r"^[0-9a-f]{64}$", claimed):
+        return False, "PROOF_ARTIFACT_HASH_INVALID"
+    expected = _observable_digest(
+        harness=plugin.name,
+        url=url,
+        control_url=control_url,
+        finding_id=finding_id,
+        rule_id=rule_id,
+        canary=canary,
+        impact_demonstrated=True,
+        observations=list(observations),
+        requests_made=requests_made,
+        control_result=_json_safe(control),
+        impact_result=_json_safe(payload.get("impact_result")),
+    )
+    if not hmac.compare_digest(claimed, expected):
+        return False, "PROOF_ARTIFACT_HASH_MISMATCH"
+    return True, ""
 
 _HARNESS_SCRIPT = r'''"""Fixed reversible proof harness (loopback only, no request bodies)."""
 import json
@@ -53,7 +403,8 @@ harness = os.environ.get("AEGIS_HARNESS", "")
 canary = os.environ.get("AEGIS_CANARY", "")
 probe_url = os.environ.get("AEGIS_URL", "")
 control_url = os.environ.get("AEGIS_CONTROL_URL", "")
-result = {"impact_demonstrated": False, "observations": [], "requests_made": 0}
+result = {"impact_demonstrated": False, "observations": [], "requests_made": 0,
+          "control_result": "not_recorded", "impact_result": "no_impact"}
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -102,6 +453,8 @@ try:
         text = body.decode("utf-8", errors="replace")
         reflected = 200 <= status < 300 and payload in text
         result["impact_demonstrated"] = bool(reflected)
+        result["control_result"] = "baseline_not_required"
+        result["impact_result"] = "impact_demonstrated" if reflected else "no_impact"
         result["observations"].append("canary_tag_reflected_unescaped" if reflected else "canary_tag_not_reflected")
     elif harness == "sql_canary":
         status1, body1 = _status_and_body(_append_query(probe_url, "q", "' OR '1'='1"))
@@ -118,6 +471,8 @@ try:
             and len(rows_inj) > 0 and len(rows_ctl) == 0
         )
         result["impact_demonstrated"] = bool(impacted)
+        result["control_result"] = {"rows_control": len(rows_ctl), "status_control": int(status2)}
+        result["impact_result"] = "impact_demonstrated" if impacted else "no_impact"
         result["observations"].append("injected_rows=" + str(len(rows_inj)) + ";control_rows=" + str(len(rows_ctl)))
     elif harness == "reflected_canary":
         status, body = _status_and_body(_append_query(probe_url, "q", canary))
@@ -125,9 +480,12 @@ try:
         text = body.decode("utf-8", errors="replace")
         reflected = 200 <= status < 300 and canary in text
         result["impact_demonstrated"] = bool(reflected)
+        result["control_result"] = "baseline_not_required"
+        result["impact_result"] = "impact_demonstrated" if reflected else "no_impact"
         result["observations"].append("canary_reflected" if reflected else "canary_not_reflected")
     elif harness == "auth_diff":
         if not control_url:
+            result["control_result"] = "missing_control_url"
             result["observations"].append("control_url_required")
         else:
             p_status, p_body = _status_and_body(probe_url)
@@ -139,11 +497,14 @@ try:
                 and len(p_body) > 0
             )
             result["impact_demonstrated"] = bool(impacted)
+            result["control_result"] = {"status_control": int(c_status), "status_probe": int(p_status)}
+            result["impact_result"] = "impact_demonstrated" if impacted else "no_impact"
             result["observations"].append(
                 "probe_status=" + str(p_status) + ";control_status=" + str(c_status)
                 + ";distinct=" + ("true" if p_body != c_body else "false")
             )
     else:
+        result["control_result"] = "not_run"
         result["observations"].append("unsupported_harness")
 except Exception as exc:
     result["observations"].append("harness_error:" + type(exc).__name__)
@@ -151,8 +512,8 @@ print(json.dumps(result))
 '''
 
 
-def _finding_rule(context: ToolContext, finding_id: str, asset: str) -> str:
-    """Resolve the rule id from the stored finding in this tenant/engagement."""
+def _finding_rule(context: ToolContext, finding_id: str, asset: str) -> tuple[str, str]:
+    """Resolve (rule_id, vulnerability_class) from the stored finding in scope."""
     store = context.store
     if store is None or not hasattr(store, "get"):
         raise ToolError("PROOF_UNAVAILABLE", "finding store is required to resolve the finding rule")
@@ -167,7 +528,8 @@ def _finding_rule(context: ToolContext, finding_id: str, asset: str) -> str:
     rule_id = location.get("rule_id")
     if not isinstance(rule_id, str) or not rule_id:
         raise ToolError("PROOF_UNAVAILABLE", "finding has no rule_id to prove")
-    return rule_id
+    vuln_class = doc.get("vulnerability_class")
+    return rule_id, vuln_class if isinstance(vuln_class, str) else ""
 
 
 def _proof_harness_tool(context: ToolContext, parameters: dict) -> dict:
@@ -213,7 +575,15 @@ def _proof_harness_tool(context: ToolContext, parameters: dict) -> dict:
     source_sha256 = params.get("source_sha256", "")
     if source_sha256 and not re.match(r"^[0-9a-f]{64}$", source_sha256):
         raise ToolError("MALFORMED_ACTION", "source_sha256 must be 64 lowercase hex characters")
-    rule_id = _finding_rule(context, finding_id, params["asset"])
+    rule_id, vulnerability_class = _finding_rule(context, finding_id, params["asset"])
+    plugin = proof_plugin(harness)
+    if plugin is None or plugin.tool != PROOF_HARNESS_TOOL:
+        raise ToolError("PROOF_UNAVAILABLE", f"no proof plugin for {harness}")
+    if not proof_plugin_allows_finding(plugin, rule_id, vulnerability_class):
+        raise ToolError(
+            "PROOF_UNAVAILABLE",
+            f"harness {harness} is not allowed for rule {rule_id} class {vulnerability_class or 'unknown'}",
+        )
     root = _asset_root(context, params["asset"])
     try:
         result = run_sandboxed(
@@ -254,8 +624,14 @@ def _proof_harness_tool(context: ToolContext, parameters: dict) -> dict:
         str(item)[:200] for item in (harness_result.get("observations") or [])
         if isinstance(item, (str, int, float))
     ]
-    return {
-        "harness": harness,
+    control_result = harness_result.get("control_result")
+    if control_result is None or control_result == "":
+        control_result = "not_recorded"
+    impact_result = harness_result.get("impact_result")
+    if impact_result is None or impact_result == "":
+        impact_result = "impact_demonstrated" if impact else "no_impact"
+    cleanup = "sandbox_destroyed" if result.cleanup == "destroyed" else str(result.cleanup)
+    base = {
         "tool": PROOF_HARNESS_TOOL,
         "asset": params["asset"],
         "url": parsed.url,
@@ -267,10 +643,24 @@ def _proof_harness_tool(context: ToolContext, parameters: dict) -> dict:
         "impact_demonstrated": impact,
         "observations": observations,
         "requests_made": requests_made,
-        "cleanup": "sandbox_destroyed" if result.cleanup == "destroyed" else str(result.cleanup),
+        "cleanup": cleanup,
         "proof_level": "IMPACT_DEMONSTRATED" if impact else "OBSERVED",
         "backend": result.backend,
     }
+    return build_harness_contract(
+        base,
+        harness=harness,
+        url=parsed.url,
+        control_url=control_url,
+        finding_id=finding_id,
+        rule_id=rule_id,
+        canary=canary,
+        impact_demonstrated=impact,
+        observations=observations,
+        requests_made=requests_made,
+        control_result=control_result,
+        impact_result=impact_result,
+    )
 
 
 def register_proof_harness_tools(registry: Any) -> None:
@@ -303,7 +693,17 @@ def register_proof_harness_tools(registry: Any) -> None:
 
 __all__ = [
     "MAX_HARNESS_REQUESTS",
+    "PROOF_CONTRACT_FIELDS",
+    "PROOF_CONTRACT_VERSION",
     "PROOF_HARNESS_TOOL",
+    "PROOF_PLUGINS",
+    "ProofPlugin",
     "SUPPORTED_HARNESSES",
+    "build_harness_contract",
+    "plugin_contract_summary",
+    "proof_plugin",
+    "proof_plugin_allows_finding",
+    "proof_plugin_for_tool",
     "register_proof_harness_tools",
+    "verify_harness_payload",
 ]

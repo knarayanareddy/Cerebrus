@@ -14,6 +14,7 @@ from typing import Any
 
 from aegis.findings import FindingError, TransitionError
 from aegis.models import Action, FindingStatus, ProofLevel, new_id, utc_now
+from aegis.proof_harnesses import plugin_contract_summary, proof_plugin_for_tool
 from aegis.roe import roe_hash
 from aegis.scope import parse_url
 from aegis.tools import default_registry
@@ -162,6 +163,8 @@ class ProofRunner:
                     "parameters": dict(action.parameters),
                 }
             )
+        plugin = proof_plugin_for_tool("proof.lab_demo", rule_id)
+        contract = plugin_contract_summary(plugin) if plugin is not None else None
         return {
             "finding_id": finding.finding_id,
             "rule_id": rule_id,
@@ -171,6 +174,7 @@ class ProofRunner:
             "actions": entries,
             "run_id": self.run_id,
             "proof_level": finding.proof_level,
+            "proof_contract": contract,
         }
 
     def _load_action(self, action_id: str, finding: Any) -> Action:

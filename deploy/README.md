@@ -16,8 +16,11 @@ smoke, after building `console/dist`), `scripts/kind_smoke.py` (kind deploy
 with `deploy/k8s/overlays/kind`), and the Playwright console suite under
 `tests/e2e/`. The control-plane image copies all of `migrations/` and the Go
 entry point applies each `*.sql` file in sorted order (`0001_init.sql`,
-`0002_job_fence.sql`, `0003_planner.sql`). See `docs/RELEASE.md` for the release, upgrade,
-rollback and backup/restore procedures and the recorded V2-06 cap.
+`0002_job_fence.sql`, `0003_planner.sql`, `0004_identity.sql`). See `docs/RELEASE.md` for the release,
+upgrade, rollback and backup/restore procedures and the recorded V2-06 cap; see
+`docs/OPERATIONS.md` for MFA, SSE tickets, metrics auth, revocation, key rotation,
+retention jobs and TLS. Wave 4 assets (MFA migration 0004, TLS example, metrics token,
+retention/key-rotation scripts) are tested locally only and are **unverified** in a live stack here.
 
 ## Components
 
@@ -147,11 +150,13 @@ kubectl apply -k deploy/k8s
 - **The Go control plane does not emit OTLP spans.** It exports Prometheus
   metrics on `/metrics` and structured request logs (redacted; no secrets).
   Collect spans/metrics from the Python worker and CLI via OTLP, and scrape the
-  control plane with Prometheus. Protect `/metrics` with network policy; the
-  endpoint is not authenticated. A sample scrape configuration is in
+  control plane with Prometheus. `/metrics` requires an admin bearer token or
+  the configured `AEGIS_METRICS_TOKEN` (set it as a placeholder in `.env` or in
+  the `aegis-secrets` Secret); anonymous scrapes return 401. A sample scrape
+  configuration with `authorization.credentials_file` is in
   `observability/prometheus-scrape.example.yaml` (`scrape_configs` job
   `aegis-controlplane`, `metrics_path: /metrics`, target
-  `aegis-controlplane:8080`).
+  `aegis-controlplane:8080`). Put TLS in front and restrict network access too.
 - `observability/grafana-dashboard.json` is a valid Grafana dashboard JSON for
   the control plane metrics (`aegis_runs_total`, `aegis_findings_by_status`,
   `aegis_actions_total`, `aegis_denials_total`, `aegis_queue_depth`,
@@ -176,5 +181,17 @@ PostgreSQL and the evidence store.
   version. Multi-tenant separation relies on tenant columns in the store and must
   be verified before hosting multiple customers on one database.
 - No TLS is configured in the manifests; terminate TLS at the Ingress or a
-  service mesh.
-- Backup/restore procedures and the local key-rotation helper (`aegis evidence rekey` with `--store`/`--store-dsn`) exist, but backup/restore drills, automatic retention/deletion jobs and key-rotation drills on a real host are not included or executed here; see `docs/RELEASE.md` for the documented procedures and the V2-06 cap.
+  service mesh. `deploy/tls/` has a structural nginx TLS example (not tested
+  against a live nginx/certificate here).
+- Browser flows use short-lived single-use SSE stream tickets
+  (`POST /api/v1/events/ticket`), and `?token=` URLs are rejected. Stream tickets
+  and MFA challenges are held in control-plane process memory: the example
+  deployment is single-replica. Multi-replica stream routing is an open cap.
+- Local accounts support TOTP MFA (`migrations/0004_identity.sql`). OIDC/SAML
+  federation is **not implemented** in this wave (explicit cap).
+- Operator retention (`scripts/retention_job.py`) and evidence key rotation
+  (`scripts/rotate_keys.py`) jobs exist with dry-run defaults, path/symlink
+  checks and tests. Backup/restore, revocation, MFA reset, retention and
+  key-rotation drills on a real PostgreSQL/volume/nginx host are documented in
+  `docs/OPERATIONS.md` but were not executed here; see `docs/RELEASE.md` and
+  `docs/DRILLS.md` for local SQLite-only evidence and caps.

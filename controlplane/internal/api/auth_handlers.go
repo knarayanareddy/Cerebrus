@@ -74,6 +74,7 @@ func getDummyHash() string {
 type loginRequest struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
+	Code     string `json:"code"`
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -87,7 +88,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_INPUT", "username and password are required")
 		return
 	}
-	key := strings.ToLower(req.Username) + "|" + clientIP(r)
+	key := strings.ToLower(req.Username) + "|" + s.clientIP(r)
 	if !s.limiter.allow(key) {
 		writeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "too many login attempts; try again later")
 		return
@@ -102,6 +103,34 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "invalid username or password")
 		return
 	}
+	if user.MFAEnabled {
+		// Do not create a session or reset the password limiter until the second
+		// factor is verified. The challenge is short-lived and single-use; it is
+		// never logged.
+		if !s.mfaIssueLimiter.allow("mfaissue|" + user.UserID) {
+			writeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "too many MFA challenges; try again later")
+			return
+		}
+		challenge, expiresAt, err := s.issueMFAChallenge(user.UserID, key)
+		if err != nil {
+			if errors.Is(err, errMFAChallengeLimit) {
+				writeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "too many outstanding MFA challenges")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "could not create MFA challenge")
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"mfa_required": true,
+			"challenge":    challenge,
+			"expires_at":   expiresAt.Format(time.RFC3339),
+		})
+		return
+	}
+	writeSessionLogin(w, r, s, user, key)
+}
+
+func writeSessionLogin(w http.ResponseWriter, r *http.Request, s *Server, user store.User, limiterKeys ...string) {
 	raw, err := auth.NewSessionToken()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "could not create session")
@@ -118,13 +147,18 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "could not create session")
 		return
 	}
-	s.limiter.reset(key)
+	for _, key := range limiterKeys {
+		if key != "" {
+			s.limiter.reset(key)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token":      raw,
 		"token_type": "Bearer",
 		"expires_at": sess.ExpiresAt.Format(time.RFC3339),
 		"user": map[string]any{
 			"user_id": user.UserID, "username": user.Username, "role": user.Role,
+			"mfa_enabled": user.MFAEnabled,
 		},
 	})
 }
@@ -152,6 +186,7 @@ func publicUser(u store.User) map[string]any {
 	return map[string]any{
 		"user_id": u.UserID, "username": u.Username, "role": u.Role,
 		"created_at": u.CreatedAt.Format(time.RFC3339), "disabled": u.Disabled,
+		"mfa_enabled": u.MFAEnabled,
 	}
 }
 
@@ -224,10 +259,10 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 
 func publicToken(t store.APIToken) map[string]any {
 	out := map[string]any{
-		"token_id":  auth.TokenIDFromHash(t.TokenHash),
-		"name":      t.Name,
-		"user_id":   t.UserID,
-		"scopes":    nonNil(t.Scopes),
+		"token_id":   auth.TokenIDFromHash(t.TokenHash),
+		"name":       t.Name,
+		"user_id":    t.UserID,
+		"scopes":     nonNil(t.Scopes),
 		"created_at": t.CreatedAt.Format(time.RFC3339),
 		"revoked_at": nil,
 	}

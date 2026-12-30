@@ -176,6 +176,7 @@ def _initial_state() -> dict:
         "job_counter": 0,
         "disconnect_epoch": 0,
         "block_sse": False,
+        "stream_tickets": {},
     }
 
 
@@ -207,6 +208,29 @@ class State:
             return None
         with self.lock:
             return self.data["tokens"].get(token)
+
+    def issue_stream_ticket(self, user: dict, engagement: str) -> str:
+        raw = "st_" + secrets.token_hex(16)
+        now = time.time()
+        with self.lock:
+            tickets = self.data["stream_tickets"]
+            for key in [k for k, v in tickets.items() if v["expires_at"] <= now]:
+                tickets.pop(key, None)
+            tickets[raw] = {
+                "user": dict(user),
+                "engagement_id": engagement,
+                "expires_at": now + 30.0,
+            }
+        return raw
+
+    def consume_stream_ticket(self, ticket: str | None) -> dict | None:
+        if not ticket:
+            return None
+        with self.lock:
+            item = self.data["stream_tickets"].pop(ticket, None)
+        if item is None or item["expires_at"] <= time.time():
+            return None
+        return item
 
     def add_event(self, event_type: str, data: dict | None = None) -> dict:
         with self.cond:
@@ -613,6 +637,25 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send_json(201, {"token": "aegis_e2e_once", "token_id": "tok_new"})
             return
+        if path == "/api/v1/events/ticket":
+            engagement = str(body.get("engagement_id") or "")
+            if len(engagement) > 128 or any(ch in engagement for ch in " \t\r\n/\\"):
+                self._error(400, "INVALID_INPUT", "invalid engagement_id")
+                return
+            if engagement and engagement != ENGAGEMENT_ID:
+                self._error(404, "ENGAGEMENT_NOT_FOUND", "engagement not found")
+                return
+            ticket = STATE.issue_stream_ticket(user, engagement)
+            self._send_json(
+                201,
+                {
+                    "ticket": ticket,
+                    "token_type": "StreamTicket",
+                    "engagement_id": engagement,
+                    "expires_at": _iso_now(),
+                },
+            )
+            return
         self._error(404, "NOT_FOUND", "unknown route")
 
     def _handle_test_post(self, path: str, body: dict) -> None:
@@ -641,14 +684,28 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- SSE -------------------------------------------------------------
     def _handle_sse(self, query: dict[str, list[str]]) -> None:
-        token = (query.get("token") or [None])[0]
-        user = STATE.user_for(token)
-        if user is None:
-            self._error(401, "UNAUTHORIZED", "authentication required")
+        if (query.get("token") or [""])[0]:
+            self._error(401, "TOKEN_IN_QUERY_FORBIDDEN", "tokens are not accepted in URLs")
             return
-        engagement = (query.get("engagement_id") or [ENGAGEMENT_ID])[0]
+        engagement = (query.get("engagement_id") or [""])[0]
+        ticket = (query.get("ticket") or [None])[0]
+        if ticket:
+            item = STATE.consume_stream_ticket(ticket)
+            if item is None:
+                self._error(401, "STREAM_TICKET_INVALID", "ticket is invalid, expired, or already used")
+                return
+            if engagement != item["engagement_id"]:
+                self._error(401, "STREAM_TICKET_BINDING_MISMATCH", "ticket is bound to a different engagement")
+                return
+            user = item["user"]
+        else:
+            user = STATE.user_for(self._bearer())
+            if user is None:
+                self._error(401, "UNAUTHORIZED", "authentication required")
+                return
         try:
-            last_id = int(self.headers.get("Last-Event-ID") or "0")
+            raw_last = self.headers.get("Last-Event-ID") or (query.get("after_seq") or ["0"])[0] or "0"
+            last_id = int(raw_last)
         except ValueError:
             last_id = 0
         self.send_response(200)
@@ -666,18 +723,17 @@ class Handler(BaseHTTPRequestHandler):
                         STATE.cond.wait(timeout=0.2)
                     if STATE.data["disconnect_epoch"] != epoch:
                         break
-                    pending = [
-                        event
-                        for event in STATE.data["events"]
-                        if event["seq"] > sent and event.get("engagement_id") in (engagement, "", None)
-                    ]
+                    def _matches(event: dict) -> bool:
+                        if event["seq"] <= sent:
+                            return False
+                        if engagement:
+                            return event.get("engagement_id") in (engagement, "", None)
+                        return True
+
+                    pending = [event for event in STATE.data["events"] if _matches(event)]
                     if not pending:
                         STATE.cond.wait(timeout=5.0)
-                        pending = [
-                            event
-                            for event in STATE.data["events"]
-                            if event["seq"] > sent and event.get("engagement_id") in (engagement, "", None)
-                        ]
+                        pending = [event for event in STATE.data["events"] if _matches(event)]
                 for event in pending:
                     payload = dict(event)
                     payload.setdefault("data", {})

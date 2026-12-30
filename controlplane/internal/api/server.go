@@ -4,6 +4,7 @@ package api
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -30,39 +31,65 @@ const (
 
 // Config holds runtime settings from the environment.
 type Config struct {
-	ListenAddr             string
-	ConsoleDir             string
-	RunsDir                string
-	BootstrapAdminUser     string
-	BootstrapAdminPassword string
-	MigrationsPath         string
-	SSEPollInterval        time.Duration
-	SSEHeartbeat           time.Duration
-	DevInsecureHTTP        bool
+	ListenAddr                   string
+	ConsoleDir                   string
+	RunsDir                      string
+	BootstrapAdminUser           string
+	BootstrapAdminPassword       string
+	MigrationsPath               string
+	SSEPollInterval              time.Duration
+	SSEHeartbeat                 time.Duration
+	StreamTicketTTL              time.Duration
+	MFAChallengeTTL              time.Duration
+	MetricsToken                 string
+	MFAKey                       []byte
+	TrustedProxyCIDRs            []string
+	MaxStreamTicketsPerPrincipal int
+	MaxStreamTicketsTotal        int
+	MaxMFAChallengesPerUser      int
+	MaxMFAChallengesTotal        int
+	DevInsecureHTTP              bool
 }
 
 // DefaultConfig returns safe local defaults.
 func DefaultConfig() Config {
 	return Config{
-		ListenAddr:      "127.0.0.1:8080",
-		ConsoleDir:      "../console/dist",
-		RunsDir:         "./runs",
-		SSEPollInterval: 750 * time.Millisecond,
-		SSEHeartbeat:    15 * time.Second,
+		ListenAddr:                   "127.0.0.1:8080",
+		ConsoleDir:                   "../console/dist",
+		RunsDir:                      "./runs",
+		SSEPollInterval:              750 * time.Millisecond,
+		SSEHeartbeat:                 15 * time.Second,
+		StreamTicketTTL:              30 * time.Second,
+		MFAChallengeTTL:              5 * time.Minute,
+		MaxStreamTicketsPerPrincipal: 20,
+		MaxStreamTicketsTotal:        500,
+		MaxMFAChallengesPerUser:      5,
+		MaxMFAChallengesTotal:        500,
 	}
 }
 
 // Server is the control-plane HTTP server.
 type Server struct {
-	store   store.Store
-	cfg     Config
-	mux     *http.ServeMux
-	limiter *loginLimiter
-	metrics *metrics
-	logger  *log.Logger
-	now     func() time.Time
-	handler http.Handler
+	store           store.Store
+	cfg             Config
+	mux             *http.ServeMux
+	limiter         *loginLimiter
+	ticketLimiter   *loginLimiter
+	mfaIssueLimiter *loginLimiter
+	metrics         *metrics
+	logger          *log.Logger
+	now             func() time.Time
+	handler         http.Handler
+	trustedProxies  []*net.IPNet
+
+	ticketsMu     sync.Mutex
+	streamTickets map[string]streamTicket
+	mfaMu         sync.Mutex
+	mfaChallenges map[string]mfaChallenge
 }
+
+// randRead is injectable in tests to exercise fail-closed randomness paths.
+var randRead = rand.Read
 
 type ctxKey string
 
@@ -101,14 +128,37 @@ func New(st store.Store, cfg Config) *Server {
 	if cfg.SSEHeartbeat <= 0 {
 		cfg.SSEHeartbeat = DefaultConfig().SSEHeartbeat
 	}
+	if cfg.StreamTicketTTL <= 0 {
+		cfg.StreamTicketTTL = DefaultConfig().StreamTicketTTL
+	}
+	if cfg.MFAChallengeTTL <= 0 {
+		cfg.MFAChallengeTTL = DefaultConfig().MFAChallengeTTL
+	}
+	if cfg.MaxStreamTicketsPerPrincipal <= 0 {
+		cfg.MaxStreamTicketsPerPrincipal = DefaultConfig().MaxStreamTicketsPerPrincipal
+	}
+	if cfg.MaxStreamTicketsTotal <= 0 {
+		cfg.MaxStreamTicketsTotal = DefaultConfig().MaxStreamTicketsTotal
+	}
+	if cfg.MaxMFAChallengesPerUser <= 0 {
+		cfg.MaxMFAChallengesPerUser = DefaultConfig().MaxMFAChallengesPerUser
+	}
+	if cfg.MaxMFAChallengesTotal <= 0 {
+		cfg.MaxMFAChallengesTotal = DefaultConfig().MaxMFAChallengesTotal
+	}
 	s := &Server{
-		store:   st,
-		cfg:     cfg,
-		mux:     http.NewServeMux(),
-		limiter: newLoginLimiter(5, time.Minute),
-		metrics: newMetrics(),
-		logger:  log.New(os.Stderr, "", 0),
-		now:     func() time.Time { return time.Now().UTC() },
+		store:           st,
+		cfg:             cfg,
+		mux:             http.NewServeMux(),
+		limiter:         newLoginLimiter(5, time.Minute),
+		ticketLimiter:   newLoginLimiter(30, time.Minute),
+		mfaIssueLimiter: newLoginLimiter(10, time.Minute),
+		metrics:         newMetrics(),
+		logger:          log.New(os.Stderr, "", 0),
+		now:             func() time.Time { return time.Now().UTC() },
+		streamTickets:   map[string]streamTicket{},
+		mfaChallenges:   map[string]mfaChallenge{},
+		trustedProxies:  parseTrustedProxies(cfg.TrustedProxyCIDRs),
 	}
 	s.routes()
 	s.handler = s.wrap(s.mux)
@@ -130,6 +180,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /readyz", s.handleReady)
 	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
+	s.mux.HandleFunc("POST /api/v1/auth/mfa", s.handleMFAChallenge)
 
 	// Auth / identity.
 	s.mux.Handle("POST /api/v1/auth/logout", s.require(auth.PermRead, s.handleLogout))
@@ -139,6 +190,9 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /api/v1/tokens", s.require(auth.PermRead, s.handleListTokens))
 	s.mux.Handle("POST /api/v1/tokens", s.require(auth.PermRead, s.handleCreateToken))
 	s.mux.Handle("DELETE /api/v1/tokens/{id}", s.require(auth.PermRead, s.handleRevokeToken))
+	s.mux.Handle("POST /api/v1/users/{id}/mfa/enroll", s.require(auth.PermRead, s.handleMFAEnroll))
+	s.mux.Handle("POST /api/v1/users/{id}/mfa/confirm", s.require(auth.PermRead, s.handleMFAConfirm))
+	s.mux.Handle("DELETE /api/v1/users/{id}/mfa", s.require(auth.PermRead, s.handleMFADisable))
 
 	// Engagements.
 	s.mux.Handle("GET /api/v1/engagements", s.require(auth.PermRead, s.handleListEngagements))
@@ -172,6 +226,7 @@ func (s *Server) routes() {
 
 	// Events.
 	s.mux.Handle("GET /api/v1/events", s.require(auth.PermRead, s.handleListEvents))
+	s.mux.Handle("POST /api/v1/events/ticket", s.require(auth.PermRead, s.handleEventsTicket))
 	s.mux.HandleFunc("GET /api/v1/events/stream", s.handleSSE)
 
 	// GraphQL.
@@ -213,7 +268,7 @@ func (sr *statusRecorder) Flush() {
 
 func newRequestID() string {
 	buf := make([]byte, 12)
-	if _, err := rand.Read(buf); err != nil {
+	if _, err := randRead(buf); err != nil {
 		return fmt.Sprintf("req-%d", time.Now().UnixNano())
 	}
 	return "req_" + hex.EncodeToString(buf)
@@ -308,6 +363,23 @@ func (s *Server) require(perm auth.Permission, next http.HandlerFunc) http.Handl
 		defer cancel()
 		next(w, r.WithContext(ctx))
 	})
+}
+
+// authorizeMetrics allows an admin bearer token or the configured metrics
+// token. Unauthenticated scrapes fail closed.
+func (s *Server) authorizeMetrics(r *http.Request) bool {
+	token := bearerToken(r)
+	if token == "" {
+		return false
+	}
+	if s.cfg.MetricsToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.MetricsToken)) == 1 {
+		return true
+	}
+	p, err := s.authenticate(r.Context(), token)
+	if err != nil {
+		return false
+	}
+	return auth.Allowed(p.Role, auth.PermAdmin)
 }
 
 func bearerToken(r *http.Request) string {
@@ -446,12 +518,77 @@ func queryOffset(r *http.Request) int {
 	return n
 }
 
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
+func parseTrustedProxies(cidrs []string) []*net.IPNet {
+	out := make([]*net.IPNet, 0, len(cidrs))
+	for _, raw := range cidrs {
+		text := strings.TrimSpace(raw)
+		if text == "" {
+			continue
+		}
+		_, network, err := net.ParseCIDR(text)
+		if err != nil {
+			// Invalid values never become trusted; fail closed.
+			continue
+		}
+		out = append(out, network)
 	}
-	return host
+	return out
+}
+
+func peerIP(r *http.Request) net.IP {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err != nil {
+		host = strings.TrimSpace(r.RemoteAddr)
+	}
+	return net.ParseIP(host)
+}
+
+func (s *Server) isTrustedProxy(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	for _, network := range s.trustedProxies {
+		if network.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// clientIP returns the address used for rate limiting and audit keys. A direct
+// peer is authoritative unless it is a configured trusted proxy; only then is
+// the right-most untrusted X-Forwarded-For hop used, bounded and validated.
+// Spoofed headers from untrusted peers are ignored.
+func (s *Server) clientIP(r *http.Request) string {
+	remote := peerIP(r)
+	if remote == nil {
+		return "unknown"
+	}
+	if !s.isTrustedProxy(remote) {
+		return remote.String()
+	}
+	raw := r.Header.Get("X-Forwarded-For")
+	if raw == "" || len(raw) > 2048 {
+		return remote.String()
+	}
+	parts := strings.Split(raw, ",")
+	if len(parts) > 16 {
+		return remote.String()
+	}
+	chain := make([]net.IP, 0, len(parts))
+	for _, part := range parts {
+		ip := net.ParseIP(strings.TrimSpace(part))
+		if ip == nil {
+			return remote.String()
+		}
+		chain = append(chain, ip)
+	}
+	for i := len(chain) - 1; i >= 0; i-- {
+		if !s.isTrustedProxy(chain[i]) {
+			return chain[i].String()
+		}
+	}
+	return chain[0].String()
 }
 
 func (s *Server) ensureRunsDir() error {

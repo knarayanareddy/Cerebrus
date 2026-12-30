@@ -10,6 +10,46 @@ Cerebrus implements patterns from Decepticon, PentAGI, ARTEX and Strix. It is no
 drop-in replacement for any of them and does not bundle their runtimes. No upstream
 code, prompt, or skill was copied; see `docs/PROVENANCE.md`.
 
+## v2 status (2026-12-30) — read with the v1.0 matrix below
+
+The capability matrix below is the **v1.0 baseline snapshot** (pinned upstream sources
+as of 2026-12-29). It is not rewritten here; the ordered v2 work and its status are
+tracked in `docs/ROADMAP_V2.md` and the v2 contracts (`docs/ARCHITECTURE_V1.md`,
+`docs/ARCHITECTURE_V2.md`, `docs/ARCHITECTURE_V4.md`). Status after Wave 4:
+
+- **Wave 1 (V2-01, V2-02, V2-05):** closed; truth/positioning, evaluation contract and
+truncation visibility delivered.
+- **Wave 2 (V2-03, V2-04, V2-06):** closed with caps; job fencing/idempotency, crypto/
+sandbox/evidence/port-scope hardening, release/CI/deploy assets delivered. Docker builds,
+Compose/kind, Playwright E2E, GitHub Actions runs and upgrade/rollback/backup/restore
+drills remain unverified here.
+- **Wave 3 (V2-07..V2-10):** closed at round 3 of the critic loop with caps; durable
+planner/frontier/graph state, optional autonomous engine, versioned memory, recording
+forward proxy, draft browser manifest, pinned tool manifests and reversible proof
+harnesses delivered. Not a MITM/TLS proxy; no PTY/tmux containers or operator browser
+take-over; in-band canary only; memory benchmark not run; live services/PostgreSQL/
+Docker unverified here.
+- **Wave 4 (V2-11..V2-15):** implemented with explicit caps recorded in
+`docs/ROADMAP_V2.md`, `docs/ARCHITECTURE_V4.md`, `docs/OPERATIONS.md`,
+`docs/SUPPLY_CHAIN.md`, `docs/DRILLS.md` and `docs/BENCHMARKS.md`: per-class proof
+plugin contracts and AST-class static rules (V2-11), frozen local evaluation result
+publishing (V2-12), SSE stream tickets/metrics protection/tenancy tests and data
+retention/key-rotation tooling (V2-13), fuzz/race/coverage/supply-chain/upgrade checks
+(V2-14) and local SQLite chaos/scale drills (V2-15).
+
+**Published evaluation result (local smoke only):**
+`releases/benchmarks/v2.0.0-rc.1/local-lab-smoke-3872c3bb.json`, source commit
+`3872c3bb44269e07f0006b99e4bfe01f73ad271d` (clean tree), SHA-256
+`56c2f35e66ffe252b8ece8715d7c5e25ac6c368a0874fd8903a41f12d3045cad`
+(blind: 2 passed, 1 unsupported, 0 failed/incomplete/error; hinted: 1 passed).
+This is a deterministic local fixture contract result, **not** a comparative result. Reference-project
+baselines (Decepticon, PentAGI, ARTEX, Strix) and the XBOW 104-challenge track were
+**not run**; no parity, comparative or XBOW score is claimed. Live GitHub draft PR
+publish (V2-11), live PostgreSQL/pgvector multi-worker and Docker/Kubernetes drills
+(V2-13..V2-15), GitHub Actions workflows and live provider/browser/tool binaries
+remain **unverified** in this environment. OIDC/SAML and MFA limits are recorded in
+`docs/OPERATIONS.md`.
+
 ## Pinned comparison baseline
 
 Pins were observed together with `git ls-remote <url>.git HEAD refs/heads/main` at
@@ -31,9 +71,16 @@ were replaced. Re-verify claims before comparing against a newer commit.
 
 Three layers, kept separate. Do not read one as another:
 
+**v2 supersession note:** this section and the matrix below are the v1.0 baseline
+snapshot (2026-12-29). Waves 1-4 delivered the v2 status block above; where a row
+still describes v1.0 absence (planner state, proof harnesses, MFA/SSE tickets,
+AST rules, frozen local result, retention tooling, fuzz/coverage gates, local
+chaos/scale drills), read the v2 status block and the recorded caps as current.
+
 1. **Default deterministic scanner** (no LLM, runs today): signed RoE, deterministic
    admission gate, R0/R1 tools (`source.list`, `source.read`, `code.scan` with nine
-   line regexes in `aegis/tools.py`, passive `http.observe` with GET/HEAD), R2
+   regex rules plus four `AEGIS-AST-*` AST rules in `aegis/tools.py` and
+   `aegis/static_analysis.py`, passive `http.observe` with GET/HEAD), R2
    `http.active_probe` and sandbox terminal/Python sessions, R3 `proof.lab_demo` for
    one SHA-256-pinned lab fixture, finding lifecycle, reports, constrained remediation
    for four rules, and clean retest. Fixed four-role sequence in
@@ -120,3 +167,5 @@ a fake-tested or optional external integration), **deferred** (not built), **rej
 The merged, ordered plan that closes these gaps is `docs/ROADMAP_V2.md` (15 items,
 4 phases). The expert review loop is `docs/EXPERTS_V2.md`. Every row in the capability
 matrix names its roadmap item so "status in v1.0" and "planned in v2" stay separate.
+The v2 status block above records what Waves 1-4 delivered and the caps that remain;
+the v1.0 rows below are kept as the historical baseline snapshot.

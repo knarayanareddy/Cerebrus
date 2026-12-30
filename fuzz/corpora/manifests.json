@@ -1,0 +1,26 @@
+{
+  "corpus_version": 1,
+  "target": "manifest",
+  "cases": [
+    "{}",
+    "[]",
+    "null",
+    "{\"schema_version\":\"1.0\"}",
+    "{\"schema_version\":\"1.0\",\"files\":{},\"artifacts\":[]}",
+    "{\"schema_version\":\"1.0\",\"files\":{\"../escape\":\"00\"},\"artifacts\":[]}",
+    "{\"schema_version\":\"1.0\",\"files\":{\"/abs/path\":\"00\"},\"artifacts\":[]}",
+    "{\"schema_version\":\"1.0\",\"files\":{\"a/../b\":\"00\"},\"artifacts\":[]}",
+    "{\"schema_version\":\"1.0\",\"files\":{},\"artifacts\":[{}]}",
+    "{\"schema_version\":\"1.0\",\"files\":{},\"artifacts\":[{\"evidence_id\":\"ev_1\",\"sha256\":\"00\",\"redacted_sha256\":\"00\"}]}",
+    "{\"schema_version\":\"1.0\",\"engagement_id\":\"eng\",\"tenant_id\":\"t1\",\"files\":{},\"artifacts\":[]}",
+    "{\"schema_version\":\"1.0\",\"engagement_id\":\"eng\",\"tenant_id\":\"t1\",\"files\":{},\"artifacts\":[{\"evidence_id\":\"ev_1\",\"engagement_id\":\"other\",\"tenant_id\":\"t1\",\"sha256\":\"00\",\"redacted_sha256\":\"00\"}]}",
+    "{\"schema_version\":\"1.0\",\"encrypted\":true,\"files\":{},\"artifacts\":[]}",
+    "{\"signature\":\"hmac-sha256:nothex\"}",
+    "{\"signature\":\"ed25519:\"}",
+    "{\"files\":{\"meta/x.json\":123}}",
+    "{\"files\":null}",
+    "{\"artifacts\":\"not-a-list\"}",
+    "{\"artifacts\":[null]}",
+    "{\"artifacts\":[{\"evidence_id\":\"ev\",\"sha256\":\"a\",\"redacted_sha256\":\"b\",\"encrypted\":true}]}"
+  ]
+}

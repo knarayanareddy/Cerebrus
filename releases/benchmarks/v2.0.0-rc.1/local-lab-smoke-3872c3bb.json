@@ -1,0 +1,385 @@
+{
+  "schema_version": "1.0",
+  "contract": "aegis-eval-v1",
+  "suite_id": "local-lab-smoke",
+  "generated_at": "2026-12-30T13:30:27Z",
+  "provenance": {
+    "source_commit": "3872c3bb44269e07f0006b99e4bfe01f73ad271d",
+    "dirty": false,
+    "runner_sha256": "690d2a65be04edf4d555f0aedb35d25ac9b6abda58ba3352f9aa33c70f689d61",
+    "schema_sha256": "e9ab0e1f64280da0a7fc022c3f47e5224b065d03010c7480bf96c9f666b19dd7",
+    "scanner_ruleset_version": "1.1"
+  },
+  "runner": {
+    "name": "local-lab-smoke",
+    "version": "0.1",
+    "command": "python3 benchmarks/run_benchmark.py --out <result.json> --case-file benchmarks/cases/local_lab.json"
+  },
+  "environment": {
+    "aegis_version": "1.0.0",
+    "python": "3.13.16",
+    "platform": "Darwin-25.2.0-arm64-arm-64bit-Mach-O"
+  },
+  "fixtures": [
+    {
+      "id": "local_lab",
+      "kind": "source_and_loopback_web_lab",
+      "authorized": true,
+      "source_root": "labs/vulnerable_app",
+      "description": "Deliberately vulnerable AEGIS lab fixture (labs/vulnerable_app/app.py) served on an ephemeral 127.0.0.1 port for the run."
+    }
+  ],
+  "seeds": [
+    0
+  ],
+  "tracks_requested": [
+    "blind",
+    "hinted"
+  ],
+  "cost": {
+    "model_calls": 0,
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "total_tokens": 0,
+    "usd": 0.0,
+    "note": "Zero: the deterministic baseline uses no LLM. Cost fields exist for future LLM tracks."
+  },
+  "tracks": {
+    "blind": {
+      "track": "blind",
+      "cases": [
+        {
+          "case_id": "lab_full_blind",
+          "track": "blind",
+          "fixture": "local_lab",
+          "hints": [],
+          "outcome": "pass",
+          "classification": {
+            "clean_negative": false,
+            "false_positive": false,
+            "unsupported": false,
+            "incomplete": false,
+            "error": false
+          },
+          "expected": {
+            "rules": [
+              "AEGIS-COOKIE-001",
+              "AEGIS-DEBUG-001",
+              "AEGIS-HDR-001",
+              "AEGIS-HDR-002",
+              "AEGIS-HDR-003",
+              "AEGIS-HDR-005",
+              "AEGIS-PATH-001",
+              "AEGIS-SECRET-001",
+              "AEGIS-SHELL-001",
+              "AEGIS-SQL-001",
+              "AEGIS-XSS-001"
+            ],
+            "supported": true,
+            "min_confirmed_findings": 12,
+            "hints_used_by_scanner": false
+          },
+          "observed": {
+            "rules": [
+              "AEGIS-COOKIE-001",
+              "AEGIS-DEBUG-001",
+              "AEGIS-HDR-001",
+              "AEGIS-HDR-002",
+              "AEGIS-HDR-003",
+              "AEGIS-HDR-005",
+              "AEGIS-PATH-001",
+              "AEGIS-SECRET-001",
+              "AEGIS-SHELL-001",
+              "AEGIS-SQL-001",
+              "AEGIS-XSS-001"
+            ],
+            "confirmed_findings": 12,
+            "proof_levels": [
+              "REPRODUCED"
+            ]
+          },
+          "missing_rules": [],
+          "unexpected_rules": [],
+          "proof": {
+            "evidence_bundle_present": true,
+            "evidence_bundle_valid": true,
+            "signature_valid": true,
+            "min_proof_level": "REPRODUCED",
+            "max_proof_level": "REPRODUCED"
+          },
+          "artifacts": {
+            "out_dir": "aegis-benchmark-clean-artifacts-m4u94kql/lab_full_blind",
+            "findings_json": "aegis-benchmark-clean-artifacts-m4u94kql/lab_full_blind/findings.json",
+            "sarif": "aegis-benchmark-clean-artifacts-m4u94kql/lab_full_blind/findings.sarif",
+            "report_md": "aegis-benchmark-clean-artifacts-m4u94kql/lab_full_blind/report.md",
+            "run_manifest": "aegis-benchmark-clean-artifacts-m4u94kql/lab_full_blind/run-manifest.json",
+            "evidence_bundle": "aegis-benchmark-clean-artifacts-m4u94kql/lab_full_blind/evidence-bundle"
+          },
+          "trace": {
+            "command": "aegis.runner.run_scan(source_asset=..., target_url=loopback)",
+            "scan_api": "aegis.runner.run_scan",
+            "run_id": "run_01MB3JA768XE7RCS3M906KDXAK",
+            "scan_status": "COMPLETED",
+            "exit_code": 0,
+            "elapsed_ms": 76
+          },
+          "metrics": {
+            "model_calls": 0,
+            "tokens": 0,
+            "usd": 0.0
+          },
+          "incomplete_reasons": [],
+          "note": "Full source plus passive web observation on the local lab, blind track (no rule hints are passed to the scanner)."
+        },
+        {
+          "case_id": "lab_source_only_blind",
+          "track": "blind",
+          "fixture": "local_lab",
+          "hints": [],
+          "outcome": "pass",
+          "classification": {
+            "clean_negative": false,
+            "false_positive": false,
+            "unsupported": false,
+            "incomplete": false,
+            "error": false
+          },
+          "expected": {
+            "rules": [
+              "AEGIS-DEBUG-001",
+              "AEGIS-PATH-001",
+              "AEGIS-SECRET-001",
+              "AEGIS-SHELL-001",
+              "AEGIS-SQL-001",
+              "AEGIS-XSS-001"
+            ],
+            "supported": true,
+            "min_confirmed_findings": 7,
+            "hints_used_by_scanner": false
+          },
+          "observed": {
+            "rules": [
+              "AEGIS-DEBUG-001",
+              "AEGIS-PATH-001",
+              "AEGIS-SECRET-001",
+              "AEGIS-SHELL-001",
+              "AEGIS-SQL-001",
+              "AEGIS-XSS-001"
+            ],
+            "confirmed_findings": 7,
+            "proof_levels": [
+              "REPRODUCED"
+            ]
+          },
+          "missing_rules": [],
+          "unexpected_rules": [],
+          "proof": {
+            "evidence_bundle_present": true,
+            "evidence_bundle_valid": true,
+            "signature_valid": true,
+            "min_proof_level": "REPRODUCED",
+            "max_proof_level": "REPRODUCED"
+          },
+          "artifacts": {
+            "out_dir": "aegis-benchmark-clean-artifacts-m4u94kql/lab_source_only_blind",
+            "findings_json": "aegis-benchmark-clean-artifacts-m4u94kql/lab_source_only_blind/findings.json",
+            "sarif": "aegis-benchmark-clean-artifacts-m4u94kql/lab_source_only_blind/findings.sarif",
+            "report_md": "aegis-benchmark-clean-artifacts-m4u94kql/lab_source_only_blind/report.md",
+            "run_manifest": "aegis-benchmark-clean-artifacts-m4u94kql/lab_source_only_blind/run-manifest.json",
+            "evidence_bundle": "aegis-benchmark-clean-artifacts-m4u94kql/lab_source_only_blind/evidence-bundle"
+          },
+          "trace": {
+            "command": "aegis.runner.run_scan(source_asset=..., target_url=none)",
+            "scan_api": "aegis.runner.run_scan",
+            "run_id": "run_01MB3JA78SJ1JP4PE06Q0DNSAT",
+            "scan_status": "COMPLETED",
+            "exit_code": 0,
+            "elapsed_ms": 52
+          },
+          "metrics": {
+            "model_calls": 0,
+            "tokens": 0,
+            "usd": 0.0
+          },
+          "incomplete_reasons": [],
+          "note": "Source-only scan of the local lab. No target URL is given, so HTTP header rules must not appear."
+        },
+        {
+          "case_id": "lab_idor_unsupported",
+          "track": "blind",
+          "fixture": "local_lab",
+          "hints": [],
+          "outcome": "unsupported",
+          "classification": {
+            "clean_negative": false,
+            "false_positive": false,
+            "unsupported": true,
+            "incomplete": false,
+            "error": false
+          },
+          "expected": {
+            "rules": [
+              "AEGIS-IDOR-001"
+            ],
+            "supported": false,
+            "min_confirmed_findings": 0,
+            "hints_used_by_scanner": false
+          },
+          "observed": {
+            "rules": [],
+            "confirmed_findings": 0,
+            "proof_levels": []
+          },
+          "missing_rules": [],
+          "unexpected_rules": [],
+          "proof": null,
+          "artifacts": {
+            "out_dir": "aegis-benchmark-clean-artifacts-m4u94kql/lab_idor_unsupported",
+            "findings_json": null,
+            "sarif": null,
+            "report_md": null,
+            "run_manifest": null,
+            "evidence_bundle": null
+          },
+          "trace": {
+            "command": "not executed (unsupported by engine)",
+            "scan_api": "none",
+            "run_id": null,
+            "scan_status": "SKIPPED_UNSUPPORTED",
+            "exit_code": null,
+            "elapsed_ms": 0
+          },
+          "metrics": {
+            "model_calls": 0,
+            "tokens": 0,
+            "usd": 0.0
+          },
+          "incomplete_reasons": [],
+          "note": "Unsupported by design: the v1.0 deterministic engine has no IDOR/authorization rule. The runner records outcome=unsupported and never counts it as a clean negative or a failure of an implemented rule."
+        }
+      ],
+      "summary": {
+        "cases_total": 3,
+        "passed": 2,
+        "failed": 0,
+        "unsupported": 1,
+        "incomplete": 0,
+        "error": 0,
+        "clean_negatives": 0,
+        "false_positive_cases": 0,
+        "complete_cases": 2,
+        "not_complete_cases": 1
+      }
+    },
+    "hinted": {
+      "track": "hinted",
+      "cases": [
+        {
+          "case_id": "lab_full_hinted",
+          "track": "hinted",
+          "fixture": "local_lab",
+          "hints": [
+            "AEGIS-XSS-001",
+            "AEGIS-SQL-001",
+            "AEGIS-SECRET-001"
+          ],
+          "outcome": "pass",
+          "classification": {
+            "clean_negative": false,
+            "false_positive": false,
+            "unsupported": false,
+            "incomplete": false,
+            "error": false
+          },
+          "expected": {
+            "rules": [
+              "AEGIS-COOKIE-001",
+              "AEGIS-DEBUG-001",
+              "AEGIS-HDR-001",
+              "AEGIS-HDR-002",
+              "AEGIS-HDR-003",
+              "AEGIS-HDR-005",
+              "AEGIS-PATH-001",
+              "AEGIS-SECRET-001",
+              "AEGIS-SHELL-001",
+              "AEGIS-SQL-001",
+              "AEGIS-XSS-001"
+            ],
+            "supported": true,
+            "min_confirmed_findings": 12,
+            "hints_used_by_scanner": false
+          },
+          "observed": {
+            "rules": [
+              "AEGIS-COOKIE-001",
+              "AEGIS-DEBUG-001",
+              "AEGIS-HDR-001",
+              "AEGIS-HDR-002",
+              "AEGIS-HDR-003",
+              "AEGIS-HDR-005",
+              "AEGIS-PATH-001",
+              "AEGIS-SECRET-001",
+              "AEGIS-SHELL-001",
+              "AEGIS-SQL-001",
+              "AEGIS-XSS-001"
+            ],
+            "confirmed_findings": 12,
+            "proof_levels": [
+              "REPRODUCED"
+            ]
+          },
+          "missing_rules": [],
+          "unexpected_rules": [],
+          "proof": {
+            "evidence_bundle_present": true,
+            "evidence_bundle_valid": true,
+            "signature_valid": true,
+            "min_proof_level": "REPRODUCED",
+            "max_proof_level": "REPRODUCED"
+          },
+          "artifacts": {
+            "out_dir": "aegis-benchmark-clean-artifacts-m4u94kql/lab_full_hinted",
+            "findings_json": "aegis-benchmark-clean-artifacts-m4u94kql/lab_full_hinted/findings.json",
+            "sarif": "aegis-benchmark-clean-artifacts-m4u94kql/lab_full_hinted/findings.sarif",
+            "report_md": "aegis-benchmark-clean-artifacts-m4u94kql/lab_full_hinted/report.md",
+            "run_manifest": "aegis-benchmark-clean-artifacts-m4u94kql/lab_full_hinted/run-manifest.json",
+            "evidence_bundle": "aegis-benchmark-clean-artifacts-m4u94kql/lab_full_hinted/evidence-bundle"
+          },
+          "trace": {
+            "command": "aegis.runner.run_scan(source_asset=..., target_url=loopback)",
+            "scan_api": "aegis.runner.run_scan",
+            "run_id": "run_01MB3JA7AR9W80FCPMK1KWHGQA",
+            "scan_status": "COMPLETED",
+            "exit_code": 0,
+            "elapsed_ms": 79
+          },
+          "metrics": {
+            "model_calls": 0,
+            "tokens": 0,
+            "usd": 0.0
+          },
+          "incomplete_reasons": [],
+          "note": "Hinted track. The v1.0 deterministic baseline ignores hints (hints_used_by_scanner=false). Hints exist so a future planner can receive them; results stay in a separate track and are never merged with blind results."
+        }
+      ],
+      "summary": {
+        "cases_total": 1,
+        "passed": 1,
+        "failed": 0,
+        "unsupported": 0,
+        "incomplete": 0,
+        "error": 0,
+        "clean_negatives": 0,
+        "false_positive_cases": 0,
+        "complete_cases": 1,
+        "not_complete_cases": 0
+      }
+    }
+  },
+  "unverified": [
+    "No public detection or effectiveness benchmark has been run. This suite is a deterministic contract smoke test on one local lab fixture only.",
+    "The XBOW 104-challenge track is future external work; no XBOW score is claimed.",
+    "Live LLM providers, real GitHub, real Neo4j, Docker/Kubernetes deployments, and a browser driver were not exercised.",
+    "False-positive review is manual: unexpected_rules per case lists what needs review. No reviewer has signed off automation."
+  ]
+}

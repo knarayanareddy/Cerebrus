@@ -1,0 +1,22 @@
+{
+  "corpus_version": 1,
+  "target": "crypto",
+  "cases": [
+    "",
+    "00",
+    "ff",
+    "AEGIS1",
+    "AEGIS2",
+    "AEGIS2chacha20-poly1305:v2:pure",
+    "AEGIS1AAAAAAAAAAAAAAAAAAAAAAAA",
+    "signature",
+    "ed25519:",
+    "ed25519:00",
+    "hmac-sha256:",
+    "not-a-signature",
+    "-----BEGIN PUBLIC KEY-----",
+    "\u0000\u0001\u0002\u0003",
+    "//////////////////////////////////////////",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  ]
+}

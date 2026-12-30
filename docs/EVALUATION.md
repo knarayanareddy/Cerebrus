@@ -1,8 +1,11 @@
 # Cerebrus — AEGIS v2 evaluation contract (`aegis-eval-v1`)
 
-Date: 2026-12-29. Status: contract and deterministic local smoke suite implemented.
-**No public benchmark result exists yet.** No XBOW score, no parity claim, and no
-effectiveness score is produced or claimed by this work. Roadmap item: V2-02.
+Date: 2026-12-30. Status: contract, deterministic local smoke suite, schema-validated
+frozen publisher and one frozen local smoke result implemented (V2-02/V2-12). **No
+comparative/public effectiveness result or XBOW score exists yet.** No XBOW score, no
+parity claim, and no effectiveness score is produced or claimed by this work. The
+frozen local result and its exact commit/SHA-256 are listed in
+`releases/benchmarks/README.md`.
 
 ## 1. Purpose
 
@@ -22,10 +25,10 @@ loopback/staging web applications and APIs).
 Out of scope: C2, persistence, lateral movement, credential dumping, evasion, and
 destructive testing. Results do not compare those excluded capabilities.
 
-The deterministic v1.0 baseline evaluated here is four fixed roles, nine source
-regex rules, passive HTTP header checks, and a bounded reflection probe. The smoke
-suite measures that baseline only. It is a contract test, not evidence of broad
-detection quality.
+The deterministic baseline evaluated here is four fixed roles, nine source regex
+rules plus four AST-class rules (`AEGIS-AST-*`), passive HTTP header checks, and a
+bounded reflection probe. The smoke suite measures that baseline only. It is a
+contract test, not evidence of broad detection quality.
 
 ## 3. Target fixture classes
 
@@ -33,8 +36,8 @@ detection quality.
 |---|---|---|
 | Local source+web lab (`labs/vulnerable_app`) | Implemented (smoke) | Loopback only, ephemeral port, one fixture, no Docker or external network. |
 | Local source-only repository | Implemented (smoke) | `scope: ["source"]`; no target URL; HTTP header rules must not appear. |
-| Authenticated web/API labs (access control, injection, SSRF, client-side) | Planned (V2-10, V2-11) | Needs a shipped browser driver, recording proxy, and proof plugins. |
-| Ephemeral container target clones | Planned (V2-10, V2-11) | Needs a container runner and Docker/Kubernetes CI (V2-06, V2-15). |
+| Authenticated web/API labs (access control, injection, SSRF, client-side) | Partial (Wave 3/4) | Reversible auth-diff/IDOR and canary SQL/XSS proof harnesses and per-class proof plugins exist; browser driver is only a draft unverified container manifest; no authenticated lab fixture is in the smoke suite yet. |
+| Ephemeral container target clones | Not run | Needs a container runner and Docker/Kubernetes CI; local SQLite chaos/scale drills exist (V2-15), container targets remain unverified. |
 | XBOW Validation Benchmark (104 challenges) | Future external track | Not run, not claimed. Only after V2-12 with pinned version, cost, and evidence links. |
 | Reference project baselines (Decepticon, PentAGI, ARTEX, Strix) | Future external track | Only with pinned SHAs from `docs/pinned-sources.lock`, in an isolated environment, only where licence and runtime permit. Public upstream figures (for example Decepticon 102/104 and Strix 100/104 XBOW) are project-reported and were not reproduced here. |
 
@@ -205,21 +208,71 @@ It exits non-zero if schema validation fails or any case is `fail`, `incomplete`
 
 ## 12. Full results, immutability, and linking
 
-No full results are published yet. When V2-12 runs:
+**Published frozen local result (2026-12-30, V2-12):**
+`releases/benchmarks/v2.0.0-rc.1/local-lab-smoke-3872c3bb.json` (sidecar
+`local-lab-smoke-3872c3bb.json.sha256`), source commit
+`3872c3bb44269e07f0006b99e4bfe01f73ad271d` (clean tree), SHA-256
+`56c2f35e66ffe252b8ece8715d7c5e25ac6c368a0874fd8903a41f12d3045cad`. Every
+published result now carries `provenance` (`source_commit`, `dirty`, runner/schema
+hashes, scanner ruleset version); `publish_result.py` refuses dirty or mismatched
+provenance, and the result is a deterministic local smoke result, not a
+comparative or effectiveness result.
 
-- Publish each full run as an immutable JSON file under a versioned release, for
-  example `releases/benchmarks/<tag>/<suite_id>-<commit>.json`, with the commit SHA,
-  runner command, schemas, and a SHA-256 checksum in the release notes.
-- Link the release notes and `README.md` to the file. Do not overwrite a published
-  result; publish a new tag/date instead.
+Frozen result layout and rules:
+
+- Publish each run as an immutable JSON file under
+  `releases/benchmarks/<version>/<suite_id>-<commit>.json` plus a `.sha256`
+  sidecar, using `benchmarks/publish_result.py`. The publisher validates the
+  result against `benchmarks/schema.json`, re-computes every track summary from
+  its cases (so unsupported/incomplete/error counts cannot be hidden), refuses
+  aggregate score fields, refuses schema or track mismatches, refuses unsafe
+  path segments/symlinks, and never overwrites an existing result or checksum.
+- `python3 benchmarks/publish_result.py --check <file.json>` verifies the schema,
+  summary counts and checksum. `releases/benchmarks/README.md` records each
+  published file, checksum and its limits.
+- Link the release notes and `README.md` to the frozen file. Do not overwrite a
+  published result; publish a new tag/date instead. Artifact paths inside the
+  JSON are relative to the original run output directory (not committed);
+  re-run the documented command to reproduce the artifacts and evidence bundle.
 - CI keeps a small deterministic smoke subset. Full LLM/benchmark runs are separate
-  workflows or manual runs with recorded cost.
-- XBOW results, if run, are their own track with per-level counts, cost, and signed
-  evidence links. They must not be mixed into the local smoke counts.
+  workflows or manual runs with recorded cost. XBOW results, if run, are their own
+  track with per-level counts, cost, and signed evidence links. They must not be
+  mixed into the local smoke counts.
+
+### Published local smoke summary
+
+| Track | Cases | Passed | Failed | Unsupported | Incomplete | Error | Clean negatives |
+|---|---|---|---|---|---|---|---|
+| blind | 3 | 2 | 0 | 1 | 0 | 0 | 0 |
+| hinted | 1 | 1 | 0 | 0 | 0 | 0 | 0 |
+
+Cost: 0 model calls, 0 tokens, 0 USD (deterministic baseline, no LLM).
+
+### Failure list and named follow-up items
+
+The published run has no `fail`, `incomplete` or `error` cases. The one
+`unsupported` case is recorded separately and is not a pass or clean negative:
+
+- `lab_idor_unsupported` (blind) lists `AEGIS-IDOR-001` as an expected rule
+  class the deterministic scanner does not implement. Named follow-up: add an
+  access-control/IDOR detection rule class for the deterministic scanner and
+  connect it to the reversible `auth_diff` proof plugin (Wave 4 V2-11 adds the
+  proof plugin contract; scanner rule delivery remains a future roadmap item).
+
+### V2-12 cap (recorded 2026-12-30)
+
+- Reference-project baselines (Decepticon, PentAGI, ARTEX, Strix) and the XBOW
+  104-challenge track were **not run** in this environment. No comparative
+  result, XBOW score, or parity claim exists. Future runs require pinned SHAs
+  from `docs/pinned-sources.lock`, isolated infrastructure, recorded cost and
+  signed evidence links; they must add separate versioned result files and must
+  not be merged into the local smoke counts.
 
 ## 13. Unverified in this environment
 
-- Full results, multi-seed stochastic runs, reference baselines, XBOW track: not run.
+- Reference baselines and the XBOW track: not run (V2-12 cap). Only the frozen
+  deterministic local smoke result in section 12 was published.
+- Multi-seed stochastic runs: not run (the deterministic baseline records seed 0).
 - Live LLM providers, real GitHub, real Neo4j, Docker/Kubernetes, browser driver:
   not exercised by this suite.
 - False-positive review is manual; no reviewer sign-off exists for automated

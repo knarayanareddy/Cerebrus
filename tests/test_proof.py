@@ -13,6 +13,7 @@ from aegis.evidence import EvidenceStore, save_artifact
 from aegis.findings import FindingService, TransitionError
 from aegis.models import RoE
 from aegis.proof import ProofError, ProofRunner
+from aegis.proof_harnesses import build_harness_contract
 from aegis.roe import approve_roe, generate_key
 from aegis.sandbox import probe_sandbox
 from aegis.store import Store
@@ -73,14 +74,49 @@ class ProofTestCase(unittest.TestCase):
         payload.update(overrides)
         return json.dumps(payload).encode("utf-8")
 
+    def _harness_payload(self, finding_ref: str, *, rule_id: str = "AEGIS-XSS-001",
+                         asset: str = "repo:local/vulnlab", harness: str = "xss_canary",
+                         **overrides) -> bytes:
+        payload = {
+            "impact_demonstrated": True,
+            "cleanup": "sandbox_destroyed",
+            "rule_id": rule_id,
+            "asset": asset,
+            "finding_id": finding_ref,
+            "canary": "AEGISPROOF01",
+        }
+        payload.update(overrides)
+        impact = payload.get("impact_demonstrated") is True
+        contract = build_harness_contract(
+            payload,
+            harness=harness,
+            url="http://127.0.0.1:8080/",
+            control_url="",
+            finding_id=str(payload.get("finding_id") or ""),
+            rule_id=str(payload.get("rule_id") or ""),
+            canary=str(payload.get("canary") or ""),
+            impact_demonstrated=impact,
+            observations=["canary_tag_reflected_unescaped"] if impact else ["no_impact"],
+            requests_made=1,
+            control_result="baseline_not_required",
+            impact_result="impact_demonstrated" if impact else "no_impact",
+        )
+        return json.dumps(contract).encode("utf-8")
+
     def _validated_finding(self, rule_id: str = "AEGIS-XSS-001", *, file_name: str = "app.py", line: int = 55) -> str:
         discovery = self._artifact(b'{"discovery": true}', action_id="act_disc", tool="code.scan", actor="agent:code_auditor")
         verification = self._artifact(b'{"verification": true}', action_id="act_verify", tool="code.scan", actor="agent:verifier")
+        vulnerability_classes = {
+            "AEGIS-XSS-001": "cross_site_scripting",
+            "AEGIS-SQL-001": "sql_injection",
+            "AEGIS-SECRET-001": "hardcoded_secret",
+            "AEGIS-IDOR-001": "access_control",
+        }
         finding, created = self.findings.create_finding(
             engagement_id="eng_proof",
             title="test finding",
             severity="high",
-            vulnerability_class="xss",
+            vulnerability_class=vulnerability_classes.get(rule_id, "cross_site_scripting"),
             asset="repo:local/vulnlab",
             description="desc",
             evidence_refs=[discovery],
@@ -309,9 +345,9 @@ class RecordProofTest(ProofTestCase):
 
     def test_harness_evidence_upgrades_finding_with_two_actors(self) -> None:
         finding_id = self._validated_finding()
-        p1 = self._artifact(self._proof_payload(finding_id), action_id="act_harness_1",
+        p1 = self._artifact(self._harness_payload(finding_id), action_id="act_harness_1",
                             tool="proof.harness", actor="agent:prover")
-        p2 = self._artifact(self._proof_payload(finding_id), action_id="act_harness_2",
+        p2 = self._artifact(self._harness_payload(finding_id), action_id="act_harness_2",
                             tool="proof.harness", actor="agent:proof_verifier")
         updated = self.findings.record_proof(
             finding_id, proof_level="IMPACT_DEMONSTRATED", actor="agent:proof_verifier",
@@ -325,7 +361,7 @@ class RecordProofTest(ProofTestCase):
 
     def test_harness_evidence_single_actor_or_mismatched_rule_is_rejected(self) -> None:
         finding_id = self._validated_finding()
-        p1 = self._artifact(self._proof_payload(finding_id), action_id="act_h1",
+        p1 = self._artifact(self._harness_payload(finding_id), action_id="act_h1",
                             tool="proof.harness", actor="agent:prover")
         with self.assertRaises(TransitionError) as ctx:
             self.findings.record_proof(
@@ -333,7 +369,7 @@ class RecordProofTest(ProofTestCase):
                 run_id="run_proof", verification_evidence_refs=[p1],
             )
         self.assertEqual(ctx.exception.code, "VALIDATION_ACTION_NOT_INDEPENDENT")
-        p2 = self._artifact(self._proof_payload(finding_id), action_id="act_h2",
+        p2 = self._artifact(self._harness_payload(finding_id), action_id="act_h2",
                             tool="proof.harness", actor="agent:prover")
         with self.assertRaises(TransitionError) as ctx2:
             self.findings.record_proof(
@@ -341,9 +377,9 @@ class RecordProofTest(ProofTestCase):
                 run_id="run_proof", verification_evidence_refs=[p1, p2],
             )
         self.assertEqual(ctx2.exception.code, "VALIDATION_ACTION_NOT_INDEPENDENT")
-        bad1 = self._artifact(self._proof_payload(finding_id, rule_id="AEGIS-SQL-001"), action_id="act_h3",
+        bad1 = self._artifact(self._harness_payload(finding_id, rule_id="AEGIS-SQL-001", harness="sql_canary"), action_id="act_h3",
                               tool="proof.harness", actor="agent:prover")
-        bad2 = self._artifact(self._proof_payload(finding_id, rule_id="AEGIS-SQL-001"), action_id="act_h4",
+        bad2 = self._artifact(self._harness_payload(finding_id, rule_id="AEGIS-SQL-001", harness="sql_canary"), action_id="act_h4",
                               tool="proof.harness", actor="agent:proof_verifier")
         with self.assertRaises(TransitionError) as ctx3:
             self.findings.record_proof(

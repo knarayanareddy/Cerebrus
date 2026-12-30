@@ -9,6 +9,7 @@
     "contract",
     "suite_id",
     "generated_at",
+    "provenance",
     "runner",
     "environment",
     "fixtures",
@@ -23,6 +24,18 @@
     "contract": { "type": "string", "const": "aegis-eval-v1" },
     "suite_id": { "type": "string", "minLength": 1 },
     "generated_at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
+    "provenance": {
+      "type": "object",
+      "required": ["source_commit", "dirty", "runner_sha256", "schema_sha256", "scanner_ruleset_version"],
+      "properties": {
+        "source_commit": { "type": "string", "minLength": 1 },
+        "dirty": { "type": "boolean" },
+        "runner_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "schema_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "scanner_ruleset_version": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
     "runner": {
       "type": "object",
       "required": ["name", "version", "command"],

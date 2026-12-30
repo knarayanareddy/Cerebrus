@@ -403,8 +403,33 @@ Wave status:
   embeddings, real Chromium runs and CI runs are unverified here; the V2-09
   memory-on/off benchmark was not run. See `docs/reviews/v2-wave-3-loop-summary.md`
   for the final loop record and residual risks.
-- Wave 4 (V2-11, V2-12, V2-13, V2-14, V2-15): not started.
+- Wave 4 (V2-11, V2-12, V2-13, V2-14, V2-15): **closed at round 3; all three
+  fresh critics returned `NO FURTHER REQUIRED CHANGES`; caps recorded; critic
+  loop records in `docs/reviews/v2-wave-4-*` and `v2-wave-4-loop-summary.md`.**
+  Contract: `docs/ARCHITECTURE_V4.md`. Delivered scope: per-class proof plugin
+  contracts with preconditions/control/impact/cleanup/artifact hashes accepted via
+  unchanged trusted `record_proof()` checks, AST-class static rules (`AEGIS-AST-*`),
+  regression tests that must fail on the unpatched tree and pass after the patch,
+  constraint/redaction checks on `PatchSpecialist` proposals and loopback-fake
+  draft-PR retry idempotency (V2-11); schema-validated, immutable checksummed result
+  publisher plus one frozen local smoke result under `releases/benchmarks/`
+  (V2-12); SSE single-use tickets (no `?token=` in URLs), authenticated `/metrics`,
+  stdlib TOTP MFA, cross-tenant REST/SSE/GraphQL/memory/graph tests, retention and
+  key-rotation scripts, TLS examples and `docs/OPERATIONS.md` (V2-13); bounded fuzz
+  runner/corpora plus Go seed tests, v1 bundle/state compatibility fixtures,
+  race/coverage/dependency/secret/image CI gate definitions, exception registry and
+  `docs/SUPPLY_CHAIN.md` (V2-14); local SQLite chaos matrix (7/7) and small/medium/
+  large scale benchmark recorded in `docs/DRILLS.md` and `docs/BENCHMARKS.md` (V2-15).
+  **Wave 4 caps:** reference-project baselines and XBOW were **not run** (no
+  comparative/parity claim); live GitHub draft-PR idempotency, GitHub Actions/CI
+  workflows, live PostgreSQL/pgvector migration 0004 and multi-worker scale,
+  Docker/Compose/kind, real-host TLS/backup/rollback/key-rotation drills, live
+  providers/browser/tool binaries were **not run** here; OIDC/SAML federation is not
+  implemented; SSE tickets and MFA challenges are in-process (single-replica);
+  retention has no built-in scheduler; live PostgreSQL scale and remote GitHub
+  rollback drills remain unverified.
 
-This roadmap is the plan, not evidence of parity. Until Waves 2-4 pass, Cerebrus is
-not production ready and not comparable to the four reference projects in autonomous
-capability.
+This roadmap is the plan, not evidence of parity. Even with Waves 1-4 implemented,
+Cerebrus is not production ready and not comparable to the four reference projects
+in autonomous capability: comparative/independent evaluation, live CI/host
+verification and capped items remain open.

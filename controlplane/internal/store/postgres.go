@@ -208,25 +208,28 @@ func (p *PostgresStore) CreateUser(ctx context.Context, u User) error {
 
 func scanUser(row pgx.Row) (User, error) {
 	var u User
-	err := row.Scan(&u.UserID, &u.Username, &u.Role, &u.PasswordHash, &u.CreatedAt, &u.Disabled)
+	err := row.Scan(&u.UserID, &u.Username, &u.Role, &u.PasswordHash, &u.CreatedAt, &u.Disabled,
+		&u.MFAEnabled, &u.MFASecret, &u.MFALastStep)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return User{}, ErrNotFound
 	}
 	return u, err
 }
 
+const userSelectColumns = `user_id, username, role, password_hash, created_at, disabled, mfa_enabled, mfa_secret, mfa_last_step`
+
 func (p *PostgresStore) GetUserByUsername(ctx context.Context, username string) (User, error) {
 	return scanUser(p.pool.QueryRow(ctx,
-		`SELECT user_id, username, role, password_hash, created_at, disabled FROM users WHERE username = $1`, username))
+		`SELECT `+userSelectColumns+` FROM users WHERE username = $1`, username))
 }
 
 func (p *PostgresStore) GetUserByID(ctx context.Context, id string) (User, error) {
 	return scanUser(p.pool.QueryRow(ctx,
-		`SELECT user_id, username, role, password_hash, created_at, disabled FROM users WHERE user_id = $1`, id))
+		`SELECT `+userSelectColumns+` FROM users WHERE user_id = $1`, id))
 }
 
 func (p *PostgresStore) ListUsers(ctx context.Context) ([]User, error) {
-	rows, err := p.pool.Query(ctx, `SELECT user_id, username, role, password_hash, created_at, disabled FROM users ORDER BY username`)
+	rows, err := p.pool.Query(ctx, `SELECT `+userSelectColumns+` FROM users ORDER BY username`)
 	if err != nil {
 		return nil, err
 	}
@@ -242,6 +245,30 @@ func (p *PostgresStore) ListUsers(ctx context.Context) ([]User, error) {
 	return out, rows.Err()
 }
 
+func (p *PostgresStore) SetUserMFA(ctx context.Context, userID, secret string, enabled bool, lastStep int64) error {
+	tag, err := p.pool.Exec(ctx,
+		`UPDATE users SET mfa_secret = $2, mfa_enabled = $3, mfa_last_step = $4 WHERE user_id = $1`,
+		userID, secret, enabled, lastStep)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// AdvanceUserMFAStep increments the consumed TOTP step only when the supplied
+// step is strictly newer, so concurrent or replayed codes are rejected.
+func (p *PostgresStore) AdvanceUserMFAStep(ctx context.Context, userID string, step int64) (bool, error) {
+	tag, err := p.pool.Exec(ctx,
+		`UPDATE users SET mfa_last_step = $2 WHERE user_id = $1 AND mfa_last_step < $2`, userID, step)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 func (p *PostgresStore) CreateSession(ctx context.Context, s Session) error {
 	_, err := p.pool.Exec(ctx,
 		`INSERT INTO sessions(token_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)`,
@@ -254,11 +281,13 @@ func (p *PostgresStore) GetSession(ctx context.Context, tokenHash string) (Sessi
 	var u User
 	err := p.pool.QueryRow(ctx, `
 		SELECT s.token_hash, s.user_id, s.created_at, s.expires_at, s.revoked_at,
-		       u.user_id, u.username, u.role, u.password_hash, u.created_at, u.disabled
+		       u.user_id, u.username, u.role, u.password_hash, u.created_at, u.disabled,
+		       u.mfa_enabled, u.mfa_secret, u.mfa_last_step
 		FROM sessions s JOIN users u ON u.user_id = s.user_id
 		WHERE s.token_hash = $1`, tokenHash).Scan(
 		&s.TokenHash, &s.UserID, &s.CreatedAt, &s.ExpiresAt, &s.RevokedAt,
-		&u.UserID, &u.Username, &u.Role, &u.PasswordHash, &u.CreatedAt, &u.Disabled)
+		&u.UserID, &u.Username, &u.Role, &u.PasswordHash, &u.CreatedAt, &u.Disabled,
+		&u.MFAEnabled, &u.MFASecret, &u.MFALastStep)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Session{}, User{}, ErrNotFound
 	}
@@ -331,11 +360,13 @@ func (p *PostgresStore) ResolveAPIToken(ctx context.Context, tokenHash string) (
 	var u User
 	err := p.pool.QueryRow(ctx, `
 		SELECT t.token_hash, t.user_id, t.name, t.scopes, t.created_at, t.expires_at, t.revoked_at,
-		       u.user_id, u.username, u.role, u.password_hash, u.created_at, u.disabled
+		       u.user_id, u.username, u.role, u.password_hash, u.created_at, u.disabled,
+		       u.mfa_enabled, u.mfa_secret, u.mfa_last_step
 		FROM api_tokens t JOIN users u ON u.user_id = t.user_id
 		WHERE t.token_hash = $1`, tokenHash).Scan(
 		&t.TokenHash, &t.UserID, &t.Name, &t.Scopes, &t.CreatedAt, &t.ExpiresAt, &t.RevokedAt,
-		&u.UserID, &u.Username, &u.Role, &u.PasswordHash, &u.CreatedAt, &u.Disabled)
+		&u.UserID, &u.Username, &u.Role, &u.PasswordHash, &u.CreatedAt, &u.Disabled,
+		&u.MFAEnabled, &u.MFASecret, &u.MFALastStep)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return APIToken{}, User{}, ErrNotFound
 	}

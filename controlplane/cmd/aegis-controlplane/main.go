@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"aegis-controlplane/internal/api"
+	"aegis-controlplane/internal/auth"
 	"aegis-controlplane/internal/store"
 )
 
@@ -83,6 +84,20 @@ func main() {
 	cfg.RunsDir = env("AEGIS_RUNS_DIR", cfg.RunsDir)
 	cfg.BootstrapAdminUser = strings.TrimSpace(os.Getenv("AEGIS_BOOTSTRAP_ADMIN_USER"))
 	cfg.BootstrapAdminPassword = os.Getenv("AEGIS_BOOTSTRAP_ADMIN_PASSWORD")
+	cfg.MetricsToken = os.Getenv("AEGIS_METRICS_TOKEN")
+	if raw := strings.TrimSpace(os.Getenv("AEGIS_MFA_KEY")); raw != "" {
+		mfaKey, err := auth.ParseMFAKey(raw)
+		if err != nil {
+			logger.Printf("{\"level\":\"error\",\"msg\":\"invalid AEGIS_MFA_KEY\",\"ts\":%q}", time.Now().UTC().Format(time.RFC3339Nano))
+			os.Exit(2)
+		}
+		cfg.MFAKey = mfaKey
+	}
+	for _, cidr := range strings.Split(os.Getenv("AEGIS_TRUSTED_PROXY_CIDRS"), ",") {
+		if text := strings.TrimSpace(cidr); text != "" {
+			cfg.TrustedProxyCIDRs = append(cfg.TrustedProxyCIDRs, text)
+		}
+	}
 	cfg.DevInsecureHTTP = os.Getenv("AEGIS_INSECURE_HTTP") == "1"
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

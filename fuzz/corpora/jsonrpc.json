@@ -1,0 +1,32 @@
+{
+  "corpus_version": 1,
+  "target": "jsonrpc",
+  "cases": [
+    "{}",
+    "[]",
+    "null",
+    "1",
+    "\"string\"",
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}",
+    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}",
+    "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"unknown\",\"arguments\":{}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"code.scan\",\"arguments\":{\"asset\":\"repo:local/vulnlab\",\"path\":\"../etc/passwd\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"code.scan\",\"arguments\":[]}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":5}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"notifications/initialized\"}",
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+    "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}",
+    "{\"jsonrpc\":\"2.0\",\"method\":123}",
+    "{\"jsonrpc\":\"2.0\",\"id\":{\"nested\":true},\"method\":\"ping\"}",
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":[]}",
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":\"bad\"}",
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":null}",
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"code.scan\",\"arguments\":{\"asset\":\"repo:local/vulnlab\",\"path\":\"app.py\",\"extra\":true}}}",
+    "{not json",
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"unknown/method\"}",
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"code.scan\",\"arguments\":{\"asset\":\"repo:local/vulnlab\",\"path\":\"\\u0000\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"code.scan\",\"arguments\":{\"asset\":\"repo:local/vulnlab\",\"path\":\"app.py\",\"nested\":{\"a\":[1,2,3]}}}}"
+  ]
+}

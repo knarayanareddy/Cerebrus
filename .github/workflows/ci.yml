@@ -29,6 +29,8 @@ jobs:
             || echo "user namespaces are not adjustable here; sandbox tests will skip"
       - name: Run Python test suite
         run: python3 -m unittest discover -s tests -t .
+      - name: Scan repository for committed secrets
+        run: python3 scripts/scan_secrets.py
       - name: Run deterministic evaluation smoke
         run: python3 benchmarks/run_benchmark.py --out /tmp/aegis-benchmark.json
       - name: Install optional native crypto backend (test-only, pinned)
@@ -86,6 +88,63 @@ jobs:
       - name: Build
         run: go build ./...
 
+  go-race:
+    name: Go race tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: controlplane
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5  # v5.5.0
+        with:
+          go-version-file: controlplane/go.mod
+          cache-dependency-path: controlplane/go.sum
+      - name: Run Go tests with the race detector
+        run: go test -race -count=1 ./...
+
+  go-coverage:
+    name: Go coverage gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - uses: actions/setup-python@f677139bbe7f9c59b41e40162b753c062f5d49a3  # v5.2.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5  # v5.5.0
+        with:
+          go-version-file: controlplane/go.mod
+          cache-dependency-path: controlplane/go.sum
+      - name: Collect Go coverage and gate critical packages
+        run: |
+          cd controlplane
+          go test -coverprofile=/tmp/aegis-cover.out ./...
+          python3 ../scripts/check_go_coverage.py --profile /tmp/aegis-cover.out --thresholds ../security/coverage_thresholds.json
+
+  fuzz:
+    name: Bounded fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - uses: actions/setup-python@f677139bbe7f9c59b41e40162b753c062f5d49a3  # v5.2.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5  # v5.5.0
+        with:
+          go-version-file: controlplane/go.mod
+          cache-dependency-path: controlplane/go.sum
+      - name: Replay crash corpus and run bounded Python fuzz
+        run: python3 fuzz/run_fuzz.py --seconds 30 --json /tmp/fuzz-summary.json
+      - name: Run bounded Go seed fuzzing
+        working-directory: controlplane
+        run: |
+          go test -run=^$ -fuzz='^FuzzEffectiveRole$' -fuzztime=15s ./internal/auth
+          go test -run=^$ -fuzz='^FuzzQueryDepth$' -fuzztime=15s ./internal/api
+          go test -run=^$ -fuzz='^FuzzGraphQLHandler$' -fuzztime=15s ./internal/api
+
   console:
     name: Console
     runs-on: ubuntu-latest
@@ -115,11 +174,16 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - uses: actions/setup-python@f677139bbe7f9c59b41e40162b753c062f5d49a3  # v5.2.0
+        with:
+          python-version: "3.12"
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5.0.0
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: console/package-lock.json
+      - name: Validate exception registry and generate image-scan ignorefile
+        run: python3 scripts/check_exceptions.py --trivy-ignore-out /tmp/trivyignore
       - name: Build console (copied into the control-plane image)
         working-directory: console
         run: |
@@ -130,6 +194,19 @@ jobs:
           docker build -f deploy/docker/controlplane.Dockerfile -t aegis-controlplane:ci .
           docker build -f deploy/docker/worker.Dockerfile -t aegis-worker:ci .
           docker build -f deploy/docker/console.Dockerfile -t aegis-console:ci .
+      - name: Install pinned Trivy and scan images (HIGH/CRITICAL fail)
+        env:
+          TRIVY_VERSION: "0.58.2"
+        run: |
+          curl -fsSLo trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -fsSLo trivy.tar.gz.sha256 "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz.sha256"
+          sha256sum -c trivy.tar.gz.sha256
+          tar -xzf trivy.tar.gz trivy
+          sudo install -m 0755 trivy /usr/local/bin/trivy
+          rm -f trivy trivy.tar.gz trivy.tar.gz.sha256
+          trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile /tmp/trivyignore aegis-controlplane:ci
+          trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile /tmp/trivyignore aegis-worker:ci
+          trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile /tmp/trivyignore aegis-console:ci
 
   compose-smoke:
     name: Compose smoke

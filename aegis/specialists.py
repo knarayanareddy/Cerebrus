@@ -386,7 +386,15 @@ class PatchSpecialist:
         if set(data.keys()) != {"root_cause", "diff"}:
             raise SpecialistError("SPECIALIST_INVALID_OUTPUT", "unexpected patch output keys")
         root_cause = _safe_text(data["root_cause"], field="root_cause", max_len=2000)
-        diff = _safe_text(data["diff"], field="diff", max_len=20000)
+        raw_diff = data["diff"]
+        if not isinstance(raw_diff, str):
+            raise SpecialistError("SPECIALIST_INVALID_OUTPUT", "diff must be a string")
+        _redacted_diff, diff_changed = redact_text(raw_diff)
+        if diff_changed:
+            # A redacted patch is not a valid patch; reject instead of applying
+            # a placeholder that could hide a secret or change behavior.
+            raise SpecialistError("SPECIALIST_SECRET_LEAK", "diff contains secret material")
+        diff = _safe_text(raw_diff, field="diff", max_len=20000)
         lines = diff.splitlines()
         has_minus = any(line.startswith("--- ") for line in lines)
         has_plus = any(line.startswith("+++ ") for line in lines)

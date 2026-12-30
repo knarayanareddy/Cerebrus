@@ -268,10 +268,27 @@ running stack in this VM**; run and record them before a production claim.
 
 ### Recorded drills
 
-No drill result is recorded yet. Record for each tagged release: date, operator,
-backup size and restore time, verification commands and outcomes, and any
-deviation. V2-15 automates the chaos and drill matrix; until then, this
-checklist remains manual and unverified.
+**Local SQLite drill recorded 2026-12-30T13:19:21Z (V2-15, after Round 1 fixes):**
+`scripts/chaos_drill.py` ran 7/7 scenarios green on the Wave 4 working tree based
+on commit `0693437` (CPython 3.13.16, Darwin arm64): reclaim storm with
+concurrent workers (12/12 intents completed, 0 duplicate remote objects, 0 stale
+writes), stale fence rejection, store close/reopen, clock-skew fencing, approval
+expiry before execution and during an in-flight handler (one side effect, consumed
+approval, replay/new actions after expiry blocked), SQLite + evidence +
+signed-bundle backup/restore, and local forge / side-effect-ledger duplicate
+guard. Details and exact evidence are in `docs/DRILLS.md`; scale numbers are in
+`docs/BENCHMARKS.md`. Tests:
+`/opt/homebrew/bin/python3.13 -m unittest tests.test_scale_chaos` (4 tests, OK).
+
+**Cap (unverified here):** the recorded drill is local SQLite/files/git only.
+Live PostgreSQL multi-worker queue/fencing and side-effect ledger, Docker/
+Compose/kind deployment, remote GitHub draft-PR idempotency against a real test
+repository, live providers/browser/tool binaries and GitHub Actions runs were
+**not** executed here and remain unverified. No tagged release exists yet, so
+the per-tag checklist and rollback drill (sections 3 and 5 above) still need to
+be executed and recorded for each tag on a real host or CI before any production
+claim. Record for each tagged release: date, operator, backup size and restore
+time, verification commands and outcomes, and any deviation.
 
 ## 6. Known limitations and honest labels
 
@@ -281,10 +298,15 @@ checklist remains manual and unverified.
 - The bundled PostgreSQL manifest is for evaluation; use managed PostgreSQL
   with TLS, backups and HA for production.
 - No TLS is configured in Compose or Kubernetes manifests; terminate TLS at the
-  ingress or a service mesh.
-- Multi-tenant hosting, external IdP/MFA, SSE stream tickets, evidence key
-  rotation jobs and retention jobs are later roadmap items (V2-13) unless
-  stated otherwise in the release notes.
+  ingress or a service mesh. `deploy/tls/` has a structural nginx example that was
+  not tested against a live nginx/certificate in this VM.
+- V2-13 delivered local-account TOTP MFA, short-lived single-use SSE stream
+tickets (the console never puts tokens in URLs) and protected `/metrics`, plus
+  operator-driven retention (`scripts/retention_job.py`) and key-rotation
+  (`scripts/rotate_keys.py`) tooling with `docs/OPERATIONS.md`. Still open: external
+  OIDC/SAML federation, multi-replica shared ticket/MFA-challenge store, built-in
+  retention scheduling, multi-customer hosting on one deployment, and live
+  PostgreSQL/nginx/backup/rollback/key-rotation drills (unverified here).
 - Release signatures prove the manifest was signed by the release key; they do
   not make storage tamper-proof. The bundled `release-key.json` is not an
   authenticity anchor; verify with a public key obtained out-of-band.

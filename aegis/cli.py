@@ -851,7 +851,11 @@ def _cmd_view(args: argparse.Namespace) -> int:
         handle = start_viewer(run_dir, port=args.port)
     except OSError as exc:
         return _fail(f"cannot start viewer: {exc}", EXIT_INVALID)
-    sys.stderr.write(f"AEGIS viewer running at {handle.url}\nPress Ctrl+C to stop.\n")
+    sys.stderr.write(
+        f"AEGIS viewer running at {handle.url}\n"
+        f"Access token (enter it in the viewer login form): {handle.token}\n"
+        "Press Ctrl+C to stop.\n"
+    )
     sys.stderr.flush()
     try:
         while handle.thread.is_alive():

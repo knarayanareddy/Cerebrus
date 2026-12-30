@@ -249,6 +249,37 @@ func (m *MemoryStore) GetUserByID(ctx context.Context, id string) (User, error) 
 	return User{}, ErrNotFound
 }
 
+func (m *MemoryStore) SetUserMFA(ctx context.Context, userID, secret string, enabled bool, lastStep int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	u.MFASecret = secret
+	u.MFAEnabled = enabled
+	u.MFALastStep = lastStep
+	m.users[userID] = u
+	return nil
+}
+
+// AdvanceUserMFAStep atomically records a used TOTP step. It returns false when
+// the step was already used (or is older), which blocks code replay.
+func (m *MemoryStore) AdvanceUserMFAStep(ctx context.Context, userID string, step int64) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[userID]
+	if !ok {
+		return false, ErrNotFound
+	}
+	if step <= u.MFALastStep {
+		return false, nil
+	}
+	u.MFALastStep = step
+	m.users[userID] = u
+	return true, nil
+}
+
 func (m *MemoryStore) ListUsers(ctx context.Context) ([]User, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

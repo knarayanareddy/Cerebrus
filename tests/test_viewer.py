@@ -6,8 +6,9 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import urlencode
 
-from aegis.viewer import VIEWER_HEADERS, render_run_html, start_viewer
+from aegis.viewer import VIEWER_HEADERS, render_login_html, render_run_html, start_viewer
 
 
 def _write_run_dir(root: Path) -> None:
@@ -37,18 +38,39 @@ def _write_run_dir(root: Path) -> None:
     (root / "raw-secret.txt").write_text("TOP-SECRET-RAW-CONTENT", encoding="utf-8")
 
 
-def _request(port: int, path: str, *, host: str | None = None) -> tuple[int, dict, str]:
+def _request(
+    port: int,
+    path: str,
+    *,
+    host: str | None = None,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: str | None = None,
+) -> tuple[int, dict, list[tuple[str, str]], str]:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-    headers = {}
+    req_headers = dict(headers or {})
     if host is not None:
-        headers["Host"] = host
+        req_headers["Host"] = host
     try:
-        conn.request("GET", path, headers=headers)
+        conn.request(method, path, body=body, headers=req_headers)
         resp = conn.getresponse()
-        body = resp.read().decode("utf-8", errors="replace")
-        return resp.status, {k.lower(): v for k, v in resp.getheaders()}, body
+        raw = resp.read().decode("utf-8", errors="replace")
+        return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.getheaders(), raw
     finally:
         conn.close()
+
+
+def _login(port: int, token: str) -> str:
+    status, headers, _raw_headers, _body = _request(
+        port,
+        "/login",
+        method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        body=urlencode({"token": token}),
+    )
+    if status != 303 or "set-cookie" not in headers:
+        raise AssertionError(f"login failed: {status} {headers}")
+    return headers["set-cookie"].split(";", 1)[0]
 
 
 class ViewerTests(unittest.TestCase):
@@ -62,13 +84,26 @@ class ViewerTests(unittest.TestCase):
         self.handle.stop()
         self.tmp.cleanup()
 
-    def test_binds_loopback_only(self) -> None:
+    def test_binds_loopback_only_and_url_has_no_token(self) -> None:
         self.assertEqual(self.handle.server.server_address[0], "127.0.0.1")
         self.assertIn("127.0.0.1", self.handle.url)
-        self.assertIn("?token=", self.handle.url)
+        self.assertNotIn("?token=", self.handle.url)
+        self.assertNotIn(self.handle.token, self.handle.url)
+        self.assertNotIn("token=", self.handle.url)
 
-    def test_valid_token_returns_escaped_html_with_security_headers(self) -> None:
-        status, headers, body = _request(self.handle.port, f"/?token={self.handle.token}")
+    def test_login_cookie_returns_escaped_html_with_security_headers(self) -> None:
+        cookie = _login(self.handle.port, self.handle.token)
+        self.assertIn("HttpOnly", _request(
+            self.handle.port, "/login", method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body=urlencode({"token": self.handle.token}),
+        )[1]["set-cookie"])
+        self.assertIn("SameSite=Strict", _request(
+            self.handle.port, "/login", method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body=urlencode({"token": self.handle.token}),
+        )[1]["set-cookie"])
+        status, headers, _raw, body = _request(self.handle.port, "/", headers={"Cookie": cookie})
         self.assertEqual(status, 200)
         self.assertEqual(headers.get("content-security-policy"), VIEWER_HEADERS["Content-Security-Policy"])
         self.assertEqual(headers.get("x-content-type-options"), "nosniff")
@@ -79,27 +114,49 @@ class ViewerTests(unittest.TestCase):
         self.assertIn("run_1", body)
         self.assertNotIn("TOP-SECRET-RAW-CONTENT", body)
 
-    def test_missing_or_wrong_token_is_forbidden(self) -> None:
-        status, _headers, _body = _request(self.handle.port, "/")
-        self.assertEqual(status, 403)
-        status, _headers, _body = _request(self.handle.port, "/?token=wrong")
-        self.assertEqual(status, 403)
-        status, _headers, _body = _request(self.handle.port, "/?token=" + self.handle.token + "x")
-        self.assertEqual(status, 403)
+    def test_bearer_header_authenticates_without_url_token(self) -> None:
+        status, _headers, _raw, body = _request(
+            self.handle.port, "/", headers={"Authorization": f"Bearer {self.handle.token}"}
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("run_1", body)
+
+    def test_missing_or_wrong_token_is_not_authenticated(self) -> None:
+        status, _headers, _raw, body = _request(self.handle.port, "/")
+        self.assertEqual(status, 200)
+        self.assertIn("Access token", body)
+        self.assertNotIn("run_1", body)
+        # A query-string token is ignored and never authenticates.
+        status, _headers, _raw, body = _request(self.handle.port, f"/?token={self.handle.token}")
+        self.assertEqual(status, 200)
+        self.assertIn("Access token", body)
+        self.assertNotIn("run_1", body)
+        for bad in ("wrong", self.handle.token + "x"):
+            status, _headers, _raw, _body = _request(
+                self.handle.port,
+                "/login",
+                method="POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                body=urlencode({"token": bad}),
+            )
+            self.assertEqual(status, 403)
 
     def test_wrong_host_header_is_forbidden(self) -> None:
-        status, _headers, _body = _request(
-            self.handle.port, f"/?token={self.handle.token}", host=f"evil.example:{self.handle.port}"
+        status, _headers, _raw, _body = _request(
+            self.handle.port, "/", host=f"evil.example:{self.handle.port}",
+            headers={"Authorization": f"Bearer {self.handle.token}"},
         )
         self.assertEqual(status, 403)
-        status, _headers, _body = _request(
-            self.handle.port, f"/?token={self.handle.token}", host=f"localhost:{self.handle.port}"
+        status, _headers, _raw, _body = _request(
+            self.handle.port, "/", host=f"localhost:{self.handle.port}",
+            headers={"Authorization": f"Bearer {self.handle.token}"},
         )
         self.assertEqual(status, 200)
 
     def test_no_arbitrary_file_access(self) -> None:
-        for path in ("/raw-secret.txt?token=" + self.handle.token, "/run-manifest.json?token=" + self.handle.token, "/../raw-secret.txt?token=" + self.handle.token):
-            status, _headers, body = _request(self.handle.port, path)
+        cookie = _login(self.handle.port, self.handle.token)
+        for path in ("/raw-secret.txt", "/run-manifest.json", "/../raw-secret.txt"):
+            status, _headers, _raw, body = _request(self.handle.port, path, headers={"Cookie": cookie})
             self.assertEqual(status, 404)
             self.assertNotIn("TOP-SECRET-RAW-CONTENT", body)
 
@@ -107,6 +164,9 @@ class ViewerTests(unittest.TestCase):
         html_doc = render_run_html(self.run_dir)
         self.assertNotIn("<script>alert", html_doc)
         self.assertNotIn("TOP-SECRET-RAW-CONTENT", html_doc)
+        login_doc = render_login_html()
+        self.assertIn("method=\"post\"", login_doc)
+        self.assertNotIn("<script", login_doc)
 
     def test_missing_run_dir_rejected(self) -> None:
         with self.assertRaises(ValueError):

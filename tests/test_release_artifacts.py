@@ -422,6 +422,23 @@ class EndToEndSuiteStructureTests(unittest.TestCase):
         finally:
             second.close()
 
+        # Tokens are rejected in URLs, and a stream ticket is single-use.
+        status, _ = call("GET", "/api/v1/events/stream?engagement_id=eng_lab&token=" + stream_token)
+        self.assertEqual(status, 401)
+        ticket = _mint_sse_ticket(base, stream_token)
+        first_stream = urllib.request.urlopen(
+            base + f"/api/v1/events/stream?engagement_id=eng_lab&ticket={ticket}", timeout=10
+        )
+        first_stream.close()
+        try:
+            urllib.request.urlopen(
+                base + f"/api/v1/events/stream?engagement_id=eng_lab&ticket={ticket}", timeout=10
+            )
+            reused_status = 200
+        except urllib.error.HTTPError as exc:
+            reused_status = exc.code
+        self.assertEqual(reused_status, 401)
+
     def test_reset_clears_fixture_state(self) -> None:
         source = _read(E2E / "fake_controlplane.py")
         self.assertIn("def reset(", source)
@@ -452,12 +469,29 @@ def _wait_http(url: str, proc: subprocess.Popen, tries: int = 100) -> None:
     raise AssertionError("fake control plane did not start: " + url)
 
 
+def _mint_sse_ticket(base: str, token: str, engagement: str = "eng_lab") -> str:
+    body = json.dumps({"engagement_id": engagement}).encode("utf-8")
+    request = urllib.request.Request(
+        base + "/api/v1/events/ticket",
+        method="POST",
+        data=body,
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + token},
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        payload = json.loads(response.read())
+    ticket = payload.get("ticket")
+    if not ticket:
+        raise AssertionError(f"no stream ticket in response: {payload}")
+    return str(ticket)
+
+
 def _open_sse(base: str, token: str, last_event_id: str | None = None):
     headers = {"Accept": "text/event-stream"}
     if last_event_id is not None:
         headers["Last-Event-ID"] = last_event_id
+    ticket = _mint_sse_ticket(base, token)
     request = urllib.request.Request(
-        base + f"/api/v1/events/stream?engagement_id=eng_lab&token={token}", headers=headers
+        base + f"/api/v1/events/stream?engagement_id=eng_lab&ticket={ticket}", headers=headers
     )
     response = urllib.request.urlopen(request, timeout=10)
     concurrent_read = _ReadableSSE(response)

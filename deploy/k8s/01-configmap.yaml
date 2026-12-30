@@ -9,5 +9,7 @@ data:
   AEGIS_RUNS_DIR: "/data/runs"
   AEGIS_MIGRATIONS_PATH: "/app/migrations"
   AEGIS_OUT_ROOT: "/data/runs"
+  # Comma-separated proxy CIDRs trusted for X-Forwarded-For (empty = direct peer).
+  AEGIS_TRUSTED_PROXY_CIDRS: ""
   PYTHONUNBUFFERED: "1"
   PYTHONDONTWRITEBYTECODE: "1"

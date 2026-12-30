@@ -12,21 +12,46 @@ import (
 	"aegis-controlplane/internal/store"
 )
 
-// handleSSE streams run events as Server-Sent Events. Authentication accepts the
-// standard Authorization header or a ?token= query parameter (EventSource).
+// handleSSE streams run events as Server-Sent Events. Browsers authenticate
+// with a short-lived single-use ticket minted by POST /api/v1/events/ticket;
+// non-browser clients may use the standard Authorization bearer header. Tokens
+// in the URL query string are rejected.
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
-	token := bearerToken(r)
-	if token == "" {
-		token = r.URL.Query().Get("token")
-	}
-	if token == "" {
-		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "missing bearer token")
+	q := r.URL.Query()
+	if q.Get("token") != "" {
+		writeError(w, http.StatusUnauthorized, "TOKEN_IN_QUERY_FORBIDDEN", "tokens are not accepted in URLs; use /api/v1/events/ticket")
 		return
 	}
-	p, err := s.authenticate(r.Context(), token)
-	if err != nil {
-		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "missing or invalid token")
-		return
+	eng := q.Get("engagement_id")
+	var p auth.Principal
+	if ticket := q.Get("ticket"); ticket != "" {
+		consumed, ok := s.consumeStreamTicket(ticket)
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "STREAM_TICKET_INVALID", "ticket is invalid, expired, or already used")
+			return
+		}
+		if eng != consumed.EngagementID {
+			writeError(w, http.StatusUnauthorized, "STREAM_TICKET_BINDING_MISMATCH", "ticket is bound to a different engagement")
+			return
+		}
+		user, err := s.store.GetUserByID(r.Context(), consumed.Principal.UserID)
+		if err != nil || user.Disabled {
+			writeError(w, http.StatusUnauthorized, "STREAM_TICKET_INVALID", "ticket user is no longer active")
+			return
+		}
+		p = consumed.Principal
+	} else {
+		token := bearerToken(r)
+		if token == "" {
+			writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "missing stream ticket or bearer token")
+			return
+		}
+		authn, err := s.authenticate(r.Context(), token)
+		if err != nil {
+			writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "missing or invalid token")
+			return
+		}
+		p = authn
 	}
 	if !auth.Allowed(p.Role, auth.PermRead) {
 		writeError(w, http.StatusForbidden, "FORBIDDEN", "role does not allow this action")
@@ -37,7 +62,6 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "streaming is not supported")
 		return
 	}
-	eng := r.URL.Query().Get("engagement_id")
 	tenant := p.TenantID
 	if tenant == "" {
 		tenant = "default"

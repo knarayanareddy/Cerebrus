@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+from pathlib import Path
 import threading
 import unittest
 
@@ -359,22 +360,56 @@ class PatchSpecialistWiringTests(unittest.TestCase):
             "root_cause": "secret literal in source",
             "diff": "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-KEY = 'x'\n+KEY = os.environ.get('KEY', '')\n",
         })
+        class _Proc:
+            exit_code = 0
+            timed_out = False
+
+        calls = []
+
+        def _fake_sandbox(argv, cwd, env=None, timeout_seconds=60, **kw):
+            calls.append((argv, cwd, kw))
+            return _Proc()
+
         with tempfile.TemporaryDirectory() as tmp:
             store = Store(os.path.join(tmp, "r.db"))
             evidence = EvidenceStore(os.path.join(tmp, "ev"))
+            worktree = Path(tmp) / "wt"
+            worktree.mkdir()
+            (worktree / "app.py").write_text("KEY = 'x'\n", encoding="utf-8")
             try:
-                worker = RemediationWorker(store, evidence, None, gateway=_Gateway(good))
-                result = worker._review_specialist_proposal({"finding_id": "f"}, "KEY = 'x'\n", "app.py", "rem_1")
+                worker = RemediationWorker(
+                    store, evidence, None, gateway=_Gateway(good), sandbox_runner=_fake_sandbox
+                )
+                result = worker._review_specialist_proposal(
+                    {"finding_id": "f"}, "KEY = 'x'\n", "app.py", "rem_1", worktree=worktree
+                )
                 self.assertEqual(result["status"], "ACCEPTED_ADVISORY")
                 self.assertFalse(result["applied"])
                 self.assertEqual(result["files"], ["app.py"])
+                self.assertTrue(result["sandbox_tested"])
+                self.assertTrue(any(argv[:3] == ["python3", "-m", "py_compile"] for argv, _cwd, _kw in calls))
+                self.assertTrue(all(kw.get("network") == "none" for _argv, _cwd, kw in calls))
+
+                # Without a worktree the advisory diff is not accepted even if it applies.
+                worker_no_wt = RemediationWorker(
+                    store, evidence, None, gateway=_Gateway(good), sandbox_runner=_fake_sandbox
+                )
+                no_wt = worker_no_wt._review_specialist_proposal(
+                    {"finding_id": "f"}, "KEY = 'x'\n", "app.py", "rem_1b"
+                )
+                self.assertEqual(no_wt["status"], "REJECTED")
+                self.assertIn("SPECIALIST_SANDBOX_UNAVAILABLE", no_wt["reasons"])
 
                 bad = json.dumps({
                     "root_cause": "touch another file",
                     "diff": "--- a/other.py\n+++ b/other.py\n@@ -1 +1 @@\n-a\n+b\n",
                 })
-                worker2 = RemediationWorker(store, evidence, None, gateway=_Gateway(bad))
-                rejected = worker2._review_specialist_proposal({"finding_id": "f"}, "x\n", "app.py", "rem_2")
+                worker2 = RemediationWorker(
+                    store, evidence, None, gateway=_Gateway(bad), sandbox_runner=_fake_sandbox
+                )
+                rejected = worker2._review_specialist_proposal(
+                    {"finding_id": "f"}, "x\n", "app.py", "rem_2", worktree=worktree
+                )
                 self.assertEqual(rejected["status"], "REJECTED")
                 self.assertIn("SPECIALIST_TOO_MANY_FILES", rejected["reasons"])
                 self.assertFalse(rejected["applied"])
@@ -382,8 +417,12 @@ class PatchSpecialistWiringTests(unittest.TestCase):
                 class _Fail:
                     def complete(self, *a, **kw):
                         raise RuntimeError("boom")
-                worker3 = RemediationWorker(store, evidence, None, gateway=_Fail())
-                failed = worker3._review_specialist_proposal({"finding_id": "f"}, "x\n", "app.py", "rem_3")
+                worker3 = RemediationWorker(
+                    store, evidence, None, gateway=_Fail(), sandbox_runner=_fake_sandbox
+                )
+                failed = worker3._review_specialist_proposal(
+                    {"finding_id": "f"}, "x\n", "app.py", "rem_3", worktree=worktree
+                )
                 self.assertEqual(failed["status"], "REJECTED")
                 self.assertFalse(failed["applied"])
             finally:
