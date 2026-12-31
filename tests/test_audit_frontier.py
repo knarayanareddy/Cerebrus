@@ -381,6 +381,155 @@ class AuditGapTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_denied_event_gap_marks_manifest_incomplete(self) -> None:
+        key = generate_signing_key()
+        roe = make_roe(key, engagement_id="eng_denied_gap", include=[SOURCE_ASSET])
+        store = Store(":memory:")
+        original_append = store.append_event
+
+        def fail_denied(event):
+            data = event.to_dict() if hasattr(event, "to_dict") else dict(event)
+            if data.get("type") == "run.failed":
+                raise RuntimeError("event store down on deny")
+            return original_append(event)
+
+        try:
+            with tempfile.TemporaryDirectory() as out:
+                with mock.patch.object(store, "append_event", side_effect=fail_denied):
+                    result = run_scan(
+                        roe=roe, signing_key=None, out_dir=out,
+                        source_asset=SOURCE_ASSET, source_root=SOURCE_ROOT,
+                        fail_on="critical", store=store, engagement_name="denied-gap",
+                    )
+                manifest = json.loads((Path(out) / "run-manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(result.status, "DENIED")
+                self.assertEqual(result.exit_code, EXIT_INCOMPLETE)
+                self.assertEqual(manifest["status"], "DENIED")
+                self.assertEqual(manifest["exit_code"], EXIT_INCOMPLETE)
+                self.assertTrue(manifest["audit_degraded"])
+                self.assertEqual(len(manifest["audit_gap_ids"]), 1)
+                self.assertEqual(len(manifest["audit_gaps"]), 1)
+                self.assertTrue(any("audit degraded" in r for r in manifest["incomplete_reasons"]))
+                self.assertEqual(store.get("runs", result.run_id)["exit_code"], EXIT_INCOMPLETE)
+                gaps = store.list("audit_gaps", tenant_id="default", engagement_id=roe.engagement_id)
+                self.assertEqual([gap["event_type"] for gap in gaps], ["run.failed"])
+                self.assertEqual(manifest["audit_gap_ids"], [gaps[0]["gap_id"]])
+        finally:
+            store.close()
+
+    def test_denied_preexisting_gap_forces_incomplete(self) -> None:
+        key = generate_signing_key()
+        roe = make_roe(key, engagement_id="eng_denied_preexisting", include=[SOURCE_ASSET])
+        store = Store(":memory:")
+        try:
+            gap_id = record_audit_gap(
+                store, tenant_id="default", engagement_id=roe.engagement_id, source="test",
+                event_type="goal.created", payload={"goal_id": "g1"}, actor="test",
+                error=RuntimeError("event store down"),
+            )
+            with tempfile.TemporaryDirectory() as out:
+                result = run_scan(
+                    roe=roe, signing_key=None, out_dir=out,
+                    source_asset=SOURCE_ASSET, source_root=SOURCE_ROOT,
+                    fail_on="critical", store=store, engagement_name="denied-preexisting",
+                )
+                manifest = json.loads((Path(out) / "run-manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(result.exit_code, EXIT_INCOMPLETE)
+                self.assertEqual(manifest["exit_code"], EXIT_INCOMPLETE)
+                self.assertTrue(manifest["audit_degraded"])
+                self.assertIn(gap_id, manifest["audit_gap_ids"])
+        finally:
+            store.close()
+
+    def test_denied_double_audit_failure_is_incomplete_and_reported(self) -> None:
+        key = generate_signing_key()
+        roe = make_roe(key, engagement_id="eng_denied_double", include=[SOURCE_ASSET])
+        store = _GapWriteFailingStore(":memory:")
+        original_append = store.append_event
+
+        def fail_denied(event):
+            data = event.to_dict() if hasattr(event, "to_dict") else dict(event)
+            if data.get("type") == "run.failed":
+                raise RuntimeError("event store down on deny")
+            return original_append(event)
+
+        try:
+            with tempfile.TemporaryDirectory() as out:
+                with mock.patch.object(store, "append_event", side_effect=fail_denied):
+                    result = run_scan(
+                        roe=roe, signing_key=None, out_dir=out,
+                        source_asset=SOURCE_ASSET, source_root=SOURCE_ROOT,
+                        fail_on="critical", store=store, engagement_name="denied-double",
+                    )
+                manifest = json.loads((Path(out) / "run-manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(result.status, "DENIED")
+                self.assertEqual(result.exit_code, EXIT_INCOMPLETE)
+                self.assertEqual(manifest["exit_code"], EXIT_INCOMPLETE)
+                self.assertTrue(manifest["audit_degraded"])
+                self.assertIn("audit status unavailable", manifest["audit_status_error"])
+                self.assertEqual(manifest["audit_gaps"], [])
+                self.assertEqual(store.list("audit_gaps"), [])
+        finally:
+            store.close()
+
+    def test_runner_report_objective_event_gap_forces_incomplete_outputs(self) -> None:
+        key = generate_signing_key()
+        roe = make_roe(key, engagement_id="eng_report_gap", include=[SOURCE_ASSET])
+        store = Store(":memory:")
+        original_append = store.append_event
+
+        def fail_report_objective(event):
+            data = event.to_dict() if hasattr(event, "to_dict") else dict(event)
+            payload = data.get("payload") or {}
+            if data.get("type") in ("objective.started", "objective.completed") and payload.get("role") == "report":
+                raise RuntimeError("event store down on report objective")
+            return original_append(event)
+
+        try:
+            with tempfile.TemporaryDirectory() as out:
+                with mock.patch.object(store, "append_event", side_effect=fail_report_objective):
+                    result = run_scan(
+                        roe=roe, signing_key=key, out_dir=out,
+                        source_asset=SOURCE_ASSET, source_root=SOURCE_ROOT,
+                        fail_on="critical", store=store, engagement_name="report-gap",
+                    )
+                self._assert_incomplete_artifacts(out, result, store, expect_gap="objective.completed")
+                report_md = (Path(out) / "report.md").read_text(encoding="utf-8")
+                self.assertIn("incomplete", report_md.lower())
+        finally:
+            store.close()
+
+    def test_runner_report_objective_double_audit_failure_rewrites_failed(self) -> None:
+        key = generate_signing_key()
+        roe = make_roe(key, engagement_id="eng_report_double", include=[SOURCE_ASSET])
+        store = _GapWriteFailingStore(":memory:")
+        original_append = store.append_event
+
+        def fail_report_objective(event):
+            data = event.to_dict() if hasattr(event, "to_dict") else dict(event)
+            payload = data.get("payload") or {}
+            if data.get("type") in ("objective.started", "objective.completed") and payload.get("role") == "report":
+                raise RuntimeError("event store down on report objective")
+            return original_append(event)
+
+        try:
+            with tempfile.TemporaryDirectory() as out:
+                with mock.patch.object(store, "append_event", side_effect=fail_report_objective):
+                    result = run_scan(
+                        roe=roe, signing_key=key, out_dir=out,
+                        source_asset=SOURCE_ASSET, source_root=SOURCE_ROOT,
+                        fail_on="critical", store=store, engagement_name="report-double",
+                    )
+                manifest, _findings, _sarif = self._assert_incomplete_artifacts(
+                    out, result, store, expect_gap=None
+                )
+                self.assertEqual(result.status, "FAILED")
+                self.assertEqual(manifest["status"], "FAILED")
+                self.assertIn("audit status unavailable", manifest["audit_status_error"])
+                self.assertEqual(store.list("audit_gaps"), [])
+        finally:
+            store.close()
+
 
 class StoreCapabilityAndConcurrencyTests(unittest.TestCase):
     def test_store_advertises_atomic_change(self) -> None:

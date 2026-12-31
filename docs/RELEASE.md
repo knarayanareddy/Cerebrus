@@ -4,7 +4,7 @@ Date: 2026-12-31. Scope: V2-06 (deployment, browser E2E, release artifacts).
 This file defines how releases are built, signed, verified, rolled back and
 restored.
 
-**Verification status (2026-12-31, base `b0c8565`):** GitHub Actions CI run
+**Verification status (2026-12-31):** base `b0c8565` evidence below stays base-only. The V3 Wave 1 implementation head `fb31356` (draft PR #8) passed GitHub Actions CI [53009034862](https://github.com/knarayanareddy/Cerebrus/actions/runs/53009034862) (all 11 jobs) and Security [53009034779](https://github.com/knarayanareddy/Cerebrus/actions/runs/53009034779); see `docs/reviews/v3-wave-1-ci-verification.md`. Base-commit evidence: GitHub Actions CI run
 [52787951375](https://github.com/knarayanareddy/Cerebrus/actions/runs/52787951375)
 passed all 11 jobs, including Docker images, Compose smoke, Kind smoke, PostgreSQL
 tests, native-crypto parity, console build/test and Playwright E2E. Security runs

@@ -144,10 +144,15 @@ operations. Order is execution order, not just priority.
   - Live adapter job either passes with configured secrets or records an explicit
     skip; local-only limitations stay labeled unverified.
   - No current-behavior claim says production ready, parity, or best-of-four.
-- **Wave 1 status (2026-12-31):** base-commit evidence recorded (base `b0c8565`
-  only); current-head CI is pending branch push. Docs updated: `README.md`,
+- **Wave 1 status (2026-12-31):** base `b0c8565` evidence remains labeled base-only
+  (`CI 52787951375`, Security `52787951753`/`52955145272`, skipped live-adapter
+  `52950928832`). Current implementation head `fb31356` (draft PR #8) passed CI
+  run [53009034862](https://github.com/knarayanareddy/Cerebrus/actions/runs/53009034862)
+  (all 11 jobs including PostgreSQL, Docker, Compose, Kind, Playwright E2E) and
+  Security run [53009034779](https://github.com/knarayanareddy/Cerebrus/actions/runs/53009034779);
+  see `docs/reviews/v3-wave-1-ci-verification.md`. Docs updated: `README.md`,
   `docs/EVALUATION.md`, `docs/RELEASE.md`, `docs/UPSTREAM_MAPPING.md`,
-  `docs/PROVENANCE.md`.
+  `docs/PROVENANCE.md`. **Open manual action:** GitHub repository description.
 - **Manual actions (human maintainer; not done by agents):**
   - [ ] Update the GitHub repository description from the stale
     `Autonomous Hacking Agent for Red Team` to accurate wording such as
@@ -304,8 +309,12 @@ operations. Order is execution order, not just priority.
   and fails closed unless explicit single-process `allow_process_local=True`;
   SQLite and PostgreSQL `atomic_change` are implemented; run manifests expose
   `audit_degraded`/`audit_gap_ids`/`audit_gaps`/`audit_status_error` and the
-  schema/tests are updated. PostgreSQL concurrency tests are added and run in the
-  PostgreSQL CI job; they remain unverified locally without a PostgreSQL server.
+  schema/tests are updated. PostgreSQL concurrency, append-only trigger, stale-owner
+  and active-fence tests passed in the PostgreSQL CI job on implementation head
+  `fb31356` (CI run 53009034862); they remain skipped locally without a PostgreSQL
+  server. Existing-document rollback is conditional compare-and-swap; failed-create
+  guarded delete keeps a narrow cross-process check-then-delete window documented
+  in the addendum.
   See `docs/ARCHITECTURE_V3_ADDENDUM.md` §§2–3 for the contract and the documented
   permanent-degradation/reconciliation cap.
 - **Required work:**
@@ -521,12 +530,14 @@ roadmap is complete only when all acceptance checks pass with recorded evidence 
 the final three critics confirm no required changes.
 
 **Honest current status (2026-12-31):** V3 roadmap is created; Wave 1
-(V3-01/V3-02/V3-07) is in progress after fresh-critic round 1 and fix work.
-V3-01 is **PARTIAL / CAPPED** (weak-oracle downgrade/versioning/fail-closed done;
-class-specific browser/IDOR impact oracles deferred to V3-04/V3-06). V3-02 records
-base-commit `b0c8565` CI/Security/live-adapter evidence only; current-head CI is
-pending branch push, and the GitHub repository description update is an open
-human-maintainer action. V3-07 is implemented and locally tested for SQLite;
-PostgreSQL concurrency tests are CI-only/unverified locally, and audit-gap
-reconciliation remains a documented cap. Production readiness and "better than
-all four references" are not established and must not be claimed.
+(V3-01/V3-02/V3-07) is in progress after fresh-critic rounds 1–2 and fixes;
+round-3 review is pending. V3-01 is **PARTIAL / CAPPED** (weak-oracle
+downgrade/versioning/fail-closed done; class-specific browser/IDOR impact oracles
+deferred to V3-04/V3-06). V3-02 records base `b0c8565` evidence separately from
+current-head CI run 53009034862 and Security run 53009034779 on implementation
+head `fb31356` (both success); the GitHub repository description update remains an
+open human-maintainer action. V3-07 is implemented and locally tested for SQLite;
+PostgreSQL concurrency/append-only/fence tests passed in the PostgreSQL CI job on
+`fb31356` but were skipped locally; audit-gap reconciliation remains a documented
+cap. Production readiness and "better than all four references" are not
+established and must not be claimed.

@@ -22,12 +22,18 @@ does not mean the whole upstream tree was reviewed. The default branch is a movi
 the pin is a timestamped snapshot. Run `python3 scripts/check_pin_drift.py` to report
 drift without changing the lock. ARTEX is AGPL-3.0 and stays semantics-only.
 
-Verification evidence (2026-12-31, base commit `b0c8565` only; V3 working-tree changes await new-head CI): GitHub Actions CI run
+Verification evidence (2026-12-31): base commit `b0c8565` GitHub Actions CI run
 [52787951375](https://github.com/knarayanareddy/Cerebrus/actions/runs/52787951375)
 passed all 11 jobs; Security runs 52787951753 and 52955145272 passed; scheduled
 live-adapter run 52950928832 skipped live checks because no secrets were configured.
-Local VM Docker/kind/Playwright and live provider/GitHub/Neo4j checks are not the
-verification record; see `README.md`, `docs/RELEASE.md` and `docs/EVALUATION.md`.
+The V3 Wave 1 implementation head `fb31356` (draft PR #8) passed CI run
+[53009034862](https://github.com/knarayanareddy/Cerebrus/actions/runs/53009034862)
+(all 11 jobs including PostgreSQL concurrency/append-only tests, Docker, Compose,
+Kind and Playwright E2E) and Security run
+[53009034779](https://github.com/knarayanareddy/Cerebrus/actions/runs/53009034779);
+see `docs/reviews/v3-wave-1-ci-verification.md`. Local VM Docker/kind/Playwright
+and live provider/GitHub/Neo4j checks are not the verification record; see
+`README.md`, `docs/RELEASE.md` and `docs/EVALUATION.md`.
 Third-party libraries and images are listed in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
 
 ## Core module ledger (v0.1 + v1.0 baseline; extended in the v2/v3 ledger below)
