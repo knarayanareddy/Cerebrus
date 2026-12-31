@@ -1,0 +1,26 @@
+name: Apply V3 fix
+on:
+  push:
+    branches: [freebuff/production-roadmap]
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: freebuff/production-roadmap
+          fetch-depth: 0
+      - name: Apply patch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git apply --check docs/reviews/.push.patch; then
+            git apply docs/reviews/.push.patch
+            git add -A
+            git commit -m "Apply round-3 runner audit fixes"
+            git push origin HEAD:freebuff/production-roadmap
+          else
+            echo "Patch already applied or not applicable"
+          fi
