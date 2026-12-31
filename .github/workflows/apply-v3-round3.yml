@@ -1,6 +1,10 @@
 name: Apply V3 round-3 fixes
 on:
-  workflow_dispatch:
+  push:
+    branches:
+      - freebuff/production-roadmap
+    paths:
+      - '.github/v3patch/**'
 permissions:
   contents: write
 jobs:
