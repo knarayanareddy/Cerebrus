@@ -5,6 +5,7 @@ on:
       - freebuff/production-roadmap
     paths:
       - '.github/v3patch/**'
+      - '.github/workflows/apply-v3-round3.yml'
 permissions:
   contents: write
 jobs:
@@ -15,7 +16,7 @@ jobs:
         with:
           ref: freebuff/production-roadmap
           fetch-depth: 0
-      - name: Apply patch and push
+      - name: Apply patch and push (v2)
         shell: bash
         run: |
           set -euo pipefail
