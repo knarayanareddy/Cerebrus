@@ -255,3 +255,45 @@ was executed against a real PostgreSQL/nginx/container stack in this VM. Run
 and record each drill before a production claim. Local SQLite-only chaos and
 backup/restore evidence is recorded in `docs/DRILLS.md` and is not a substitute
 for the live stack drills.
+
+## 9. V3 audit gaps, manifests and store capability
+
+See `docs/ARCHITECTURE_V3_ADDENDUM.md` for the binding V3 Wave 1 contract.
+
+- **Audit gaps are durable and append-only.** If a planner/frontier event cannot
+  be written, the engine writes a redacted marker to the `audit_gaps` collection
+  and marks affected goals, facts and intents `audit_degraded` with
+  `audit_gap_ids`/missing-event metadata where applicable. Normal store
+  update/delete calls, SQLite guards and PostgreSQL triggers
+  (`migrations/0005_audit_gaps_append_only.sql`) reject modifying or deleting
+  markers. If both the event and the marker fail, the operation fails closed
+  with `AUDIT_WRITE_FAILED`. Goal transitions never roll back after an event
+  commits; other rollback is conditional compare-and-swap (guarded delete for
+  failed creates) and refuses with `AUDIT_ROLLBACK_CONFLICT` if a newer writer
+  changed the document. If a finalize event fails, runner outputs are rewritten
+  as audit-degraded incomplete or FAILED/incomplete so nothing stays falsely
+  clean on disk.
+- **Run manifests and exit status.** `run-manifest.json` now includes
+  `audit_degraded` (boolean), `audit_gap_ids` (string array), `audit_gaps`
+  (object array) and `audit_status_error` (string). A run in a scope with an
+  existing audit gap is incomplete: the manifest, findings JSON and SARIF input
+  carry degraded/incomplete status and the process exits with `EXIT_INCOMPLETE`
+  (6), including non-autonomous scans. A clean run keeps its normal exit code.
+- **Store capability.** `Frontier` requires the store to advertise
+  `capabilities()` containing `atomic_change` (transactional, cross-process
+  read-modify-write over a trusted store; `Frontier` callers enforce
+  tenant/engagement scope, and the PostgreSQL implementation checks an active
+  job fence in the same transaction). If the
+  capability is missing, construction fails closed with
+  `FrontierError("STORE_ATOMIC_CHANGE_REQUIRED")`. `allow_process_local=True` is
+  an explicit single-process development/test opt-in only; do not enable it for
+  multi-worker or multi-replica deployments. SQLite `Store` and PostgreSQL
+  `PostgresStore` advertise the capability; PostgreSQL concurrency tests run in
+  the PostgreSQL CI job and remain unverified on a host without PostgreSQL.
+- **Reconciliation cap (no automatic clean-up).** Wave 1 has no automatic
+  acknowledgement or expiry path; one gap permanently marks later runs in that
+  tenant/engagement scope degraded. Operators must not delete or edit markers.
+  Record manual reconciliation in the incident record and preserve the
+  append-only markers until an append-only acknowledgement feature is added.
+  This permanent-degradation behavior is a documented cap, not a clean scope
+  claim.

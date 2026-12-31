@@ -10,7 +10,7 @@ Cerebrus implements patterns from Decepticon, PentAGI, ARTEX and Strix. It is no
 drop-in replacement for any of them and does not bundle their runtimes. No upstream
 code, prompt, or skill was copied; see `docs/PROVENANCE.md`.
 
-## v2 status (2026-12-30) — read with the v1.0 matrix below
+## v2 status (2026-12-31) — read with the v1.0 matrix below
 
 The capability matrix below is the **v1.0 baseline snapshot** (pinned upstream sources
 as of 2026-12-29). It is not rewritten here; the ordered v2 work and its status are
@@ -20,15 +20,22 @@ tracked in `docs/ROADMAP_V2.md` and the v2 contracts (`docs/ARCHITECTURE_V1.md`,
 - **Wave 1 (V2-01, V2-02, V2-05):** closed; truth/positioning, evaluation contract and
 truncation visibility delivered.
 - **Wave 2 (V2-03, V2-04, V2-06):** closed with caps; job fencing/idempotency, crypto/
-sandbox/evidence/port-scope hardening, release/CI/deploy assets delivered. Docker builds,
-Compose/kind, Playwright E2E, GitHub Actions runs and upgrade/rollback/backup/restore
-drills remain unverified here.
+sandbox/evidence/port-scope hardening, release/CI/deploy assets delivered. GitHub
+Actions CI run [52787951375](https://github.com/knarayanareddy/Cerebrus/actions/runs/52787951375)
+on main `b0c8565` passed all 11 jobs, including Docker image builds, Compose smoke,
+Kind smoke, PostgreSQL tests, native-crypto parity and Playwright E2E; Security runs
+[52787951753](https://github.com/knarayanareddy/Cerebrus/actions/runs/52787951753) and
+[52955145272](https://github.com/knarayanareddy/Cerebrus/actions/runs/52955145272)
+passed. Local VM Docker/kind/Playwright and real-host upgrade/rollback/backup/restore
+drills remain unverified; the release workflow has no runs yet.
 - **Wave 3 (V2-07..V2-10):** closed at round 3 of the critic loop with caps; durable
 planner/frontier/graph state, optional autonomous engine, versioned memory, recording
 forward proxy, draft browser manifest, pinned tool manifests and reversible proof
 harnesses delivered. Not a MITM/TLS proxy; no PTY/tmux containers or operator browser
-take-over; in-band canary only; memory benchmark not run; live services/PostgreSQL/
-Docker unverified here.
+take-over; in-band canary only; memory benchmark not run. PostgreSQL/Docker/Playwright
+jobs are verified in GitHub Actions CI (run 52787951375 on `b0c8565`); live services/
+providers/GitHub/Neo4j remain unverified locally (scheduled live-adapter run 52950928832
+was skipped because no secrets were configured).
 - **Wave 4 (V2-11..V2-15):** implemented with explicit caps recorded in
 `docs/ROADMAP_V2.md`, `docs/ARCHITECTURE_V4.md`, `docs/OPERATIONS.md`,
 `docs/SUPPLY_CHAIN.md`, `docs/DRILLS.md` and `docs/BENCHMARKS.md`: per-class proof
@@ -45,13 +52,19 @@ retention/key-rotation tooling (V2-13), fuzz/race/coverage/supply-chain/upgrade 
 This is a deterministic local fixture contract result, **not** a comparative result. Reference-project
 baselines (Decepticon, PentAGI, ARTEX, Strix) and the XBOW 104-challenge track were
 **not run**; no parity, comparative or XBOW score is claimed. Live GitHub draft PR
-publish (V2-11), live PostgreSQL/pgvector multi-worker and Docker/Kubernetes drills
-(V2-13..V2-15), GitHub Actions workflows and live provider/browser/tool binaries
-remain **unverified** in this environment. OIDC/SAML and MFA limits are recorded in
+publish (V2-11), live PostgreSQL/pgvector multi-worker scale drills and real-host
+Docker/Kubernetes drills (V2-13..V2-15), the release workflow (no runs yet) and live
+provider/browser/tool binaries remain **unverified** in this environment. GitHub
+Actions CI run 52787951375 on `b0c8565` verified image builds, Compose, Kind,
+PostgreSQL, console and Playwright E2E; scheduled live-adapter run 52950928832 was
+green only because no secrets were configured (log: `No live adapter secrets
+configured; skipping live checks.`). OIDC/SAML and MFA limits are recorded in
 `docs/OPERATIONS.md`.
 
 ## Pinned comparison baseline
 
+Every reference row below carries a pinned commit SHA; the capability matrix cites
+repo files/tests or a documented absence, and unverified live rows stay labeled.
 Pins were observed together with `git ls-remote <url>.git HEAD refs/heads/main` at
 2026-12-29T23:17:26Z (UTC) from this workspace. A pin records the snapshot used for
 comparison, not a code copy. The upstream default branches are moving refs: run
@@ -164,8 +177,9 @@ a fake-tested or optional external integration), **deferred** (not built), **rej
 
 ## Roadmap pointer
 
-The merged, ordered plan that closes these gaps is `docs/ROADMAP_V2.md` (15 items,
-4 phases). The expert review loop is `docs/EXPERTS_V2.md`. Every row in the capability
-matrix names its roadmap item so "status in v1.0" and "planned in v2" stay separate.
-The v2 status block above records what Waves 1-4 delivered and the caps that remain;
-the v1.0 rows below are kept as the historical baseline snapshot.
+The merged, ordered plan that closed the v1.0/v2 gaps is `docs/ROADMAP_V2.md` (15
+items, 4 phases); the current successor plan for the 2026-12-31 review gaps is
+`docs/ROADMAP_V3.md`, with the expert loop in `docs/EXPERTS_V3.md`. The v1.0 rows
+above remain the historical baseline snapshot with pinned upstream SHAs and repo
+test/file evidence or explicit absence notes; the v2 status block records what
+Waves 1-4 delivered and the caps that remain.

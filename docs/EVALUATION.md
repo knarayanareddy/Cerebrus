@@ -1,11 +1,13 @@
 # Cerebrus — AEGIS v2 evaluation contract (`aegis-eval-v1`)
 
-Date: 2026-12-30. Status: contract, deterministic local smoke suite, schema-validated
-frozen publisher and one frozen local smoke result implemented (V2-02/V2-12). **No
-comparative/public effectiveness result or XBOW score exists yet.** No XBOW score, no
-parity claim, and no effectiveness score is produced or claimed by this work. The
-frozen local result and its exact commit/SHA-256 are listed in
-`releases/benchmarks/README.md`.
+Date: 2026-12-31. Status: contract, deterministic local smoke suite, schema-validated
+frozen publisher and one frozen local smoke result implemented (V2-02/V2-12). The
+deterministic smoke contract runs in the GitHub Actions Python job; run
+[52787951375](https://github.com/knarayanareddy/Cerebrus/actions/runs/52787951375)
+on main `b0c8565` passed all CI jobs. **No comparative/public effectiveness result or
+XBOW score exists yet.** No XBOW score, no parity claim, and no effectiveness score
+is produced or claimed by this work. The frozen local result and its exact
+commit/SHA-256 are listed in `releases/benchmarks/README.md`.
 
 ## 1. Purpose
 
@@ -36,8 +38,8 @@ contract test, not evidence of broad detection quality.
 |---|---|---|
 | Local source+web lab (`labs/vulnerable_app`) | Implemented (smoke) | Loopback only, ephemeral port, one fixture, no Docker or external network. |
 | Local source-only repository | Implemented (smoke) | `scope: ["source"]`; no target URL; HTTP header rules must not appear. |
-| Authenticated web/API labs (access control, injection, SSRF, client-side) | Partial (Wave 3/4) | Reversible auth-diff/IDOR and canary SQL/XSS proof harnesses and per-class proof plugins exist; browser driver is only a draft unverified container manifest; no authenticated lab fixture is in the smoke suite yet. |
-| Ephemeral container target clones | Not run | Needs a container runner and Docker/Kubernetes CI; local SQLite chaos/scale drills exist (V2-15), container targets remain unverified. |
+| Authenticated web/API labs (access control, injection, SSRF, client-side) | Partial (Wave 3/4; V3-01 cap) | Reversible auth-diff/IDOR and canary SQL/XSS investigation harnesses and per-class contracts exist, but under `aegis-proof-v2` they are non-impact-capable (`xss`/`sql`/`reflected` cap at `REPRODUCED`; `auth_diff` caps at `CORROBORATED`) and cannot reach `IMPACT_DEMONSTRATED`; only `proof.lab_demo` currently can. Browser driver is only a draft unverified container manifest; class-specific browser and two-identity IDOR impact oracles are deferred to V3-04/V3-06; no authenticated lab fixture is in the smoke suite yet. |
+| Ephemeral container target clones | Not run | Docker image builds, Compose/kind smoke and PostgreSQL tests passed in GitHub Actions CI run 52787951375 on `b0c8565`; ephemeral target-clone evaluation cases and local SQLite chaos/scale drills (V2-15) remain unverified for this track. |
 | XBOW Validation Benchmark (104 challenges) | Future external track | Not run, not claimed. Only after V2-12 with pinned version, cost, and evidence links. |
 | Reference project baselines (Decepticon, PentAGI, ARTEX, Strix) | Future external track | Only with pinned SHAs from `docs/pinned-sources.lock`, in an isolated environment, only where licence and runtime permit. Public upstream figures (for example Decepticon 102/104 and Strix 100/104 XBOW) are project-reported and were not reproduced here. |
 
@@ -92,7 +94,10 @@ supported rule is not expected. `summary` counts each outcome separately:
 - Findings enter findings output only through the existing lifecycle. A confirmed
   finding must be `VALIDATED` or later (`CONFIRMED_STATUSES`) with `proof_level >=
   REPRODUCED`; `IMPACT_DEMONSTRATED` needs the two-action R3 proof and two strong
-  approvals (AGENTS.md rule 4).
+  approvals (AGENTS.md rule 4). Under `aegis-proof-v2` only an impact-capable
+  proof plugin (currently pinned `proof.lab_demo`) may supply it; the four weak
+  investigation harnesses are non-impact-capable and their claims fail closed
+  (see `docs/ARCHITECTURE_V3_ADDENDUM.md`).
 - Each supported case records proof artifact status from
   `EvidenceStore.verify_bundle`: `evidence_bundle_present`, `evidence_bundle_valid`,
   `signature_valid`, and the minimum and maximum `proof_level` seen. The smoke cases
@@ -256,10 +261,11 @@ The published run has no `fail`, `incomplete` or `error` cases. The one
 - `lab_idor_unsupported` (blind) lists `AEGIS-IDOR-001` as an expected rule
   class the deterministic scanner does not implement. Named follow-up: add an
   access-control/IDOR detection rule class for the deterministic scanner and
-  connect it to the reversible `auth_diff` proof plugin (Wave 4 V2-11 adds the
-  proof plugin contract; scanner rule delivery remains a future roadmap item).
+  connect it to the reversible `auth_diff` corroboration harness (capped at
+  `CORROBORATED`, non-impact-capable under `aegis-proof-v2`; scanner rule and
+  two-identity IDOR impact oracle remain future roadmap items V3-06/V3-12).
 
-### V2-12 cap (recorded 2026-12-30)
+### V2-12 cap (recorded 2026-12-30; CI note 2026-12-31)
 
 - Reference-project baselines (Decepticon, PentAGI, ARTEX, Strix) and the XBOW
   104-challenge track were **not run** in this environment. No comparative
@@ -267,14 +273,23 @@ The published run has no `fail`, `incomplete` or `error` cases. The one
   from `docs/pinned-sources.lock`, isolated infrastructure, recorded cost and
   signed evidence links; they must add separate versioned result files and must
   not be merged into the local smoke counts.
+- GitHub Actions CI run 52787951375 on `b0c8565` passed the deterministic benchmark
+  smoke step; that is still the local fixture contract check, not a comparative
+  benchmark.
 
 ## 13. Unverified in this environment
 
 - Reference baselines and the XBOW track: not run (V2-12 cap). Only the frozen
-  deterministic local smoke result in section 12 was published.
+  deterministic local smoke result in section 12 was published. CI run
+  52787951375 passed the deterministic smoke step on `b0c8565`.
 - Multi-seed stochastic runs: not run (the deterministic baseline records seed 0).
-- Live LLM providers, real GitHub, real Neo4j, Docker/Kubernetes, browser driver:
-  not exercised by this suite.
+- Live LLM providers, real GitHub and real Neo4j: not exercised live. Scheduled
+  live-adapter run 52950928832 on `b0c8565` was green only because no secrets were
+  configured; its log says `No live adapter secrets configured; skipping live checks.`
+- Local VM caps: Docker/kind, Playwright browser E2E, live providers/GitHub/Neo4j
+  and non-CI host drills are not verified in the local VM; GitHub Actions CI passed
+  Docker, Compose, Kind, PostgreSQL, console and Playwright E2E jobs (run
+  52787951375). The draft browser-driver container remains unverified.
 - False-positive review is manual; no reviewer sign-off exists for automated
   acceptance beyond the lab fixture's expected rule list.
 - `generated_at`, run IDs, durations, and artifact paths differ across runs by design.

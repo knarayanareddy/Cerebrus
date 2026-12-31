@@ -76,9 +76,13 @@ class ProofTestCase(unittest.TestCase):
 
     def _harness_payload(self, finding_ref: str, *, rule_id: str = "AEGIS-XSS-001",
                          asset: str = "repo:local/vulnlab", harness: str = "xss_canary",
-                         **overrides) -> bytes:
+                         proof_level: str | None = None, **overrides) -> bytes:
+        if proof_level is None:
+            proof_level = "CORROBORATED" if harness == "auth_diff" else "REPRODUCED"
         payload = {
-            "impact_demonstrated": True,
+            "impact_demonstrated": False,
+            "proof_level": proof_level,
+            "impact_result": "no_impact",
             "cleanup": "sandbox_destroyed",
             "rule_id": rule_id,
             "asset": asset,
@@ -86,20 +90,20 @@ class ProofTestCase(unittest.TestCase):
             "canary": "AEGISPROOF01",
         }
         payload.update(overrides)
-        impact = payload.get("impact_demonstrated") is True
         contract = build_harness_contract(
             payload,
             harness=harness,
-            url="http://127.0.0.1:8080/",
-            control_url="",
+            url="http://127.0.0.1:8080/probe" if harness == "auth_diff" else "http://127.0.0.1:8080/",
+            control_url="http://127.0.0.1:8080/control" if harness == "auth_diff" else "",
             finding_id=str(payload.get("finding_id") or ""),
             rule_id=str(payload.get("rule_id") or ""),
             canary=str(payload.get("canary") or ""),
-            impact_demonstrated=impact,
-            observations=["canary_tag_reflected_unescaped"] if impact else ["no_impact"],
-            requests_made=1,
-            control_result="baseline_not_required",
-            impact_result="impact_demonstrated" if impact else "no_impact",
+            impact_demonstrated=bool(payload.get("impact_demonstrated")),
+            observations=["probe_status=200;control_status=403"] if harness == "auth_diff" else ["canary_tag_reflected_unescaped"],
+            requests_made=2 if harness == "auth_diff" else 1,
+            control_result={"status_control": 403, "status_probe": 200} if harness == "auth_diff" else "baseline_not_required",
+            impact_result=str(payload.get("impact_result") or "no_impact"),
+            proof_level=str(payload.get("proof_level") or proof_level),
         )
         return json.dumps(contract).encode("utf-8")
 
@@ -343,21 +347,25 @@ class RecordProofTest(ProofTestCase):
             )
         self.assertEqual(ctx.exception.code, "PROOF_LEVEL_DOWNGRADE")
 
-    def test_harness_evidence_upgrades_finding_with_two_actors(self) -> None:
+    def test_weak_harness_evidence_cannot_upgrade_to_impact(self) -> None:
         finding_id = self._validated_finding()
         p1 = self._artifact(self._harness_payload(finding_id), action_id="act_harness_1",
                             tool="proof.harness", actor="agent:prover")
         p2 = self._artifact(self._harness_payload(finding_id), action_id="act_harness_2",
                             tool="proof.harness", actor="agent:proof_verifier")
-        updated = self.findings.record_proof(
-            finding_id, proof_level="IMPACT_DEMONSTRATED", actor="agent:proof_verifier",
-            run_id="run_proof", verification_evidence_refs=[p1, p2],
-            verification_action_id="act_harness_2", reason="HARNESS_PROOF",
-        )
-        self.assertEqual(updated.status, "VALIDATED")
-        self.assertEqual(updated.proof_level, "IMPACT_DEMONSTRATED")
-        self.assertIn(p1, updated.evidence_refs)
-        self.assertIn(p2, updated.verification_evidence_refs)
+        with self.assertRaises(TransitionError) as ctx:
+            self.findings.record_proof(
+                finding_id, proof_level="IMPACT_DEMONSTRATED", actor="agent:proof_verifier",
+                run_id="run_proof", verification_evidence_refs=[p1, p2],
+                verification_action_id="act_harness_2", reason="HARNESS_PROOF",
+            )
+        self.assertEqual(ctx.exception.code, "PROOF_EVIDENCE_INVALID")
+        self.assertIn("PROOF_IMPACT_UNSUPPORTED", ctx.exception.message)
+        finding = self.findings.get(finding_id)
+        self.assertEqual(finding.status, "VALIDATED")
+        self.assertEqual(finding.proof_level, "REPRODUCED")
+        self.assertNotIn(p1, finding.evidence_refs)
+        self.assertNotIn(p2, finding.verification_evidence_refs)
 
     def test_harness_evidence_single_actor_or_mismatched_rule_is_rejected(self) -> None:
         finding_id = self._validated_finding()

@@ -1,16 +1,27 @@
-"""Capability-scoped reversible proof harnesses for AEGIS v2 (V2-10).
+"""Capability-scoped reversible investigation harnesses for AEGIS v2 (V2-10).
 
 Generalizes the single ``proof.lab_demo`` flow into named, reversible, read-only
 HTTP harnesses against loopback targets:
 
-- ``xss_canary``: bounded GET with a canary tag; requires raw reflection.
-- ``sql_canary``: injected vs control bounded GETs; requires rows only for the
-  injected query.
-- ``reflected_canary``: bounded GET carrying a canary token; requires the
-  exact canary reflected in the response body (an in-band reflection check,
-  not an out-of-band callback).
+- ``xss_canary``: bounded GET with a canary tag; checks raw reflection.  This is
+  reproduction evidence only, not impact execution.
+- ``sql_canary``: injected vs control bounded GETs; checks rows only for the
+  injected query.  This is reproduction evidence only, not a general impact oracle.
+- ``reflected_canary``: bounded GET carrying a canary token; checks the exact
+  canary reflected in the response body (an in-band reflection check, not an
+  out-of-band callback).  Reproduction only.
 - ``auth_diff``: compares an unauthenticated probe URL with a control URL;
-  requires probe 2xx and control 401/403 (IDOR/access-control oracle).
+  checks probe 2xx and control 401/403.  This is corroborating access-control
+  evidence only; it does not establish cross-user ownership impact.
+
+These four harnesses are explicitly **not impact-capable**
+(``impact_capable=False``).  They return ``CORROBORATED`` or ``REPRODUCED`` at
+most and never ``IMPACT_DEMONSTRATED``.  ``IMPACT_DEMONSTRATED`` remains reserved
+for a class-specific impact oracle (for example browser execution with a benign
+marker, or two-identity IDOR with ownership and equivalent-privilege controls)
+and for the pinned two-action ``proof.lab_demo`` flow.  A future impact oracle
+must be added explicitly; until then an impact claim through ``proof.harness``
+fails closed.
 
 All harnesses run inside the OS sandbox (network loopback only), require an R3
 manifest and a strong signed approval bound to the action hash, never send a
@@ -18,9 +29,9 @@ request body or credentials, cap requests at four, and return the same cleanup
 and evidence envelope as ``proof.lab_demo``.  Unsupported harness names fail
 closed with ``PROOF_UNAVAILABLE``.
 
-``FindingService.record_proof`` accepts evidence from ``proof.lab_demo`` and
-``proof.harness`` with the same trusted checks.  No out-of-band callback harness
-is provided in this wave.
+``FindingService.record_proof`` accepts ``IMPACT_DEMONSTRATED`` evidence only
+from an impact-capable proof plugin and keeps all two-action, two-actor, cleanup
+and evidence checks.  No out-of-band callback harness is provided in this wave.
 """
 from __future__ import annotations
 
@@ -43,7 +54,15 @@ HARNESS_TIMEOUT_SECONDS = 30
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 CANARY_RE = re.compile(r"^[A-Za-z0-9_-]{8,32}$")
 FINDING_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
-PROOF_CONTRACT_VERSION = "aegis-proof-v1"
+PROOF_CONTRACT_VERSION = "aegis-proof-v2"
+PROOF_LEVEL_RANK = {
+    "OBSERVED": 0,
+    "CORROBORATED": 1,
+    "REPRODUCED": 2,
+    "IMPACT_DEMONSTRATED": 3,
+}
+IMPACT_PROOF_LEVEL = "IMPACT_DEMONSTRATED"
+IMPACT_RESULT = "impact_demonstrated"
 PROOF_CONTRACT_FIELDS = (
     "preconditions",
     "control_result",
@@ -67,6 +86,8 @@ class ProofPlugin:
     control: str
     exploit: str
     cleanup_requirement: str
+    max_proof_level: str
+    impact_capable: bool
     evidence_fields: tuple[str, ...]
 
 
@@ -86,6 +107,9 @@ _HARNESS_EVIDENCE = (
     "impact_result",
     "artifact_hashes",
     "impact_demonstrated",
+    "proof_level",
+    "max_proof_level",
+    "impact_capable",
     "cleanup",
     "rule_id",
     "asset",
@@ -110,6 +134,8 @@ PROOF_PLUGINS: dict[str, ProofPlugin] = {
         control="pinned lab fixture baseline",
         exploit="lab_demo_impact",
         cleanup_requirement="sandbox_destroyed",
+        max_proof_level="IMPACT_DEMONSTRATED",
+        impact_capable=True,
         evidence_fields=(
             "impact_demonstrated",
             "cleanup",
@@ -134,6 +160,8 @@ PROOF_PLUGINS: dict[str, ProofPlugin] = {
         control="baseline_not_required (single bounded reflection probe)",
         exploit="canary_tag_reflection",
         cleanup_requirement="sandbox_destroyed",
+        max_proof_level="REPRODUCED",
+        impact_capable=False,
         evidence_fields=_HARNESS_EVIDENCE,
     ),
     "sql_canary": ProofPlugin(
@@ -147,6 +175,8 @@ PROOF_PLUGINS: dict[str, ProofPlugin] = {
         control="control query with a non-matching canary value (zero rows)",
         exploit="injected query returns rows while the control returns none",
         cleanup_requirement="sandbox_destroyed",
+        max_proof_level="REPRODUCED",
+        impact_capable=False,
         evidence_fields=_HARNESS_EVIDENCE,
     ),
     "reflected_canary": ProofPlugin(
@@ -160,6 +190,8 @@ PROOF_PLUGINS: dict[str, ProofPlugin] = {
         control="baseline_not_required (in-band reflection check, no out-of-band callback)",
         exploit="canary_reflection",
         cleanup_requirement="sandbox_destroyed",
+        max_proof_level="REPRODUCED",
+        impact_capable=False,
         evidence_fields=_HARNESS_EVIDENCE,
     ),
     "auth_diff": ProofPlugin(
@@ -173,6 +205,8 @@ PROOF_PLUGINS: dict[str, ProofPlugin] = {
         control="control URL returns 401/403 while the probe URL returns 2xx",
         exploit="auth_diff_access",
         cleanup_requirement="sandbox_destroyed",
+        max_proof_level="CORROBORATED",
+        impact_capable=False,
         evidence_fields=_HARNESS_EVIDENCE,
     ),
 }
@@ -211,6 +245,8 @@ def plugin_contract_summary(plugin: ProofPlugin) -> dict[str, Any]:
         "control": plugin.control,
         "exploit": plugin.exploit,
         "cleanup_requirement": plugin.cleanup_requirement,
+        "max_proof_level": plugin.max_proof_level,
+        "impact_capable": plugin.impact_capable,
         "evidence_fields": list(plugin.evidence_fields),
     }
 
@@ -242,6 +278,9 @@ def _observable_digest(
     rule_id: str,
     canary: str,
     impact_demonstrated: bool,
+    proof_level: str,
+    max_proof_level: str,
+    impact_capable: bool,
     observations: list[str],
     requests_made: int,
     control_result: Any,
@@ -257,6 +296,9 @@ def _observable_digest(
         "rule_id": rule_id,
         "canary": canary,
         "impact_demonstrated": bool(impact_demonstrated),
+        "proof_level": proof_level,
+        "max_proof_level": max_proof_level,
+        "impact_capable": bool(impact_capable),
         "observations": list(observations),
         "requests_made": int(requests_made),
         "control_result": control_result,
@@ -280,6 +322,7 @@ def build_harness_contract(
     requests_made: int,
     control_result: Any,
     impact_result: Any,
+    proof_level: str | None = None,
 ) -> dict[str, Any]:
     """Attach the declared proof contract, results and observable hash."""
     plugin = proof_plugin(harness)
@@ -289,6 +332,35 @@ def build_harness_contract(
         raise ToolError(
             "PROOF_UNAVAILABLE",
             f"proof plugin {harness} is not allowed for rule {rule_id or 'unknown'}",
+        )
+    if not isinstance(impact_demonstrated, bool):
+        raise ToolError("PROOF_IMPACT_FIELD_INVALID", "impact_demonstrated must be boolean")
+    if not isinstance(impact_result, str) or not impact_result:
+        raise ToolError("PROOF_IMPACT_RESULT_INVALID", "impact_result must be a non-empty string")
+    if proof_level is None:
+        proof_level = IMPACT_PROOF_LEVEL if (plugin.impact_capable and impact_demonstrated) else "OBSERVED"
+    if not isinstance(proof_level, str) or proof_level not in PROOF_LEVEL_RANK:
+        raise ToolError("PROOF_LEVEL_INVALID", f"unknown proof level: {proof_level}")
+    if PROOF_LEVEL_RANK[proof_level] > PROOF_LEVEL_RANK[plugin.max_proof_level]:
+        raise ToolError(
+            "PROOF_IMPACT_UNSUPPORTED",
+            f"proof plugin {harness} is not impact-capable (max {plugin.max_proof_level})",
+        )
+    if impact_demonstrated and not plugin.impact_capable:
+        raise ToolError(
+            "PROOF_IMPACT_UNSUPPORTED",
+            f"proof plugin {harness} is not an impact oracle",
+        )
+    if impact_demonstrated:
+        if proof_level != IMPACT_PROOF_LEVEL or impact_result != IMPACT_RESULT:
+            raise ToolError(
+                "PROOF_IMPACT_RESULT_INVALID",
+                "impact claims require IMPACT_DEMONSTRATED proof level and impact result",
+            )
+    elif proof_level == IMPACT_PROOF_LEVEL or impact_result == IMPACT_RESULT:
+        raise ToolError(
+            "PROOF_IMPACT_UNSUPPORTED",
+            f"proof plugin {harness} cannot claim impact without demonstrated impact",
         )
     safe_control = _json_safe(control_result)
     safe_impact = _json_safe(impact_result)
@@ -300,6 +372,9 @@ def build_harness_contract(
         rule_id=rule_id,
         canary=canary,
         impact_demonstrated=impact_demonstrated,
+        proof_level=proof_level,
+        max_proof_level=plugin.max_proof_level,
+        impact_capable=plugin.impact_capable,
         observations=observations,
         requests_made=requests_made,
         control_result=safe_control,
@@ -321,6 +396,10 @@ def build_harness_contract(
             "preconditions": list(plugin.preconditions),
             "control_result": safe_control,
             "impact_result": safe_impact,
+            "impact_demonstrated": impact_demonstrated,
+            "proof_level": proof_level,
+            "max_proof_level": plugin.max_proof_level,
+            "impact_capable": plugin.impact_capable,
             "artifact_hashes": {"observable_sha256": digest},
         }
     )
@@ -347,10 +426,29 @@ def verify_harness_payload(payload: Any) -> tuple[bool, str]:
     preconditions = payload.get("preconditions")
     if not isinstance(preconditions, list) or preconditions != list(plugin.preconditions):
         return False, "PROOF_PRECONDITIONS_INVALID"
-    if payload.get("impact_demonstrated") is not True:
-        return False, "PROOF_IMPACT_REQUIRED"
-    if payload.get("impact_result") != "impact_demonstrated":
+    if payload.get("max_proof_level") != plugin.max_proof_level:
+        return False, "PROOF_ORACLE_METADATA_INVALID"
+    if payload.get("impact_capable") is not plugin.impact_capable:
+        return False, "PROOF_ORACLE_METADATA_INVALID"
+    proof_level = payload.get("proof_level")
+    if not isinstance(proof_level, str) or proof_level not in PROOF_LEVEL_RANK:
+        return False, "PROOF_LEVEL_INVALID"
+    if PROOF_LEVEL_RANK[proof_level] > PROOF_LEVEL_RANK[plugin.max_proof_level]:
+        return False, "PROOF_IMPACT_UNSUPPORTED"
+    impact = payload.get("impact_demonstrated")
+    if not isinstance(impact, bool):
+        return False, "PROOF_IMPACT_FIELD_INVALID"
+    impact_result = payload.get("impact_result")
+    if not isinstance(impact_result, str) or not impact_result:
         return False, "PROOF_IMPACT_RESULT_INVALID"
+    if impact:
+        if not plugin.impact_capable or proof_level != IMPACT_PROOF_LEVEL:
+            return False, "PROOF_IMPACT_UNSUPPORTED"
+        if impact_result != IMPACT_RESULT:
+            return False, "PROOF_IMPACT_RESULT_INVALID"
+    else:
+        if proof_level == IMPACT_PROOF_LEVEL or impact_result == IMPACT_RESULT:
+            return False, "PROOF_IMPACT_UNSUPPORTED"
     if payload.get("cleanup") != "sandbox_destroyed":
         return False, "PROOF_CLEANUP_UNVERIFIED"
     control = payload.get("control_result")
@@ -382,11 +480,14 @@ def verify_harness_payload(payload: Any) -> tuple[bool, str]:
         finding_id=finding_id,
         rule_id=rule_id,
         canary=canary,
-        impact_demonstrated=True,
+        impact_demonstrated=impact,
+        proof_level=proof_level,
+        max_proof_level=plugin.max_proof_level,
+        impact_capable=plugin.impact_capable,
         observations=list(observations),
         requests_made=requests_made,
         control_result=_json_safe(control),
-        impact_result=_json_safe(payload.get("impact_result")),
+        impact_result=_json_safe(impact_result),
     )
     if not hmac.compare_digest(claimed, expected):
         return False, "PROOF_ARTIFACT_HASH_MISMATCH"
@@ -403,8 +504,10 @@ harness = os.environ.get("AEGIS_HARNESS", "")
 canary = os.environ.get("AEGIS_CANARY", "")
 probe_url = os.environ.get("AEGIS_URL", "")
 control_url = os.environ.get("AEGIS_CONTROL_URL", "")
-result = {"impact_demonstrated": False, "observations": [], "requests_made": 0,
-          "control_result": "not_recorded", "impact_result": "no_impact"}
+proof_caps = {"xss_canary": "REPRODUCED", "sql_canary": "REPRODUCED",
+              "reflected_canary": "REPRODUCED", "auth_diff": "CORROBORATED"}
+result = {"impact_demonstrated": False, "proof_level": "OBSERVED", "observations": [],
+          "requests_made": 0, "control_result": "not_recorded", "impact_result": "no_impact"}
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -451,11 +554,10 @@ try:
         status, body = _status_and_body(_append_query(probe_url, "q", payload))
         result["requests_made"] = 1
         text = body.decode("utf-8", errors="replace")
-        reflected = 200 <= status < 300 and payload in text
-        result["impact_demonstrated"] = bool(reflected)
+        observed = 200 <= status < 300 and payload in text
+        result["proof_level"] = proof_caps[harness] if observed else "OBSERVED"
         result["control_result"] = "baseline_not_required"
-        result["impact_result"] = "impact_demonstrated" if reflected else "no_impact"
-        result["observations"].append("canary_tag_reflected_unescaped" if reflected else "canary_tag_not_reflected")
+        result["observations"].append("canary_tag_reflected_unescaped" if observed else "canary_tag_not_reflected")
     elif harness == "sql_canary":
         status1, body1 = _status_and_body(_append_query(probe_url, "q", "' OR '1'='1"))
         status2, body2 = _status_and_body(_append_query(probe_url, "q", "AEGIS_NO_MATCH_" + canary))
@@ -465,24 +567,22 @@ try:
             rows_ctl = json.loads(body2.decode("utf-8", errors="replace")).get("results", [])
         except Exception:
             rows_inj, rows_ctl = [], []
-        impacted = (
+        observed = (
             200 <= status1 < 300 and 200 <= status2 < 300
             and isinstance(rows_inj, list) and isinstance(rows_ctl, list)
             and len(rows_inj) > 0 and len(rows_ctl) == 0
         )
-        result["impact_demonstrated"] = bool(impacted)
+        result["proof_level"] = proof_caps[harness] if observed else "OBSERVED"
         result["control_result"] = {"rows_control": len(rows_ctl), "status_control": int(status2)}
-        result["impact_result"] = "impact_demonstrated" if impacted else "no_impact"
         result["observations"].append("injected_rows=" + str(len(rows_inj)) + ";control_rows=" + str(len(rows_ctl)))
     elif harness == "reflected_canary":
         status, body = _status_and_body(_append_query(probe_url, "q", canary))
         result["requests_made"] = 1
         text = body.decode("utf-8", errors="replace")
-        reflected = 200 <= status < 300 and canary in text
-        result["impact_demonstrated"] = bool(reflected)
+        observed = 200 <= status < 300 and canary in text
+        result["proof_level"] = proof_caps[harness] if observed else "OBSERVED"
         result["control_result"] = "baseline_not_required"
-        result["impact_result"] = "impact_demonstrated" if reflected else "no_impact"
-        result["observations"].append("canary_reflected" if reflected else "canary_not_reflected")
+        result["observations"].append("canary_reflected" if observed else "canary_not_reflected")
     elif harness == "auth_diff":
         if not control_url:
             result["control_result"] = "missing_control_url"
@@ -491,14 +591,13 @@ try:
             p_status, p_body = _status_and_body(probe_url)
             c_status, c_body = _status_and_body(control_url)
             result["requests_made"] = 2
-            impacted = (
+            observed = (
                 200 <= p_status < 300
                 and c_status in (401, 403)
                 and len(p_body) > 0
             )
-            result["impact_demonstrated"] = bool(impacted)
+            result["proof_level"] = proof_caps[harness] if observed else "OBSERVED"
             result["control_result"] = {"status_control": int(c_status), "status_probe": int(p_status)}
-            result["impact_result"] = "impact_demonstrated" if impacted else "no_impact"
             result["observations"].append(
                 "probe_status=" + str(p_status) + ";control_status=" + str(c_status)
                 + ";distinct=" + ("true" if p_body != c_body else "false")
@@ -619,7 +718,24 @@ def _proof_harness_tool(context: ToolContext, parameters: dict) -> dict:
     requests_made = int(harness_result.get("requests_made") or 0)
     if requests_made > MAX_HARNESS_REQUESTS:
         raise ToolError("PROOF_FAILED", "proof request budget exceeded")
-    impact = bool(harness_result.get("impact_demonstrated"))
+    raw_impact = harness_result.get("impact_demonstrated")
+    if raw_impact is not None and not isinstance(raw_impact, bool):
+        raise ToolError("PROOF_IMPACT_FIELD_INVALID", "impact_demonstrated must be boolean")
+    impact = raw_impact is True
+    proof_level = harness_result.get("proof_level", "OBSERVED")
+    if not isinstance(proof_level, str) or proof_level not in PROOF_LEVEL_RANK:
+        raise ToolError("PROOF_FAILED", "proof harness returned an invalid proof level")
+    if impact and not plugin.impact_capable:
+        raise ToolError("PROOF_IMPACT_UNSUPPORTED", f"{harness} is not an impact oracle")
+    if PROOF_LEVEL_RANK[proof_level] > PROOF_LEVEL_RANK[plugin.max_proof_level]:
+        raise ToolError(
+            "PROOF_IMPACT_UNSUPPORTED",
+            f"{harness} cannot claim {proof_level} (max {plugin.max_proof_level})",
+        )
+    if impact and proof_level != IMPACT_PROOF_LEVEL:
+        raise ToolError("PROOF_IMPACT_RESULT_INVALID", "impact claim needs IMPACT_DEMONSTRATED proof level")
+    if not impact and proof_level == IMPACT_PROOF_LEVEL:
+        raise ToolError("PROOF_IMPACT_UNSUPPORTED", "impact proof level requires demonstrated impact")
     observations = [
         str(item)[:200] for item in (harness_result.get("observations") or [])
         if isinstance(item, (str, int, float))
@@ -629,7 +745,11 @@ def _proof_harness_tool(context: ToolContext, parameters: dict) -> dict:
         control_result = "not_recorded"
     impact_result = harness_result.get("impact_result")
     if impact_result is None or impact_result == "":
-        impact_result = "impact_demonstrated" if impact else "no_impact"
+        impact_result = IMPACT_RESULT if impact else "no_impact"
+    if impact_result == IMPACT_RESULT and not impact:
+        raise ToolError("PROOF_IMPACT_UNSUPPORTED", "oracle cannot report impact without impact evidence")
+    if impact and impact_result != IMPACT_RESULT:
+        raise ToolError("PROOF_IMPACT_RESULT_INVALID", "impact claim needs an impact result")
     cleanup = "sandbox_destroyed" if result.cleanup == "destroyed" else str(result.cleanup)
     base = {
         "tool": PROOF_HARNESS_TOOL,
@@ -644,7 +764,7 @@ def _proof_harness_tool(context: ToolContext, parameters: dict) -> dict:
         "observations": observations,
         "requests_made": requests_made,
         "cleanup": cleanup,
-        "proof_level": "IMPACT_DEMONSTRATED" if impact else "OBSERVED",
+        "proof_level": proof_level,
         "backend": result.backend,
     }
     return build_harness_contract(
@@ -660,15 +780,16 @@ def _proof_harness_tool(context: ToolContext, parameters: dict) -> dict:
         requests_made=requests_made,
         control_result=control_result,
         impact_result=impact_result,
+        proof_level=proof_level,
     )
 
 
 def register_proof_harness_tools(registry: Any) -> None:
-    """Register the opt-in R3 reversible proof harness tool."""
+    """Register the opt-in R3 reversible investigation harness tool."""
     registry.register(
         _manifest(
             PROOF_HARNESS_TOOL,
-            "Reversible capability-scoped proof harness (xss/sql/reflected canary or auth-diff) on loopback only.",
+            "Reversible loopback investigation harness (xss/sql/reflected canary or auth-diff); reproduction/corroboration only, not impact-capable (aegis-proof-v2).",
             "R3",
             ["sandbox.exec", "lab.proof"],
             {

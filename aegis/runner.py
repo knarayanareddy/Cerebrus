@@ -80,7 +80,7 @@ from aegis.report import (
 )
 from aegis.roe import roe_hash, verify_roe
 from aegis.scope import ScopeMatcher, extract_host, parse_url
-from aegis.store import Store
+from aegis.store import AuditWriteError, Store, append_event_with_audit_gap, audit_status
 from aegis.supervisor import Supervisor
 from aegis.telemetry import Telemetry
 from aegis.tools import default_registry
@@ -353,8 +353,14 @@ def _event(
     objective_id: str | None = None,
     action_id: str | None = None,
     actor: dict | None = None,
-) -> None:
-    store.append_event(
+) -> str | None:
+    """Append a run event or return a durable audit-gap marker id.
+
+    Raises AuditWriteError only when both the event and its durable marker
+    cannot be written (fail closed, never silently drop an event).
+    """
+    return append_event_with_audit_gap(
+        store,
         RunEvent(
             event_id=new_id("evt"),
             engagement_id=engagement_id,
@@ -365,7 +371,8 @@ def _event(
             action_id=action_id,
             actor=actor or {"kind": "system", "id": "aegis-runner"},
             payload=payload,
-        )
+        ),
+        source="aegis-runner",
     )
 
 
@@ -595,6 +602,28 @@ def _write_outputs(
     for reason in accounting_reasons:
         if reason not in incomplete_all:
             incomplete_all.append(reason)
+    audit_gaps: list[dict] = []
+    audit_error = ""
+    try:
+        audit_gaps = audit_status(store, tenant_id=tenant_id, engagement_id=engagement_id)["audit_gaps"]
+    except Exception as exc:
+        audit_error = f"audit status unavailable: {type(exc).__name__}"
+    audit_degraded = (
+        bool(audit_gaps)
+        or bool(audit_error)
+        or any(str(reason).startswith("audit degraded:") or str(reason).startswith("audit status unavailable:")
+               for reason in incomplete_all)
+    )
+    if audit_degraded:
+        audit_reason = audit_error or f"audit degraded: {len(audit_gaps)} event(s) failed"
+        if audit_reason not in incomplete_all and not any(
+            str(reason).startswith("audit degraded:") or str(reason).startswith("audit status unavailable:")
+            for reason in incomplete_all
+        ):
+            incomplete_all.append(audit_reason)
+        # Audit degradation is fail-closed: every artifact and the returned exit
+        # code must agree on incomplete, even when detected during output writing.
+        exit_code = EXIT_INCOMPLETE
 
     manifest: dict = {
         "schema_version": "1.0",
@@ -620,6 +649,10 @@ def _write_outputs(
         "coverage_unaccounted": unaccounted,
         "coverage_accounting": accounting_docs,
         "truncation_reasons": accounting_reasons,
+        "audit_degraded": audit_degraded,
+        "audit_gap_ids": [str(gap.get("gap_id") or "") for gap in audit_gaps if isinstance(gap, dict)],
+        "audit_gaps": audit_gaps,
+        "audit_status_error": audit_error,
         "incomplete_reasons": incomplete_all,
         "denied_actions": list(denied_actions),
         "pending_approvals": list(pending_approvals),
@@ -934,6 +967,10 @@ def run_scan(
             "coverage_accounting": [],
             "truncation_reasons": [],
             "incomplete_reasons": [],
+            "audit_degraded": False,
+            "audit_gap_ids": [],
+            "audit_gaps": [],
+            "audit_status_error": "",
             "denied_actions": [],
             "pending_approvals": [],
             "limitations": list(LIMITATIONS),
@@ -1181,46 +1218,89 @@ def run_scan(
             finished = utc_now()
             # Make sure every expected direction has a terminal state before final output.
             _ensure_coverage_terminal()
-            with _tel_span("report.write", run_id=chosen_run_id, status=status, exit_code=exit_code):
-                manifest = _write_outputs(
-                    out_dir=out_path, store=store, evidence_store=evidence_store,
-                    findings_service=findings_service, ledger=ledger, roe=roe, signing_key=signing_key,
-                    run_id=chosen_run_id, tenant_id=tenant, status=status, exit_code=exit_code,
-                    environment=environment, environment_digest=environment_digest,
-                    expected_coverage=expected_coverage, incomplete_reasons=incomplete_reasons,
-                    denied_actions=list(denied_actions.values()), pending_approvals=list(pending_approvals.values()),
-                    parameters=parameters, tools=tools_info, budget=broker.budget,
-                    started_at=run_started_at, finished_at=finished,
-                    report_objective=by_role.get("report") if report_done else None,
-                    baseline=baseline,
-                    encryption="chacha20-poly1305" if encrypt_evidence else "none",
-                    lease_check=_leased,
-                )
-            if telemetry is not None and hasattr(telemetry, "record_metric"):
-                try:
-                    telemetry.record_metric(
-                        "aegis.run.exit_code", float(exit_code), attributes={"status": status, "run_id": chosen_run_id}
+
+            def _write_now(status_value: str, exit_value: int) -> dict:
+                with _tel_span("report.write", run_id=chosen_run_id, status=status_value, exit_code=exit_value):
+                    return _write_outputs(
+                        out_dir=out_path, store=store, evidence_store=evidence_store,
+                        findings_service=findings_service, ledger=ledger, roe=roe, signing_key=signing_key,
+                        run_id=chosen_run_id, tenant_id=tenant, status=status_value, exit_code=exit_value,
+                        environment=environment, environment_digest=environment_digest,
+                        expected_coverage=expected_coverage, incomplete_reasons=incomplete_reasons,
+                        denied_actions=list(denied_actions.values()), pending_approvals=list(pending_approvals.values()),
+                        parameters=parameters, tools=tools_info, budget=broker.budget,
+                        started_at=run_started_at, finished_at=finished,
+                        report_objective=by_role.get("report") if report_done else None,
+                        baseline=baseline,
+                        encryption="chacha20-poly1305" if encrypt_evidence else "none",
+                        lease_check=_leased,
                     )
-                except Exception:
-                    pass
-            store.put("runs", chosen_run_id, _run_record(status, exit_code, finished),
-                      tenant_id=tenant, engagement_id=roe.engagement_id)
+
+            def _sync_audit_reasons(manifest_doc: dict) -> None:
+                for reason in manifest_doc.get("incomplete_reasons") or []:
+                    if isinstance(reason, str) and (
+                        reason.startswith("audit degraded:") or reason.startswith("audit status unavailable:")
+                    ) and reason not in incomplete_reasons:
+                        incomplete_reasons.append(reason)
+
+            manifest = _write_now(status, exit_code)
+            effective_exit = int(manifest.get("exit_code", exit_code))
+            _sync_audit_reasons(manifest)
             event_type = {
                 RunStatus.COMPLETED.value: "run.completed",
                 RunStatus.PAUSED.value: "run.paused",
                 RunStatus.CANCELLED.value: "run.cancelled",
             }.get(status, "run.completed")
-            _event(store, engagement_id=roe.engagement_id, tenant_id=tenant, type_=event_type,
-                   payload={"run_id": chosen_run_id, "status": status, "exit_code": exit_code,
-                            "counts": manifest.get("counts", {}), "incomplete_reasons": list(incomplete_reasons)})
+            finalize_error: str | None = None
+            try:
+                gap_id = _event(
+                    store, engagement_id=roe.engagement_id, tenant_id=tenant, type_=event_type,
+                    payload={"run_id": chosen_run_id, "status": status, "exit_code": effective_exit,
+                             "counts": manifest.get("counts", {}), "incomplete_reasons": list(incomplete_reasons)},
+                )
+            except AuditWriteError as exc:
+                # Both the finalize event and its gap marker failed. Replace the
+                # published outputs with a failed/incomplete set; never leave a
+                # clean manifest or report behind.
+                audit_reason = f"audit status unavailable: {type(exc).__name__}"
+                if audit_reason not in incomplete_reasons:
+                    incomplete_reasons.append(audit_reason)
+                status = RunStatus.FAILED.value
+                finalize_error = "AUDIT_WRITE_FAILED"
+                manifest = _write_now(status, EXIT_INCOMPLETE)
+                effective_exit = int(manifest.get("exit_code", EXIT_INCOMPLETE))
+                _sync_audit_reasons(manifest)
+                gap_id = None
+            if gap_id is not None:
+                # The finalize event could not be appended but a durable gap
+                # marker exists. Rewrite outputs so every artifact carries the
+                # audit-degraded incomplete state and exit code.
+                manifest = _write_now(status, EXIT_INCOMPLETE)
+                effective_exit = int(manifest.get("exit_code", EXIT_INCOMPLETE))
+                _sync_audit_reasons(manifest)
+            if telemetry is not None and hasattr(telemetry, "record_metric"):
+                try:
+                    telemetry.record_metric(
+                        "aegis.run.exit_code", float(effective_exit), attributes={"status": status, "run_id": chosen_run_id}
+                    )
+                except Exception:
+                    pass
+            store.put("runs", chosen_run_id, _run_record(status, effective_exit, finished),
+                      tenant_id=tenant, engagement_id=roe.engagement_id)
+            if finalize_error is not None:
+                try:
+                    _event(store, engagement_id=roe.engagement_id, tenant_id=tenant, type_="run.failed",
+                           payload={"run_id": chosen_run_id, "error": finalize_error, "exit_code": effective_exit})
+                except Exception:
+                    pass
             findings = findings_service.list(roe.engagement_id, tenant)
             run_findings = [f for f in findings if finding_belongs_to_run(f, chosen_run_id)]
             counted_findings, _suppressed, _summary = split_by_baseline(run_findings, baseline)
             confirmed = [f for f in counted_findings if f.status in CONFIRMED_STATUSES]
             return RunResult(
-                run_id=chosen_run_id, engagement_id=roe.engagement_id, status=status, exit_code=exit_code,
+                run_id=chosen_run_id, engagement_id=roe.engagement_id, status=status, exit_code=effective_exit,
                 finding_ids=[f.finding_id for f in run_findings], confirmed_findings=len(confirmed),
-                out_dir=str(out_path), manifest=manifest, error=None,
+                out_dir=str(out_path), manifest=manifest, error=finalize_error,
             )
 
         def _ensure_coverage_terminal() -> None:
@@ -1409,6 +1489,18 @@ def run_scan(
                     reason = f"coverage blocked: {asset}/{direction}"
                     if reason not in incomplete_reasons:
                         incomplete_reasons.append(reason)
+
+        # ---- audit degradation must affect exit code and every output ----
+        try:
+            audit_state = audit_status(store, tenant_id=tenant, engagement_id=roe.engagement_id)
+            if audit_state["audit_degraded"]:
+                audit_reason = f"audit degraded: {len(audit_state['audit_gap_ids'])} event(s) failed"
+                if audit_reason not in incomplete_reasons:
+                    incomplete_reasons.append(audit_reason)
+        except Exception as exc:
+            audit_reason = f"audit status unavailable: {type(exc).__name__}"
+            if audit_reason not in incomplete_reasons:
+                incomplete_reasons.append(audit_reason)
 
         # ---- exit code (precedence: incomplete(6) > findings(2) > clean(0)) -
         # Only findings that belong to this run can fail this run.

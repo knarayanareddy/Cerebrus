@@ -1,27 +1,27 @@
 # Cerebrus — AEGIS release engineering
 
-Date: 2026-12-30. Scope: V2-06 (deployment, browser E2E, release artifacts).
+Date: 2026-12-31. Scope: V2-06 (deployment, browser E2E, release artifacts).
 This file defines how releases are built, signed, verified, rolled back and
 restored.
 
-**Status in the development VM (2026-12-30):** the release builder, SBOM,
-signing/verification, clean-install reproduction check and static workflow/E2E
-checks were run locally with Python 3.12 and Node 24. **Not run here:** Docker
-image builds, Docker Compose smoke, kind/Kubernetes deployment, Playwright
-browser E2E, console `npm run build` (`console/node_modules` absent), GitHub
-Actions workflows, live provider/GitHub/Neo4j checks. Those run only in CI
-(`.github/workflows/ci.yml`, `live-adapters.yml`, `release.yml`) and remain
-unverified until CI runs them.
-
-**V2-06 cap (recorded 2026-12-30):** V2-06 is **not closed** by the local
-work alone. Verified locally: release build/verify/tamper detection (signed
-and public-key paths), deterministic tarball, SBOM structure, clean-install
-blind reproduction, static workflow/E2E/deploy checks. CI-only and unverified
-until a workflow run completes: image builds, Compose smoke, kind smoke,
-Playwright E2E, native-crypto CI job, PostgreSQL fencing CI tests, release
-workflow signing/attestation. Needs a real host: upgrade, rollback, backup and
-restore drills (§5). Residual risks stay open until those runs and drills are
-recorded.
+**Verification status (2026-12-31, base `b0c8565`):** GitHub Actions CI run
+[52787951375](https://github.com/knarayanareddy/Cerebrus/actions/runs/52787951375)
+passed all 11 jobs, including Docker images, Compose smoke, Kind smoke, PostgreSQL
+tests, native-crypto parity, console build/test and Playwright E2E. Security runs
+[52787951753](https://github.com/knarayanareddy/Cerebrus/actions/runs/52787951753)
+(push) and [52955145272](https://github.com/knarayanareddy/Cerebrus/actions/runs/52955145272)
+(schedule) passed. The scheduled live-adapter run
+[52950928832](https://github.com/knarayanareddy/Cerebrus/actions/runs/52950928832)
+was green only because no secrets were configured; its log reports
+`No live adapter secrets configured; skipping live checks.` The release workflow
+has no runs yet and no tagged release exists. Verified locally earlier: release
+build/verify/tamper detection (signed and public-key paths), deterministic
+tarball, SBOM structure and clean-install blind reproduction. **Local VM caps:**
+Docker/kind, Playwright browser E2E, live provider/GitHub/Neo4j checks and real-host
+drills are not verified locally; CI is the recorded verification path for the
+deployment/E2E jobs. Needs a real host: upgrade, rollback, backup and restore
+drills (§5) and the release workflow signing/attestation run. Residual risks stay
+open until those runs and drills are recorded.
 
 ## 1. Versioning
 
@@ -158,7 +158,8 @@ throwaway local passwords and an Ed25519 key, runs
 the bootstrap admin, calls `/api/v1/engagements`, then runs
 `docker compose down -v` and removes the generated files. All published ports
 bind to loopback (`127.0.0.1`). The CI job builds `console/dist` first because
-the control-plane image copies it. Not run in the development VM (no Docker).
+the control-plane image copies it. The CI job passed on `b0c8565` (run 52787951375);
+it was not run in the local development VM (no Docker daemon).
 
 ### Kind smoke (CI job `kind`)
 
@@ -167,8 +168,8 @@ loads them into a throwaway kind cluster, creates the out-of-band
 `aegis-secrets` Secret, applies `deploy/k8s/overlays/kind` (which points the
 Deployments at the local `:ci` images), waits for both rollouts and probes
 `/healthz` through a loopback port-forward. The cluster is deleted unless
-`--keep` is passed. Ingress/TLS stays unverified because kind has no TLS
-ingress controller by default.
+`--keep` is passed. The CI job passed on `b0c8565` (run 52787951375). Ingress/TLS
+stays unverified because kind has no TLS ingress controller by default.
 
 ### Console E2E (CI job `e2e`)
 
@@ -186,7 +187,8 @@ cd console && npm ci && npm run build
 cd ../tests/e2e && npm ci && npx playwright install chromium && npm test
 ```
 
-Not run in the development VM (no browser or `node_modules`); the fake server
+The CI Playwright E2E job passed all 40 tests on `b0c8565` (run 52787951375). The
+local VM is not used as the browser-E2E verification record; the fake server
 protocol itself is smoke-tested by `tests/test_release_artifacts.py`.
 
 ### Live adapter checks (scheduled workflow)
@@ -206,15 +208,18 @@ Repository secret name → workflow environment variable:
 | `AEGIS_LIVE_NEO4J_URI` | `AEGIS_NEO4J_URI` | Neo4j |
 
 All four come from repository secrets; do not use repository variables. The
-Neo4j URI must not contain credentials (userinfo is rejected). Results from
-this VM remain unverified.
+Neo4j URI must not contain credentials (userinfo is rejected). Scheduled run
+`52950928832` on `b0c8565` was green only because no secrets were configured; its
+log reports `No live adapter secrets configured; skipping live checks.` Live
+providers/GitHub/Neo4j remain unverified until a run executes with secrets.
 
 ### Native crypto CI check
 
 The Python CI job installs a pinned test-only `cryptography` wheel and runs
 `tests.test_crypto_native` plus the crypto/evidence tests, so the optional
-native backend is exercised in CI. Locally, without the package, those parity
-tests skip and the pure-Python backend remains the default.
+native backend is exercised in CI (the Python job passed on `b0c8565`, run
+52787951375). Locally, without the package, those parity tests skip and the
+pure-Python backend remains the default.
 
 ## 5. Upgrade, rollback, backup and restore drills
 
@@ -280,21 +285,25 @@ guard. Details and exact evidence are in `docs/DRILLS.md`; scale numbers are in
 `docs/BENCHMARKS.md`. Tests:
 `/opt/homebrew/bin/python3.13 -m unittest tests.test_scale_chaos` (4 tests, OK).
 
-**Cap (unverified here):** the recorded drill is local SQLite/files/git only.
-Live PostgreSQL multi-worker queue/fencing and side-effect ledger, Docker/
-Compose/kind deployment, remote GitHub draft-PR idempotency against a real test
-repository, live providers/browser/tool binaries and GitHub Actions runs were
-**not** executed here and remain unverified. No tagged release exists yet, so
-the per-tag checklist and rollback drill (sections 3 and 5 above) still need to
-be executed and recorded for each tag on a real host or CI before any production
-claim. Record for each tagged release: date, operator, backup size and restore
-time, verification commands and outcomes, and any deviation.
+**Cap (unverified locally):** the recorded drill is local SQLite/files/git only.
+GitHub Actions CI run `52787951375` on `b0c8565` passed Docker images, Compose
+smoke, Kind smoke, PostgreSQL tests and Playwright E2E; Security runs passed. Still
+unverified: live host upgrade/rollback/backup/restore drills, live PostgreSQL
+multi-worker scale drills beyond CI tests, remote GitHub draft-PR idempotency
+against a real test repository, live providers/Neo4j/tool binaries and the release
+workflow (no runs yet). No tagged release exists, so the per-tag checklist and
+rollback drill (sections 3 and 5 above) still need to be executed and recorded for
+each tag on a real host or CI before any production claim. Record for each tagged
+release: date, operator, backup size and restore time, verification commands and
+outcomes, and any deviation.
 
 ## 6. Known limitations and honest labels
 
-- Docker, Compose, kind/Kubernetes, Playwright and live providers are **not
-  verified in this VM**. Workflows and scripts are structural only until CI
-  runs them.
+- GitHub Actions CI verified Docker image builds, Compose smoke, kind smoke,
+  PostgreSQL tests and Playwright E2E on `b0c8565` (run 52787951375). They are
+  **not verified in the local VM**; workflows and scripts are no longer structural
+  only, but live providers/GitHub/Neo4j checks (live-adapter run 52950928832 was
+  skipped without secrets) and the release workflow (no runs yet) remain unverified.
 - The bundled PostgreSQL manifest is for evaluation; use managed PostgreSQL
   with TLS, backups and HA for production.
 - No TLS is configured in Compose or Kubernetes manifests; terminate TLS at the

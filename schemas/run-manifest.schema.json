@@ -28,7 +28,11 @@
     "incomplete_reasons",
     "denied_actions",
     "pending_approvals",
-    "limitations"
+    "limitations",
+    "audit_degraded",
+    "audit_gap_ids",
+    "audit_gaps",
+    "audit_status_error"
   ],
   "additionalProperties": false,
   "properties": {
@@ -379,6 +383,77 @@
         "type": "string"
       },
       "minItems": 1
+    },
+    "audit_degraded": {
+      "type": "boolean",
+      "description": "True when an audit event could not be written or audit status could not be read."
+    },
+    "audit_gap_ids": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "audit_gaps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "gap_id",
+          "tenant_id",
+          "engagement_id",
+          "source",
+          "event_type",
+          "error",
+          "degraded",
+          "created_at"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "gap_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "tenant_id": {
+            "type": "string"
+          },
+          "engagement_id": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "event_type": {
+            "type": "string"
+          },
+          "failed_event_id": {
+            "type": "string"
+          },
+          "payload": {
+            "type": "object"
+          },
+          "actor": {
+            "type": [
+              "string",
+              "object",
+              "array",
+              "null"
+            ]
+          },
+          "error": {
+            "type": "string"
+          },
+          "degraded": {
+            "type": "boolean"
+          },
+          "created_at": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "audit_status_error": {
+      "type": "string"
     },
     "baseline": {
       "type": "object",

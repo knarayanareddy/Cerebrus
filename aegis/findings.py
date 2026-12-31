@@ -818,8 +818,6 @@ class FindingService:
                 raise TransitionError("PROOF_EVIDENCE_INVALID", f"{ref}: unreadable evidence") from exc
             if not isinstance(payload, dict):
                 raise TransitionError("PROOF_EVIDENCE_INVALID", f"{ref}: evidence is not an object")
-            if payload.get("impact_demonstrated") is not True:
-                raise TransitionError("PROOF_EVIDENCE_INVALID", f"{ref}: impact not demonstrated")
             if payload.get("cleanup") != "sandbox_destroyed":
                 raise TransitionError("PROOF_EVIDENCE_INVALID", f"{ref}: cleanup not verified")
             if not expected_rule or payload.get("rule_id") != expected_rule:
@@ -850,6 +848,14 @@ class FindingService:
                     raise TransitionError(
                         "PROOF_EVIDENCE_INVALID", f"{ref}: PROOF_PLUGIN_CLASS_MISMATCH"
                     )
+                # Non-impact oracles (reflection/status checks) may corroborate or
+                # reproduce a finding but must never upgrade it to
+                # IMPACT_DEMONSTRATED.  The verification above and this capability
+                # check are both required; fail closed if either disagrees.
+                if not plugin.impact_capable or plugin.max_proof_level != "IMPACT_DEMONSTRATED":
+                    raise TransitionError(
+                        "PROOF_EVIDENCE_INVALID", f"{ref}: PROOF_IMPACT_UNSUPPORTED"
+                    )
             elif source_tool == "proof.lab_demo":
                 # Lab demo evidence is validated by the existing fields above;
                 # its declared contract and artifact hashes come from the trusted
@@ -858,6 +864,8 @@ class FindingService:
                     raise TransitionError("PROOF_EVIDENCE_INVALID", f"{ref}: artifact hash missing")
                 if not isinstance(artifact.get("redacted_sha256"), str) or not artifact.get("redacted_sha256"):
                     raise TransitionError("PROOF_EVIDENCE_INVALID", f"{ref}: redacted artifact hash missing")
+            if payload.get("impact_demonstrated") is not True:
+                raise TransitionError("PROOF_EVIDENCE_INVALID", f"{ref}: impact not demonstrated")
             artifact_hashes = payload.get("artifact_hashes")
             if isinstance(artifact_hashes, dict) and "evidence_sha256" in artifact_hashes:
                 if artifact_hashes.get("evidence_sha256") != artifact.get("sha256"):
