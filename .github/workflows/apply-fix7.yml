@@ -1,0 +1,28 @@
+name: Apply global Podman runtime flag fix
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - freebuff/186f5358ba4d2835c4843a04
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: freebuff/186f5358ba4d2835c4843a04
+          fetch-depth: 0
+      - name: Apply patch and push
+        env:
+          PATCH_B64: H4sICFgQOGsAA2ZpeC5wYXRjaACdVttu4zYQffdXEOqLDVuK7hcDLrYt+lBgUSyw+xYECiUOvcRKoipQuSDYf+9QkhNFcS5YPYjicOZwzDlnaCY4J7Z9FJrQCwpHoS4UbVgh75z2nhQvTCvRMLgjSepHQewnkHiuW/KwiGnB45DiNCi9NGVRCFGWBY5TeomX8CIJoUghTGJKgwIynmVxEBdBEHLus8gFnyBQHIYr27bPZLLabrfnsvn0idhe6Aa7lGyH0fMJ2hhwUvSiYnknpa5AqbyUdY1x6xUxT9tJLirIW6q/kwNRult/wc+1ghId23xa3zgdKFndwHqzGQNvZfeDiQ5jBv/vUul8ss2cR99aMkBHq7u1iODkthOaFhUQqBSgVVor27iVNUOvy3FiHquVDHO1dujUD4Ntd7W1W21n7ienq9GK+McboWS3H+fm+Q0LiwBa1GDzih6JUISSYyULWpEvQziRrRayIXgypO6VxoOBEjDt62uMvL52ntBwXwfuNOAZXlrPgU2K4tjIDuzy2Mm+VdbV5jHbx6gnrMXvIo92NABltmyq+4W9AW3O2UQ1soHFaklbm3WyNct/fP6MqyMzvMgwAqnhZR+lxgmx7ZVB8xY79ZWohcYVbqHL4UE0el3TuxwnObJHNkxtfu7Pm5dQCjqzRRxFQbgf3ugx0GCq6tXEJKwuQmgqGujyhtawfwJa1MWsIuhz9xnOiSWP8VMhJxWMy/nJKLuhVqq0Nk/8PM8E3HT6Ggv7MX58BO+U/TMuzQ7yZqjGwyTDn/sL87V/MPJbHPmtyeRi5NGKzVufBqXV8M6f9b+z9qkJum5Kwc146Uae77E45gw7mpcF2AXLhAe8TFmaxjE2QfBpGsV+CIy7KVDwCoAwKKOM8TRg2BCjkCUlf94Ez+89dsLza4b0QZruYrI1Q2IIX1ZUKfJ1dPqGAeu+EdpEOmb2F1WwmdFBQcUdjIBO//1fT6uJEZfj4Ay/fD2r0oZsiXe1e6LJOaR/mvVLSoyI5wM+svWI87j/gmAzfs1wP6Pe12/jnRI7rZtWtZllSQts8r0eBDOd/Lv9xDyXlu56sDBVUdMjHKzhMrMNGaHbm3oY2d6yw5CurtsdmXre4UXHM8/86jmUsr3P8eOU/OEb7rUji+vsMI3vcj+n7AY6RTtBq9d0sPCZNEFjADfI/AJcWmRJSGkRsSCJfY4S8VhZRHEGZVE4DvN4mflJHEFchNiVPc/zaREmnu/HLiQpCzjjBUve08Qyj9f0sfQbtZKNWsnmWvmTlj+wyXyFCkpzOxqZqLdVQ7ujQkLgNaT7DhxzieUae9UamlIy0RwPVq+5nVobR7WV0BW2ZrV+i/sG8dK8Xpec6dcnspALYhWiscw4KfHX0H9ZVW+h7ch89aSoMT9zIQ91etTPcHrmL0CON+Q4Nf+bkN+qlWr4NHwffvuG2L+Tf1Ees2IYURh1zo6m7cQN1TCozVr9D6qtgEn1CgAA
+        run: |
+          set -euo pipefail
+          printf '%s' "$PATCH_B64" | base64 -d | gunzip > /tmp/fix.patch
+          git apply /tmp/fix.patch
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add aegis/sandbox.py tests/test_sandbox.py tests/test_sandbox_adversarial.py
+          git commit -m "Pass runtime flag as global Podman option before run"
+          git push origin HEAD:freebuff/186f5358ba4d2835c4843a04
