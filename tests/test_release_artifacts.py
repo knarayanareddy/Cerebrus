@@ -98,7 +98,7 @@ class WorkflowStructureTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workflows = {
             name: _read(WORKFLOWS / name)
-            for name in ("ci.yml", "release.yml", "live-adapters.yml")
+            for name in ("ci.yml", "release.yml", "live-adapters.yml", "security.yml")
         }
 
     def test_required_workflows_exist_and_parse_as_text(self) -> None:
@@ -158,6 +158,42 @@ class WorkflowStructureTests(unittest.TestCase):
         self.assertIn("tests.test_crypto_native", ci)
         postgres_job = ci.split("  postgres:", 1)[1].split("\n  go:", 1)[0]
         self.assertIn("tests.test_job_fence", postgres_job)
+
+    def test_ci_and_security_jobs_publish_success_artifacts(self) -> None:
+        ci = self.workflows["ci.yml"]
+        security = self.workflows["security.yml"]
+        expected_ci = {
+            "postgres-tests": "  postgres:",
+            "docker-images": "  images:",
+            "compose-smoke": "  compose-smoke:",
+            "kind-smoke": "  kind:",
+        }
+        jobs = _workflow_jobs(ci)
+        for artifact, header in expected_ci.items():
+            job = header.strip().rstrip(":")
+            self.assertIn(job, jobs)
+            segment = ci.split(header, 1)[1]
+            next_job = re.search(r"\n  [A-Za-z0-9_-]+:\s*\n", segment)
+            if next_job:
+                segment = segment[: next_job.start()]
+            self.assertIn(f"name: {artifact}", segment)
+            self.assertIn("if-no-files-found: error", segment)
+        expected_security = {
+            "security-secret-scan": "  secret-scan:",
+            "security-dependency-scan": "  dependency-scan:",
+            "security-image-scan": "  image-scan:",
+            "security-fuzz-long": "  fuzz-long:",
+        }
+        jobs = _workflow_jobs(security)
+        for artifact, header in expected_security.items():
+            job = header.strip().rstrip(":")
+            self.assertIn(job, jobs)
+            segment = security.split(header, 1)[1]
+            next_job = re.search(r"\n  [A-Za-z0-9_-]+:\s*\n", segment)
+            if next_job:
+                segment = segment[: next_job.start()]
+            self.assertIn(f"name: {artifact}", segment)
+            self.assertIn("if-no-files-found: error", segment)
 
     def test_release_workflow_is_draft_only_and_signed(self) -> None:
         release = self.workflows["release.yml"]
