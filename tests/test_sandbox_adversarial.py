@@ -656,6 +656,70 @@ class RootlessContainerSandboxTests(unittest.TestCase):
                 )
                 self.assertTrue(memory.exit_code != 0 or "MemoryError" in memory.stderr, memory)
                 self.assertEqual(memory.cleanup, "destroyed")
+                # Fork/process-count exhaustion is bounded (real cgroup pids limit
+                # for rootless Podman; guest RLIMIT_NPROC/process cap for gVisor).
+                fork_code = (
+                    "import json, os, time\n"
+                    "ok = fail = 0\n"
+                    "for _ in range(32):\n"
+                    "    try:\n"
+                    "        pid = os.fork()\n"
+                    "        if pid == 0:\n"
+                    "            time.sleep(2)\n"
+                    "            os._exit(0)\n"
+                    "        ok += 1\n"
+                    "    except OSError:\n"
+                    "        fail += 1\n"
+                    "print(json.dumps({'ok': ok, 'fail': fail}))\n"
+                    "for _ in range(ok):\n"
+                    "    try: os.wait()\n"
+                    "    except OSError: pass\n"
+                )
+                forked = run_sandboxed(
+                    ["python3", "-I", "-S", "-B", "-c", fork_code],
+                    cwd=tmp, timeout_seconds=15, network="none", seccomp=True,
+                    max_memory_mb=1024, max_pids=32,
+                )
+                self.assertEqual(forked.exit_code, 0, forked.stderr)
+                fork_obs = json.loads(forked.stdout.strip())
+                self.assertGreaterEqual(fork_obs["ok"], 1, fork_obs)
+                self.assertLessEqual(fork_obs["ok"], 31, fork_obs)
+                self.assertGreater(fork_obs["fail"], 0, fork_obs)
+                self.assertEqual(forked.cleanup, "destroyed")
+                # gVisor: multiple children are capped and share the memory budget.
+                if backend == "rootless-gvisor":
+                    multi_code = (
+                        "import json, os, time\n"
+                        "held = bytearray(80 * 1024 * 1024)\n"
+                        "held[::4096] = b'x' * (80 * 1024 // 4)\n"
+                        "ok = fail = 0\n"
+                        "for _ in range(4):\n"
+                        "    try:\n"
+                        "        pid = os.fork()\n"
+                        "        if pid == 0:\n"
+                        "            held[::4096] = b'y' * (80 * 1024 // 4)\n"
+                        "            time.sleep(1)\n"
+                        "            os._exit(0)\n"
+                        "        ok += 1\n"
+                        "    except OSError:\n"
+                        "        fail += 1\n"
+                        "print(json.dumps({'ok': ok, 'fail': fail}))\n"
+                        "for _ in range(ok):\n"
+                        "    try: os.wait()\n"
+                        "    except OSError: pass\n"
+                    )
+                    multi = run_sandboxed(
+                        ["python3", "-I", "-S", "-B", "-c", multi_code],
+                        cwd=tmp, timeout_seconds=10, network="none", seccomp=True,
+                        max_memory_mb=512, max_pids=8,
+                    )
+                    self.assertEqual(multi.exit_code, 0, multi.stderr)
+                    multi_obs = json.loads(multi.stdout.strip())
+                    self.assertGreaterEqual(multi_obs["ok"], 1, multi_obs)
+                    self.assertLessEqual(multi_obs["ok"], 3, multi_obs)
+                    self.assertGreater(multi_obs["fail"], 0, multi_obs)
+                    self.assertLessEqual(4 * 80, 512)
+                    self.assertEqual(multi.cleanup, "destroyed")
                 # Crash, timeout and disk-fill paths must clean up.
                 crashed = run_sandboxed(
                     ["python3", "-I", "-S", "-B", "-c", "import os; os._exit(139)"],

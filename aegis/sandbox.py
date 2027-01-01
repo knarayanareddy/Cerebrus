@@ -21,16 +21,17 @@ Optional hardening (opt-in, fail closed when requested but unavailable):
   creating flag (NEWNS/NEWCGROUP/NEWUTS/NEWIPC/NEWUSER/NEWPID/NEWNET) is
   denied.  If the host or architecture cannot apply the filter the run fails
   with ``SECCOMP_UNAVAILABLE``; ``allow_insecure`` never bypasses a requested
-  filter.  The profile was not adversarially profiled here; only profile
-  installation and normal command execution inside the unshare sandbox were
-  exercised in this VM.
+  filter.  Local Linux real-unshare adversarial tests exercise blocked
+  syscalls, secret/escape reads, DNS/network denial, fork/memory/disk
+  exhaustion, crash/timeout cleanup and the preflight; rootless container
+  seccomp behavior is exercised by the CI real Podman/gVisor tests.
 - ``run_rootless_sandboxed`` / ``build_rootless_command`` run in rootless
   podman, optionally under the gVisor ``runsc`` runtime.  Missing podman or
   runsc, or a loopback-network request, fails closed.  Production selects the
   backend with ``AEGIS_SANDBOX_BACKEND`` and ``AEGIS_SANDBOX_IMAGE``; startup
   preflight probes the selected backend.  Local Linux real-unshare adversarial
-  tests run here; rootless Podman/gVisor container execution is gated in CI
-  (not run in this VM because podman/runsc are absent).
+  tests run here; rootless Podman/gVisor container execution was run in CI and
+  is not run in this VM because podman/runsc are absent.
 """
 from __future__ import annotations
 
@@ -1341,7 +1342,8 @@ def run_docker_sandboxed(
 
 
 # ---------------------------------------------------------------------------
-# Optional rootless container / gVisor backend (not verified in this VM)
+# Optional rootless container / gVisor backend (real checks run in CI; no
+# podman/runsc in this local VM)
 # ---------------------------------------------------------------------------
 
 
@@ -1441,6 +1443,17 @@ def build_rootless_command(
     return cmd
 
 
+# gVisor with --ignore-cgroups cannot use host cgroup limits.  Bound the
+# guest by capping the number of guest processes and splitting max_memory_mb
+# across them: each process gets RLIMIT_AS = max_memory_mb // effective_pids,
+# so the sum of guest address-space limits is <= max_memory_mb.  Each process
+# keeps max_cpu_seconds CPU seconds, so aggregate guest CPU is <= effective_pids
+# * max_cpu_seconds and the external wall-clock timeout still kills the run.
+# The gVisor Sentry host overhead is outside these guest rlimits.
+GVISOR_MAX_GUEST_PROCESSES = 4
+GVISOR_MIN_GUEST_MEMORY_MB = 48
+
+
 def _gvisor_rlimit_argv(
     argv: list[str],
     *,
@@ -1448,20 +1461,28 @@ def _gvisor_rlimit_argv(
     max_cpu_seconds: int,
     max_pids: int,
 ) -> list[str]:
-    """Wrap a gVisor command to apply guest rlimits before exec.
+    """Wrap a gVisor command to apply bounded guest rlimits before exec.
 
     Podman does not accept ``--ulimit as=...`` and gVisor with
-    ``--ignore-cgroups`` drops the cgroup memory limit.  Set RLIMIT_AS (plus
-    CPU, process count and file size) inside the sandbox, then exec the
-    original command unchanged.
+    ``--ignore-cgroups`` drops the cgroup memory.  Set RLIMIT_AS (plus CPU,
+    bounded process count and file size) inside the sandbox, then exec the
+    original command unchanged.  The per-process RLIMIT_AS is ``max_memory_mb``
+    divided by the effective guest process count, so total guest address-space
+    limits do not exceed ``max_memory_mb``.
     """
-    memory_bytes = int(max_memory_mb) * 1024 * 1024
+    requested_memory = max(1, int(max_memory_mb))
+    memory_slots = max(1, requested_memory // GVISOR_MIN_GUEST_MEMORY_MB)
+    effective_pids = max(
+        1,
+        min(max(1, int(max_pids)), GVISOR_MAX_GUEST_PROCESSES, memory_slots),
+    )
+    memory_bytes = max(1, requested_memory // effective_pids) * 1024 * 1024
     file_bytes = 16 * 1024 * 1024
     code = (
         "import os, resource, sys\n"
         f"resource.setrlimit(resource.RLIMIT_AS, ({memory_bytes}, {memory_bytes}))\n"
         f"resource.setrlimit(resource.RLIMIT_CPU, ({int(max_cpu_seconds)}, {int(max_cpu_seconds)}))\n"
-        f"resource.setrlimit(resource.RLIMIT_NPROC, ({int(max_pids)}, {int(max_pids)}))\n"
+        f"resource.setrlimit(resource.RLIMIT_NPROC, ({effective_pids}, {effective_pids}))\n"
         f"resource.setrlimit(resource.RLIMIT_FSIZE, ({file_bytes}, {file_bytes}))\n"
         "os.execvp(sys.argv[1], sys.argv[1:])\n"
     )
@@ -1509,14 +1530,17 @@ def run_rootless_sandboxed(
             "rootless container backend requires podman; refusing to substitute rootful docker",
         )
     container_name = "aegis-sb-" + os.urandom(6).hex()
-    profile_dir = Path(tempfile.mkdtemp(prefix="aegis-seccomp-"))
-    profile_path = profile_dir / "seccomp.json"
-    profile_path.write_text(json.dumps(_container_seccomp_profile()), encoding="utf-8")
-    os.chmod(profile_path, 0o600)
-    work_copy, host_workdir = _prepare_container_work_copy(cwd)
+    work_copy: Path | None = None
+    profile_dir: Path | None = None
     result: SandboxResult | None = None
     cleanup_state = "cleanup_failed"
+    attempted_run = False
     try:
+        work_copy, host_workdir = _prepare_container_work_copy(cwd)
+        profile_dir = Path(tempfile.mkdtemp(prefix="aegis-seccomp-"))
+        profile_path = profile_dir / "seccomp.json"
+        profile_path.write_text(json.dumps(_container_seccomp_profile()), encoding="utf-8")
+        os.chmod(profile_path, 0o600)
         command_argv = list(argv)
         if gvisor:
             command_argv = _gvisor_rlimit_argv(
@@ -1542,6 +1566,7 @@ def run_rootless_sandboxed(
             gvisor_runtime=runsc_path,
         )
         started = time.monotonic()
+        attempted_run = True
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
@@ -1563,9 +1588,12 @@ def run_rootless_sandboxed(
             seccomp=SECCOMP_PROFILE,
         )
     finally:
-        cleanup_state = _cleanup_rootless_container(podman, container_name)
-        shutil.rmtree(work_copy, ignore_errors=True)
-        shutil.rmtree(profile_dir, ignore_errors=True)
+        if attempted_run:
+            cleanup_state = _cleanup_rootless_container(podman, container_name)
+        if work_copy is not None:
+            shutil.rmtree(work_copy, ignore_errors=True)
+        if profile_dir is not None:
+            shutil.rmtree(profile_dir, ignore_errors=True)
     if result is not None:
         result.cleanup = cleanup_state
     return result

@@ -334,6 +334,58 @@ class SandboxTest(unittest.TestCase):
         self.assertIn("RLIMIT_NPROC", src)
         self.assertIn('cfg.get("max_pids"', src)
 
+    def test_container_seccomp_profile_blocks_escape_and_namespace_clone(self) -> None:
+        profile = sandbox._container_seccomp_profile()
+        self.assertEqual(profile["defaultAction"], "SCMP_ACT_ALLOW")
+        by_names: dict[str, list[dict]] = {}
+        for rule in profile["syscalls"]:
+            for name in rule["names"]:
+                by_names.setdefault(name, []).append(rule)
+        for name in sandbox._CONTAINER_BLOCKED_SYSCALLS:
+            self.assertIn(name, by_names)
+            self.assertEqual(by_names[name][0]["action"], "SCMP_ACT_ERRNO")
+            self.assertEqual(by_names[name][0]["errnoRet"], 1)
+        self.assertEqual(by_names["clone3"][0]["errnoRet"], 38)
+        clone_rules = by_names["clone"]
+        self.assertEqual(len(clone_rules), len(sandbox._CLONE_NAMESPACE_FLAGS))
+        masked = {r["args"][0]["value"] for r in clone_rules}
+        self.assertEqual(masked, set(sandbox._CLONE_NAMESPACE_FLAGS))
+        for rule in clone_rules:
+            self.assertEqual(rule["args"][0]["op"], "SCMP_CMP_MASKED_EQ")
+            self.assertEqual(rule["action"], "SCMP_ACT_ERRNO")
+
+    def test_gvisor_rlimit_bounds_aggregate_guest_memory_and_pids(self) -> None:
+        wrapped = sandbox._gvisor_rlimit_argv(
+            ["true"], max_memory_mb=256, max_cpu_seconds=30, max_pids=64
+        )
+        code = wrapped[wrapped.index("-c") + 1]
+        self.assertIn(f"RLIMIT_AS, ({64 * 1024 * 1024}, {64 * 1024 * 1024})", code)
+        self.assertIn("RLIMIT_NPROC, (4, 4)", code)
+        self.assertLessEqual(4 * 64, 256)
+        small = sandbox._gvisor_rlimit_argv(
+            ["true"], max_memory_mb=64, max_cpu_seconds=30, max_pids=64
+        )
+        small_code = small[small.index("-c") + 1]
+        self.assertIn(f"RLIMIT_AS, ({64 * 1024 * 1024}, {64 * 1024 * 1024})", small_code)
+        self.assertIn("RLIMIT_NPROC, (1, 1)", small_code)
+
+    def test_rootless_profile_and_work_copy_cleanup_on_copy_failure(self) -> None:
+        tmp_root = Path(tempfile.gettempdir())
+        before_profiles = {p.name for p in tmp_root.glob("aegis-seccomp-*")}
+        before_work = {p.name for p in tmp_root.glob("aegis-container-work-*")}
+        with mock.patch("aegis.sandbox.shutil.which", return_value="/usr/bin/podman"), mock.patch(
+            "aegis.sandbox._prepare_container_work_copy",
+            side_effect=SandboxError("WORK_COPY_FAILED", "forced copy failure"),
+        ):
+            with self.assertRaises(SandboxError):
+                sandbox.run_rootless_sandboxed(
+                    ["true"], image="aegis-worker:test", cwd=self.tmp
+                )
+        after_profiles = {p.name for p in tmp_root.glob("aegis-seccomp-*")}
+        after_work = {p.name for p in tmp_root.glob("aegis-container-work-*")}
+        self.assertEqual(after_profiles - before_profiles, set())
+        self.assertEqual(after_work - before_work, set())
+
     @unittest.skipUnless(UNSHARE_OK and sandbox.seccomp_available(), "seccomp sandbox unavailable")
     def test_seccomp_profile_applies_inside_sandbox(self) -> None:
         result = run_sandboxed(
