@@ -11,7 +11,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 RUN apk upgrade --no-cache \
     && apk add --no-cache ca-certificates git \
-    && pip install --no-cache-dir "psycopg[binary]==3.3.11" "cryptography==44.0.0" \
+    && pip install --no-cache-dir "psycopg[binary]==3.3.11" "cryptography==51.0.1" \
     && addgroup -S -g 10001 aegis \
     && adduser -S -D -H -u 10001 -G aegis -h /nonexistent -s /sbin/nologin aegis
 
