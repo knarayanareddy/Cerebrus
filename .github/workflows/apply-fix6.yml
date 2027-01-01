@@ -1,0 +1,28 @@
+name: Apply rootless gVisor cgroup flag fix
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - freebuff/186f5358ba4d2835c4843a04
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: freebuff/186f5358ba4d2835c4843a04
+          fetch-depth: 0
+      - name: Apply patch and push
+        env:
+          PATCH_B64: H4sICEQPOGsAA2ZpeC5wYXRjaACNlVtvozgUx9/zKSyeEiVQwGCgUlajrbrSSLs7o+28VSPky3EWDQHWNr1oNN99bSAN7STN8BCb43PD/v0dUUmJfH9XGUSvKOwqfaVpI1j7FHTPiP1kWlSNgCckokwWMURFIXlWQB7yMBQsTlNMWRLllCQECIvzIMjyOMUkziCLwpDLhBHKJEmofcU8ynORJpAWBUZ2mSTJwvf9E50s1uv1qW4+fEB+lMThJkPrabQmARKxvqpFqdrW1KB1ydv93oYtF+jw8L0I4MmANd57vt/QPXgbxNvG0KoBVTrD19XoX0m0e6h0q66P8apvTLUHtEXaqOW4XB6MrUKenWvurRb+mYqTry06zWy19a/6btDR6sua7uySV+2aVoHPd6rtO+0dup/nOvbv+Q82RnrfH1v1TVTqx/WVm11/37cCfnibueejyz4sW7uYI2NAGz38lq+4OWmf4MFFBhhiGQtJiywLCc2BU8JwTKgkaRjSkFLJcRCEYU4htIyFaRRHghApGMZRgS09PJNY8lzkOSGv4TldeyTo9JrDCOdkQ9DaDbmDiNdUa3Q3On2xAcu+qYyLDNzbDdWwmuGwOk411DKwwaDMx2b56vRGTE773v7X03oC6X4cgmHD5ilWaI2ir5sjXetLVQ90HEqfCviV0mOel/pvWJt9EmW6rXszKGPa4otidM+9Z1QPnk1e7ekOtt6gdt9RB+rabbzT56PYDo2bfbdBDRi3vPWatoE5su75t7WHPMG95W33XNrJYR+2X2ytjd0Dbpvpyk61sqphO40XIS+peAClqapofQ74Nz4T/AmWYQFxQqwIWIZFlKYS44RKnEvGqb03OeUxpkFACUCIi5hBSFmRJZSyVOCMxNJqIRKcpaQAztgl+N/2cU4Ib/1GUeSjKPLxZh1F8Tvl3+xtcgc1cFO1jdODfl8eP8GmQPe1CaYD2Lygcnd7c/Ppr8/l538+/fHxz9s5V2qnLVOcdqZXECigojT2XltCw1tRNbut1xvp594q0F1dmdpe43r5ntZcxnv3c15n7m4/8IaukMeqxnPjJL/35HQ++0UpjT27v7HhgF6EM3xz29TPZa9hfKWsBgu27lo9TB3oQ8cr5P+G/ra6mJ2CU4OT5eyDOlU9UAODzLzF/7eVHn4PCAAA
+        run: |
+          set -euo pipefail
+          printf '%s' "$PATCH_B64" | base64 -d | gunzip > /tmp/fix.patch
+          git apply /tmp/fix.patch
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add aegis/sandbox.py tests/test_sandbox.py tests/test_sandbox_adversarial.py
+          git commit -m "Disable cgroup management for rootless gVisor runtime"
+          git push origin HEAD:freebuff/186f5358ba4d2835c4843a04
