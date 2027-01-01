@@ -383,6 +383,8 @@ def _preexec_limits(
     max_cpu_seconds: int,
     max_pids: int,
     max_output_bytes: int,
+    *,
+    include_nproc: bool = True,
 ):
     def _apply() -> None:
         limits = [
@@ -390,8 +392,13 @@ def _preexec_limits(
             (resource.RLIMIT_AS, (int(max_memory_mb) * 1024 * 1024, int(max_memory_mb) * 1024 * 1024)),
             (resource.RLIMIT_FSIZE, (64 * 1024 * 1024, 64 * 1024 * 1024)),
             (resource.RLIMIT_NOFILE, (128, 128)),
-            (resource.RLIMIT_NPROC, (int(max_pids), int(max_pids))),
         ]
+        if include_nproc:
+            # RLIMIT_NPROC counts every process of the host user.  The unshare
+            # launcher must not inherit a low limit or it cannot fork the
+            # namespace child on a busy host; the helper applies it inside the
+            # user namespace instead.
+            limits.append((resource.RLIMIT_NPROC, (int(max_pids), int(max_pids))))
         for which, wanted in limits:
             try:
                 soft, hard = resource.getrlimit(which)
@@ -514,6 +521,7 @@ import ctypes
 import json
 import os
 import platform
+import resource
 import shutil
 import socket
 import sys
@@ -730,6 +738,14 @@ def main():
             finally:
                 sock.close()
         os.chdir("/work")
+        max_pids = int(cfg.get("max_pids") or 0)
+        if max_pids > 0:
+            try:
+                _soft, hard = resource.getrlimit(resource.RLIMIT_NPROC)
+                value = max_pids if hard == resource.RLIM_INFINITY else min(max_pids, hard)
+                resource.setrlimit(resource.RLIMIT_NPROC, (value, value))
+            except (OSError, ValueError) as exc:
+                fail("rlimit nproc: " + str(exc)[:100])
         if cfg.get("seccomp"):
             try:
                 install_seccomp()
@@ -778,6 +794,7 @@ def _run_unshare_sandbox(
             "network": network,
             "argv": argv,
             "env": env,
+            "max_pids": int(max_pids),
             "seccomp": SECCOMP_PROFILE if seccomp else "",
         }
         config_path.write_text(json.dumps(config), encoding="utf-8")
@@ -810,7 +827,9 @@ def _run_unshare_sandbox(
             cwd=str(work),
             env={"PATH": "/usr/bin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8"},
             start_new_session=True,
-            preexec_fn=_preexec_limits(max_memory_mb, max_cpu_seconds, max_pids, max_output_bytes),
+            preexec_fn=_preexec_limits(
+                max_memory_mb, max_cpu_seconds, max_pids, max_output_bytes, include_nproc=False
+            ),
         )
         if stdin is not None and proc.stdin is not None:
             data = bytes(stdin)[:65536]

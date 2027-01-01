@@ -331,6 +331,8 @@ class SandboxTest(unittest.TestCase):
         self.assertTrue(sandbox.SECCOMP_NAMESPACE_CLONE_FLAGS & 0x00020000)
         self.assertTrue(sandbox.SECCOMP_NAMESPACE_CLONE_FLAGS & 0x10000000)
         self.assertTrue(sandbox.SECCOMP_NAMESPACE_CLONE_FLAGS & 0x40000000)
+        self.assertIn("RLIMIT_NPROC", src)
+        self.assertIn('cfg.get("max_pids"', src)
 
     @unittest.skipUnless(UNSHARE_OK and sandbox.seccomp_available(), "seccomp sandbox unavailable")
     def test_seccomp_profile_applies_inside_sandbox(self) -> None:
