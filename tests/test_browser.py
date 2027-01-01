@@ -213,6 +213,188 @@ class BrowserSessionV2Tests(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertEqual(driver.main(["browser_driver.py", "bogus", "http://127.0.0.1:8080/"]), 2)
 
+    def test_auth_handoff_stores_only_digests_and_token_is_single_use(self):
+        runner = _FakeRunner(json.dumps({"text": "hello"}))
+        manager = self._manager(runner)
+        first = manager.browser(
+            engagement_id="eng_b", tenant_id="tenant-a", asset="repo:x", source_root=self.root,
+            url="http://127.0.0.1:8080/start", action="text", actor="agent:t",
+        )
+        sid = first["session_id"]
+        handoff = manager.handoff_auth(
+            sid, tenant_id="tenant-a", engagement_id="eng_b",
+            cookies={"sid": "super-secret-cookie-value"},
+            headers={"Authorization": "Bearer super-secret-token"},
+            actor="agent:t",
+        )
+        token = handoff["handoff_token"]
+        self.assertTrue(token)
+        self.assertFalse(handoff["raw_values_stored"])
+        self.assertEqual(handoff["cookie_names"], ["sid"])
+        self.assertEqual(handoff["header_names"], ["Authorization"])
+        raw_doc = self.store.get("sessions", sid)
+        serialized = json.dumps(raw_doc)
+        self.assertNotIn("super-secret-cookie-value", serialized)
+        self.assertNotIn("super-secret-token", serialized)
+        self.assertNotIn(token, serialized)
+        with self.assertRaises(ToolError) as ctx_bad:
+            manager.browser(
+                session_id=sid, engagement_id="eng_b", tenant_id="tenant-a", asset="repo:x",
+                source_root=self.root, url="http://127.0.0.1:8080/start", action="text",
+                handoff_token="wrong-token",
+            )
+        self.assertEqual(ctx_bad.exception.code, "BROWSER_HANDOFF_INVALID")
+        second = manager.browser(
+            session_id=sid, engagement_id="eng_b", tenant_id="tenant-a", asset="repo:x",
+            source_root=self.root, url="http://127.0.0.1:8080/start", action="text",
+            handoff_token=token,
+        )
+        self.assertEqual(second["cursor"], 2)
+        with self.assertRaises(ToolError) as ctx_reuse:
+            manager.browser(
+                session_id=sid, engagement_id="eng_b", tenant_id="tenant-a", asset="repo:x",
+                source_root=self.root, url="http://127.0.0.1:8080/start", action="text",
+                handoff_token=token,
+            )
+        self.assertEqual(ctx_reuse.exception.code, "BROWSER_HANDOFF_INVALID")
+        history = manager.history(sid, tenant_id="tenant-a", engagement_id="eng_b")
+        self.assertTrue(history["auth_handoff"]["used"])
+        self.assertNotIn(token, json.dumps(history))
+
+    def test_auth_handoff_is_context_scoped_and_expires(self):
+        runner = _FakeRunner(json.dumps({"text": "hello"}))
+        manager = self._manager(runner)
+        first = manager.browser(
+            engagement_id="eng_b", tenant_id="tenant-a", asset="repo:x", source_root=self.root,
+            url="http://127.0.0.1:8080/start", action="text",
+        )
+        sid = first["session_id"]
+        with self.assertRaises(ToolError) as ctx:
+            manager.handoff_auth(sid, tenant_id="tenant-b", engagement_id="eng_b")
+        self.assertEqual(ctx.exception.code, "SESSION_INVALID")
+        handoff = manager.handoff_auth(sid, tenant_id="tenant-a", engagement_id="eng_b", ttl_seconds=1)
+        doc = self.store.get("sessions", sid)
+        doc["auth_handoff"]["expires_at"] = "2000-01-01T00:00:00+00:00"
+        manager._put_doc(doc)
+        with self.assertRaises(ToolError) as ctx_exp:
+            manager.browser(
+                session_id=sid, engagement_id="eng_b", tenant_id="tenant-a", asset="repo:x",
+                source_root=self.root, url="http://127.0.0.1:8080/start", action="text",
+                handoff_token=handoff["handoff_token"],
+            )
+        self.assertEqual(ctx_exp.exception.code, "BROWSER_HANDOFF_INVALID")
+
+    def test_operator_takeover_and_handback_are_recorded_scoped(self):
+        runner = _FakeRunner(json.dumps({"text": "hello"}))
+        manager = self._manager(runner)
+        first = manager.browser(
+            engagement_id="eng_b", tenant_id="tenant-a", asset="repo:x", source_root=self.root,
+            url="http://127.0.0.1:8080/start", action="text",
+        )
+        sid = first["session_id"]
+        take = manager.takeover(sid, operator="analyst-1", tenant_id="tenant-a", engagement_id="eng_b")
+        self.assertEqual(take["control_state"], "OPERATOR")
+        back = manager.handback(sid, operator="analyst-1", tenant_id="tenant-a", engagement_id="eng_b")
+        self.assertEqual(back["control_state"], "AGENT")
+        events = self.store.list("browser_events", tenant_id="tenant-a", engagement_id="eng_b")
+        actions = [e["action"] for e in events]
+        self.assertIn("takeover", actions)
+        self.assertIn("handback", actions)
+        with self.assertRaises(ToolError) as ctx_scope:
+            manager.takeover(sid, operator="analyst-1", tenant_id="tenant-b", engagement_id="eng_b")
+        self.assertEqual(ctx_scope.exception.code, "SESSION_INVALID")
+        with self.assertRaises(ToolError) as ctx_op:
+            manager.takeover(sid, operator="", tenant_id="tenant-a", engagement_id="eng_b")
+        self.assertEqual(ctx_op.exception.code, "MALFORMED_ACTION")
+
+    def test_operator_takeover_blocks_agent_browser_actions_until_handback(self):
+        runner = _FakeRunner(json.dumps({"text": "hello"}))
+        manager = self._manager(runner)
+        first = manager.browser(
+            engagement_id="eng_b", tenant_id="tenant-a", asset="repo:x", source_root=self.root,
+            url="http://127.0.0.1:8080/start", action="text",
+        )
+        sid = first["session_id"]
+        manager.takeover(sid, operator="analyst-1", tenant_id="tenant-a", engagement_id="eng_b")
+        with self.assertRaises(ToolError) as ctx:
+            manager.browser(
+                session_id=sid, engagement_id="eng_b", tenant_id="tenant-a", asset="repo:x",
+                source_root=self.root, url="http://127.0.0.1:8080/start", action="text",
+            )
+        self.assertEqual(ctx.exception.code, "BROWSER_OPERATOR_CONTROL")
+        manager.handback(sid, operator="analyst-1", tenant_id="tenant-a", engagement_id="eng_b")
+        second = manager.browser(
+            session_id=sid, engagement_id="eng_b", tenant_id="tenant-a", asset="repo:x",
+            source_root=self.root, url="http://127.0.0.1:8080/start", action="text",
+        )
+        self.assertEqual(second["cursor"], 2)
+
+    def test_operator_control_audit_write_failure_is_not_swallowed(self):
+        class FaultyEventStore:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def get(self, collection, doc_id):
+                return self.inner.get(collection, doc_id)
+
+            def list(self, collection, **kwargs):
+                return self.inner.list(collection, **kwargs)
+
+            def put(self, collection, doc_id, doc, **kwargs):
+                if collection == "browser_events":
+                    raise RuntimeError("disk full")
+                return self.inner.put(collection, doc_id, doc, **kwargs)
+
+        runner = _FakeRunner(json.dumps({"text": "hello"}))
+        manager = self._manager(runner)
+        first = manager.browser(
+            engagement_id="eng_b", tenant_id="tenant-a", asset="repo:x", source_root=self.root,
+            url="http://127.0.0.1:8080/start", action="text",
+        )
+        sid = first["session_id"]
+        faulty = SessionManager(FaultyEventStore(self.store), self.evidence, sandbox_runner=runner)
+        with self.assertRaises(ToolError) as ctx:
+            faulty.takeover(sid, operator="analyst-1", tenant_id="tenant-a", engagement_id="eng_b")
+        self.assertEqual(ctx.exception.code, "AUDIT_WRITE_FAILED")
+        doc = self.store.get("sessions", sid)
+        self.assertNotIn("operator_control", doc)
+
+    def test_browser_action_audit_write_failure_is_not_swallowed(self):
+        class FaultyEventStore:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def get(self, collection, doc_id):
+                return self.inner.get(collection, doc_id)
+
+            def list(self, collection, **kwargs):
+                return self.inner.list(collection, **kwargs)
+
+            def put(self, collection, doc_id, doc, **kwargs):
+                if collection == "browser_events":
+                    raise RuntimeError("disk full")
+                return self.inner.put(collection, doc_id, doc, **kwargs)
+
+        runner = _FakeRunner(json.dumps({"text": "hello"}))
+        manager = self._manager(runner)
+        first = manager.browser(
+            engagement_id="eng_b", tenant_id="tenant-a", asset="repo:x", source_root=self.root,
+            url="http://127.0.0.1:8080/start", action="text",
+        )
+        sid = first["session_id"]
+        faulty = SessionManager(
+            FaultyEventStore(self.store), self.evidence, sandbox_runner=runner,
+            browser_driver="/usr/bin/fake-browser",
+        )
+        with self.assertRaises(ToolError) as ctx:
+            faulty.browser(
+                session_id=sid, engagement_id="eng_b", tenant_id="tenant-a", asset="repo:x",
+                source_root=self.root, url="http://127.0.0.1:8080/start", action="text",
+            )
+        self.assertEqual(ctx.exception.code, "AUDIT_WRITE_FAILED")
+        events = self.store.list("browser_events", engagement_id="eng_b")
+        self.assertEqual(len(events), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

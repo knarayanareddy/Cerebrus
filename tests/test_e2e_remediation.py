@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from aegis.evidence import EvidenceStore
+from aegis.evidence import EvidenceStore, save_artifact
 from aegis.findings import FindingService
 from aegis.forge import LocalGitForge
 from aegis.models import FindingStatus, ProofLevel
@@ -42,6 +42,23 @@ class RemediationLoopE2E(unittest.TestCase):
         self.findings = FindingService(self.store, self.evidence)
         self.finding = next(
             f for f in self.findings.list("eng_e2e_rem") if f.location.get("rule_id") == "AEGIS-XSS-001"
+        )
+        # Default scans keep static code findings at TRIAGE/CORROBORATED; this
+        # fixture supplies a fresh independent verification action/evidence so
+        # the remediation/retest closed loop can be tested separately.
+        verification_ev = self.evidence.put(
+            json.dumps({"findings": []}).encode("utf-8"),
+            kind="tool_output", media_type="application/json",
+            engagement_id="eng_e2e_rem", actor="agent:verifier",
+            source={"action_id": "act_independent_e2e_fixture", "tool": "http.observe"},
+        )
+        save_artifact(self.store, verification_ev)
+        self.finding = self.findings.transition(
+            self.finding.finding_id, FindingStatus.VALIDATED.value,
+            actor="agent:verifier", run_id=self.result.run_id,
+            proof_level=ProofLevel.REPRODUCED.value,
+            verification_evidence_refs=[verification_ev.evidence_id],
+            verification_action_id="act_independent_e2e_fixture",
         )
 
     def tearDown(self) -> None:

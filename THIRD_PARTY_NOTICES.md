@@ -48,9 +48,9 @@ skills, baseline, telemetry) uses only the Python 3.12 standard library.
 | Image | Licence / source | Notes |
 |---|---|---|
 | `pgvector/pgvector:pg16` | PostgreSQL Licence; pgvector is PostgreSQL Licence | Example database image; pin by digest for production |
-| `golang:1.23-bookworm` (build stage), `debian:bookworm-slim` (runtime) | Go BSD-3-Clause; Debian image DFSG (various free licences) | See `deploy/docker/controlplane.Dockerfile`; not built in this VM |
-| `python:3.12-slim` | PSF Licence | Worker build base |
-| `node:22-alpine` (build stage), `nginxinc/nginx-unprivileged` (optional runtime) | MIT; BSD-2-Clause | See `deploy/docker/console.Dockerfile`; not built in this VM |
+| `golang:1.27.5-trixie` (build stage), `gcr.io/distroless/static-debian12:nonroot` (runtime) | Go BSD-3-Clause; Apache-2.0 and Debian DFSG (distroless runtime) | See `deploy/docker/controlplane.Dockerfile`; built in GitHub Actions CI |
+| `python:3.12-alpine` | PSF Licence; Alpine image licences (various free licences) | Worker base; built in GitHub Actions CI |
+| `node:22-alpine` (build stage), `nginxinc/nginx-unprivileged:1.31.7-alpine3.24` (optional runtime) | MIT; BSD-2-Clause | See `deploy/docker/console.Dockerfile`; built in GitHub Actions CI |
 | OpenTelemetry Collector, Prometheus, Grafana | Apache-2.0 / Apache-2.0 / AGPL-3.0 | Only configuration files are in `deploy/observability/`; images are not vendored |
 
 ## Upstream projects (inspiration only, no code copied)

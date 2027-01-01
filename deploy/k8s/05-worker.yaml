@@ -26,6 +26,9 @@ spec:
     spec:
       serviceAccountName: aegis-worker
       automountServiceAccountToken: false
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001

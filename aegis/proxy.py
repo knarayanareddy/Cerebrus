@@ -6,21 +6,36 @@ request/response receipts to the evidence store and the ``proxy_receipts``
 collection.  Denied requests (including redirects to out-of-scope targets) are
 blocked fail-closed and recorded.
 
+CONNECT tunnel handling (V3-04):
+- ``connect_mode="mitm"`` (default) terminates ``CONNECT`` tunnels with a
+  per-proxy ephemeral CA (in-memory only) and re-checks pinned-IP egress plus
+  host/port/scheme/method scope on every decrypted inner request and redirect.
+  The optional ``cryptography`` adapter is imported lazily; when it is absent or
+  certificate generation fails the tunnel is refused fail-closed
+  (``MITM_CRYPTO_UNAVAILABLE`` / ``MITM_CERT_FAILED``) and a blocked receipt is
+  written.  ``connect_mode="refuse"`` keeps the historical 405 refusal.
+- Inner requests must target the CONNECT authority (no domain fronting); a
+  Host mismatch is blocked fail-closed as ``PROXY_TUNNEL_HOST_MISMATCH``.
+
 Limits (labeled honestly):
 - Plain HTTP and explicit ``https://`` absolute-URI requests are supported with
-  a pinned-IP TLS connection.  ``CONNECT`` tunnelling is refused because the
-  proxy cannot inspect or re-check requests inside an encrypted tunnel.
+  a pinned-IP TLS connection.
 - Receipts store redacted previews and body hashes, never credentials.
 - This is a library/testable sidecar.  Container deployment images are provided
-  under ``deploy/docker/proxy`` but were not built in this environment.
+  under ``deploy/docker/proxy`` but were not built in this environment.  The
+  TLS MITM path was not exercised against real certificates in this VM (no
+  ``cryptography`` package); it is covered by fail-closed tests and a
+  conditional loopback test when ``cryptography`` is installed.
 """
 from __future__ import annotations
 
 import hashlib
 import http.client
 import json
+import os
 import socket
 import ssl
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -35,6 +50,7 @@ PROXY_MAX_RESPONSE_BYTES = 262_144
 PROXY_TIMEOUT_SECONDS = 15.0
 PROXY_PREVIEW_CHARS = 2048
 PROXY_MAX_IN_MEMORY_RECEIPTS = 1024
+CONNECT_MODES = ("mitm", "refuse")
 ALLOWED_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 _SAFE_RESPONSE_HEADERS = frozenset({
     "content-type", "content-length", "location", "cache-control", "date",
@@ -75,6 +91,152 @@ def _safe_headers(headers: list[tuple[str, str]], *, names: frozenset[str] | Non
     return out
 
 
+def _parse_authority(authority: str) -> tuple[str, int] | None:
+    """Parse a CONNECT authority (``host:port`` / ``[v6]:port``)."""
+    if not isinstance(authority, str):
+        return None
+    value = authority.strip()
+    if not value or any(ch.isspace() or ch in "/\\@?#" for ch in value):
+        return None
+    if value.startswith("["):
+        end = value.find("]")
+        if end < 0:
+            return None
+        host = value[1:end]
+        rest = value[end + 1 :]
+        if not rest.startswith(":"):
+            return None
+        port_text = rest[1:]
+    else:
+        if value.count(":") != 1:
+            return None
+        host, port_text = value.split(":", 1)
+    if not host or not port_text.isdigit():
+        return None
+    port = int(port_text)
+    if not (1 <= port <= 65535):
+        return None
+    return host, port
+
+
+class EphemeralCA:
+    """Per-proxy in-memory CA that issues leaf certificates for CONNECT hosts.
+
+    Requires the optional ``cryptography`` adapter (lazy import).  Keys are
+    never written to persistent storage; missing crypto fails closed with
+    ``MITM_CRYPTO_UNAVAILABLE``.
+    """
+
+    VALIDITY_HOURS = 24
+
+    def __init__(self) -> None:
+        try:
+            import datetime as _dt
+            import ipaddress as _ipaddress
+            from cryptography import x509
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import ec
+            from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+        except Exception as exc:  # optional adapter missing -> fail closed
+            raise ProxyError(
+                "MITM_CRYPTO_UNAVAILABLE",
+                "TLS MITM requires the optional cryptography package",
+            ) from exc
+        self._x509 = x509
+        self._hashes = hashes
+        self._serialization = serialization
+        self._ec = ec
+        self._NameOID = NameOID
+        self._EKU = ExtendedKeyUsageOID
+        self._dt = _dt
+        self._ipaddress = _ipaddress
+        now = _dt.datetime.now(_dt.timezone.utc)
+        self._key = ec.generate_private_key(ec.SECP256R1())
+        subject = x509.Name(
+            [
+                x509.NameAttribute(NameOID.ORGANIZATION_NAME, "AEGIS Ephemeral Proxy CA"),
+                x509.NameAttribute(NameOID.COMMON_NAME, "AEGIS Ephemeral Proxy CA"),
+            ]
+        )
+        self._cert = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(subject)
+            .public_key(self._key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - _dt.timedelta(minutes=5))
+            .not_valid_after(now + _dt.timedelta(hours=self.VALIDITY_HOURS))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=True, content_commitment=False, key_encipherment=False,
+                    data_encipherment=False, key_agreement=False, key_cert_sign=True,
+                    crl_sign=True, encipher_only=False, decipher_only=False,
+                ),
+                critical=True,
+            )
+            .sign(self._key, hashes.SHA256())
+        )
+        self._cert_pem = self._cert.public_bytes(serialization.Encoding.PEM)
+
+    @property
+    def cert_pem(self) -> bytes:
+        return self._cert_pem
+
+    def issue_host_context(self, host: str) -> ssl.SSLContext:
+        """Build a server SSLContext with a freshly issued leaf for ``host``."""
+        if not isinstance(host, str) or not host.strip():
+            raise ProxyError("MALFORMED_TARGET", "host is required")
+        x509 = self._x509
+        clean = host.strip().strip("[]").lower()
+        try:
+            try:
+                san = x509.SubjectAlternativeName(
+                    [x509.IPAddress(self._ipaddress.ip_address(clean))]
+                )
+            except ValueError:
+                san = x509.SubjectAlternativeName([x509.DNSName(clean)])
+            now = self._dt.datetime.now(self._dt.timezone.utc)
+            leaf_key = self._ec.generate_private_key(self._ec.SECP256R1())
+            leaf = (
+                x509.CertificateBuilder()
+                .subject_name(x509.Name([x509.NameAttribute(self._NameOID.COMMON_NAME, clean)]))
+                .issuer_name(self._cert.subject)
+                .public_key(leaf_key.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(now - self._dt.timedelta(minutes=5))
+                .not_valid_after(now + self._dt.timedelta(hours=self.VALIDITY_HOURS))
+                .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+                .add_extension(
+                    x509.ExtendedKeyUsage([self._EKU.SERVER_AUTH]), critical=False,
+                )
+                .add_extension(san, critical=False)
+                .sign(self._key, self._hashes.SHA256())
+            )
+            cert_pem = leaf.public_bytes(self._serialization.Encoding.PEM)
+            key_pem = leaf_key.private_bytes(
+                self._serialization.Encoding.PEM,
+                self._serialization.PrivateFormat.PKCS8,
+                self._serialization.NoEncryption(),
+            )
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            with tempfile.TemporaryDirectory(prefix="aegis-mitm-") as tmp:
+                cert_path = os.path.join(tmp, "leaf.pem")
+                key_path = os.path.join(tmp, "leaf.key")
+                with open(cert_path, "wb") as handle:
+                    handle.write(cert_pem)
+                fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(key_pem)
+                ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+            return ctx
+        except ProxyError:
+            raise
+        except Exception as exc:
+            raise ProxyError("MITM_CERT_FAILED", type(exc).__name__) from exc
+
+
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     """HTTPSConnection that opens the TCP socket to a pinned IP only."""
 
@@ -107,6 +269,8 @@ class RecordingProxy:
         timeout: float = PROXY_TIMEOUT_SECONDS,
         ssl_context: ssl.SSLContext | None = None,
         max_in_memory_receipts: int = PROXY_MAX_IN_MEMORY_RECEIPTS,
+        connect_mode: str = "mitm",
+        ca: Any = None,
     ) -> None:
         if not isinstance(engagement_id, str) or not engagement_id.strip():
             raise ProxyError("ENGAGEMENT_REQUIRED", "engagement_id is required")
@@ -125,6 +289,11 @@ class RecordingProxy:
             raise ProxyError("INVALID_TIMEOUT", "timeout must be positive")
         if isinstance(max_in_memory_receipts, bool) or not isinstance(max_in_memory_receipts, int) or max_in_memory_receipts < 1:
             raise ProxyError("INVALID_LIMIT", "max_in_memory_receipts must be positive")
+        if connect_mode not in CONNECT_MODES:
+            raise ProxyError("INVALID_CONNECT_MODE", "connect_mode must be 'mitm' or 'refuse'")
+        self.connect_mode = connect_mode
+        self._ca = ca
+        self._ca_lock = threading.Lock()
         self.egress = egress
         self.engagement_id = engagement_id
         self.tenant_id = tenant_id
@@ -185,6 +354,17 @@ class RecordingProxy:
             host = f"[{host}]"
         return f"http://{host}:{self.port}"
 
+    @property
+    def ca_pem(self) -> bytes:
+        """PEM encoding of the ephemeral CA certificate (fail closed if no crypto)."""
+        return self._get_ca().cert_pem
+
+    def _get_ca(self) -> Any:
+        with self._ca_lock:
+            if self._ca is None:
+                self._ca = EphemeralCA()
+            return self._ca
+
     def __enter__(self) -> "RecordingProxy":
         return self.start()
 
@@ -236,7 +416,7 @@ class RecordingProxy:
     # -- request handling ----------------------------------------------------
 
     def handle(self, method: str, target: str, path: str, headers: dict[str, str],
-               body: bytes, client_ip: str) -> tuple[int, dict[str, str], bytes, dict]:
+               body: bytes, client_ip: str, *, extra: dict | None = None) -> tuple[int, dict[str, str], bytes, dict]:
         """Process one proxied request.  Returns (status, headers, body, receipt)."""
         receipt_id = new_id("prc")
         now = utc_now()
@@ -244,26 +424,28 @@ class RecordingProxy:
         if len(body) > self.max_request_bytes:
             receipt = self._blocked_receipt(
                 receipt_id, now, method_u, target, path, headers, body,
-                "PROXY_BODY_TOO_LARGE", client_ip, status=413,
+                "PROXY_BODY_TOO_LARGE", client_ip, status=413, extra=extra,
             )
             return self._blocked_result(413, "PROXY_BODY_TOO_LARGE", receipt)
         if method_u == "CONNECT":
+            code = "PROXY_CONNECT_UNSUPPORTED" if self.connect_mode == "refuse" else "MALFORMED_TARGET"
+            status = 405 if self.connect_mode == "refuse" else 400
             receipt = self._blocked_receipt(
                 receipt_id, now, method_u, target, path, headers, body,
-                "PROXY_CONNECT_UNSUPPORTED", client_ip, status=405,
+                code, client_ip, status=status, extra=extra,
             )
-            return self._blocked_result(405, "PROXY_CONNECT_UNSUPPORTED", receipt)
+            return self._blocked_result(status, code, receipt)
         if method_u not in ALLOWED_METHODS:
             receipt = self._blocked_receipt(
                 receipt_id, now, method_u, target, path, headers, body,
-                "PROXY_METHOD_DENIED", client_ip, status=405,
+                "PROXY_METHOD_DENIED", client_ip, status=405, extra=extra,
             )
             return self._blocked_result(405, "PROXY_METHOD_DENIED", receipt)
         parsed = parse_url(target)
         if parsed is None:
             receipt = self._blocked_receipt(
                 receipt_id, now, method_u, target, path, headers, body,
-                "MALFORMED_TARGET", client_ip, status=400,
+                "MALFORMED_TARGET", client_ip, status=400, extra=extra,
             )
             return self._blocked_result(400, "MALFORMED_TARGET", receipt)
 
@@ -272,7 +454,7 @@ class RecordingProxy:
             code = decision.reason_code or "OUT_OF_SCOPE"
             receipt = self._blocked_receipt(
                 receipt_id, now, method_u, parsed.url, path, headers, body,
-                code, client_ip, status=403,
+                code, client_ip, status=403, extra=extra,
             )
             return self._blocked_result(403, code, receipt)
 
@@ -322,6 +504,7 @@ class RecordingProxy:
                         receipt_id, now, method_u, parsed, path, headers, body,
                         client_ip, status=502, response_headers={}, response_body=_json_bytes({"error": code, "blocked": True}),
                         upstream_status=status, blocked=True, reason_code=code, truncated=truncated,
+                        extra=extra,
                     )
                     try:
                         self._write_receipt(receipt)
@@ -338,6 +521,7 @@ class RecordingProxy:
             client_ip, status=status, response_headers=response_headers, response_body=response_body,
             upstream_status=status if error_code is None else None,
             blocked=error_code is not None, reason_code=error_code, truncated=truncated,
+            extra=extra,
         )
         try:
             self._write_receipt(receipt)
@@ -362,13 +546,13 @@ class RecordingProxy:
         return status, {"Content-Type": "application/json"}, _json_bytes({"error": code, "blocked": True}), receipt
 
     def _blocked_receipt(self, receipt_id, now, method, url, path, headers, body,
-                         code, client_ip, *, status):
+                         code, client_ip, *, status, extra=None):
         parsed = parse_url(url)
         receipt = self._receipt_doc(
             receipt_id, now, method, parsed, path, headers, body, client_ip,
             status=status, response_headers={}, response_body=_json_bytes({"error": code, "blocked": True}),
             upstream_status=None, blocked=True, reason_code=code, truncated=False,
-            raw_url=url,
+            raw_url=url, extra=extra,
         )
         try:
             self._write_receipt(receipt)
@@ -379,7 +563,7 @@ class RecordingProxy:
 
     def _receipt_doc(self, receipt_id, now, method, parsed, path, headers, body,
                      client_ip, *, status, response_headers, response_body,
-                     upstream_status, blocked, reason_code, truncated, raw_url=None):
+                     upstream_status, blocked, reason_code, truncated, raw_url=None, extra=None):
         host = parsed.host if parsed is not None else ""
         port = parsed.port if parsed is not None else None
         scheme = parsed.scheme if parsed is not None else ""
@@ -402,7 +586,7 @@ class RecordingProxy:
             safe_target += safe_path
         elif raw_url:
             safe_target = _safe_preview(str(raw_url).split("?", 1)[0], 512)
-        return {
+        doc = {
             "receipt_id": receipt_id,
             "tenant_id": self.tenant_id,
             "engagement_id": self.engagement_id,
@@ -430,6 +614,136 @@ class RecordingProxy:
             "target_url": safe_target,
             "created_at": now,
         }
+        if extra:
+            doc.update({str(k): v for k, v in extra.items() if str(k) not in doc or str(k).startswith("tunnel") or str(k) == "via_tunnel"})
+        return doc
+
+    # -- CONNECT MITM --------------------------------------------------------
+
+    def prepare_connect(self, authority: str, client_ip: str) -> tuple[ssl.SSLContext | None, int, str, dict]:
+        """Validate a CONNECT request and return (ssl_context, status, code, receipt).
+
+        Fail closed on malformed authority, out-of-scope host/port, missing
+        crypto, or receipt/evidence write failure.  ``ssl_context`` is None
+        whenever the tunnel must not be established.
+        """
+        receipt_id = new_id("prc")
+        now = utc_now()
+        headers: dict[str, str] = {}
+        body = b""
+        if self.connect_mode == "refuse":
+            receipt = self._blocked_receipt(
+                receipt_id, now, "CONNECT", authority, "", headers, body,
+                "PROXY_CONNECT_UNSUPPORTED", client_ip, status=405,
+                extra={"tunnel": True},
+            )
+            return None, 405, "PROXY_CONNECT_UNSUPPORTED", receipt
+        parsed_authority = _parse_authority(authority)
+        if parsed_authority is None:
+            receipt = self._blocked_receipt(
+                receipt_id, now, "CONNECT", authority, "", headers, body,
+                "MALFORMED_TARGET", client_ip, status=400,
+                extra={"tunnel": True},
+            )
+            return None, 400, "MALFORMED_TARGET", receipt
+        host, port = parsed_authority
+        tunnel_url = f"https://{('[' + host + ']') if ':' in host else host}:{port}/"
+        decision = self.egress.check_url(tunnel_url, method="GET")
+        if not decision.allowed or not decision.pinned_ip:
+            code = decision.reason_code or "OUT_OF_SCOPE"
+            receipt = self._blocked_receipt(
+                receipt_id, now, "CONNECT", tunnel_url, "", headers, body,
+                code, client_ip, status=403, extra={"tunnel": True},
+            )
+            return None, 403, code, receipt
+        try:
+            ca = self._get_ca()
+            ctx = ca.issue_host_context(host)
+        except ProxyError as exc:
+            status = 503 if exc.code == "MITM_CRYPTO_UNAVAILABLE" else 502
+            receipt = self._blocked_receipt(
+                receipt_id, now, "CONNECT", tunnel_url, "", headers, body,
+                exc.code, client_ip, status=status, extra={"tunnel": True},
+            )
+            return None, status, exc.code, receipt
+        parsed = parse_url(tunnel_url)
+        receipt = self._receipt_doc(
+            receipt_id, now, "CONNECT", parsed, "", headers, body, client_ip,
+            status=200, response_headers={}, response_body=b"", upstream_status=None,
+            blocked=False, reason_code=None, truncated=False,
+            extra={"tunnel": True, "tunnel_host": host, "tunnel_port": port, "tunnel_mitm": True},
+        )
+        try:
+            self._write_receipt(receipt)
+        except ProxyError as exc:
+            receipt["audit_error"] = exc.code
+            return None, 502, exc.code, receipt
+        return ctx, 200, "", receipt
+
+    def handle_tunnel_request(self, authority: str, method: str, target: str,
+                              headers: dict[str, str], body: bytes, client_ip: str) -> tuple[int, dict[str, str], bytes, dict]:
+        """Handle one decrypted inner request from a CONNECT tunnel.
+
+        Re-checks the CONNECT authority, inner Host header match, pinned-IP
+        egress scope, method and redirects through :meth:`handle`; every inner
+        request gets its own receipt with ``via_tunnel: true``.
+        """
+        parsed_authority = _parse_authority(authority)
+        extra = {"via_tunnel": True, "tunnel_host": _safe_preview(authority, 300)}
+        if parsed_authority is None:
+            receipt = self._blocked_receipt(
+                new_id("prc"), utc_now(), (method or "").upper(), target, "", headers, body,
+                "MALFORMED_TARGET", client_ip, status=400, extra=extra,
+            )
+            return self._blocked_result(400, "MALFORMED_TARGET", receipt)
+        host, port = parsed_authority
+        if isinstance(target, str) and target.startswith("/"):
+            host_display = f"[{host}]" if ":" in host else host
+            port_part = "" if port == 443 else f":{port}"
+            full_url = f"https://{host_display}{port_part}{target}"
+            path_qs = target
+        else:
+            full_url = target if isinstance(target, str) else ""
+            path_qs = target if isinstance(target, str) else ""
+        parsed_target = parse_url(full_url)
+        if parsed_target is None or parsed_target.scheme != "https":
+            receipt = self._blocked_receipt(
+                new_id("prc"), utc_now(), (method or "").upper(), full_url or str(target), "", headers, body,
+                "MALFORMED_TARGET", client_ip, status=400, extra=extra,
+            )
+            return self._blocked_result(400, "MALFORMED_TARGET", receipt)
+        expected_host = host.strip("[]").lower()
+        if parsed_target.host != expected_host or parsed_target.port != port:
+            receipt = self._blocked_receipt(
+                new_id("prc"), utc_now(), (method or "").upper(), parsed_target.url, "", headers, body,
+                "PROXY_TUNNEL_HOST_MISMATCH", client_ip, status=403, extra=extra,
+            )
+            return self._blocked_result(403, "PROXY_TUNNEL_HOST_MISMATCH", receipt)
+        host_header = None
+        for key, value in headers.items():
+            if str(key).strip().lower() == "host":
+                host_header = str(value).strip()
+                break
+        if host_header:
+            try:
+                header_url = parse_url("https://" + host_header + "/")
+            except Exception:
+                header_url = None
+            if (
+                header_url is None
+                or header_url.host != expected_host
+                or header_url.port != port
+            ):
+                receipt = self._blocked_receipt(
+                    new_id("prc"), utc_now(), (method or "").upper(), parsed_target.url, "", headers, body,
+                    "PROXY_TUNNEL_HOST_MISMATCH", client_ip, status=403, extra=extra,
+                )
+                return self._blocked_result(403, "PROXY_TUNNEL_HOST_MISMATCH", receipt)
+        split = urlsplit(parsed_target.url)
+        inner_path = split.path or "/"
+        if split.query:
+            inner_path += "?" + split.query
+        return self.handle(method, parsed_target.url, inner_path, headers, body, client_ip, extra=extra)
 
     def _forward(self, method: str, parsed: Any, pinned_ip: str, path: str,
                  headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], bytes, bool]:
@@ -543,11 +857,133 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self._handle("OPTIONS")
 
     def do_CONNECT(self) -> None:
-        self._handle("CONNECT")
+        owner: RecordingProxy = self.server.owner  # type: ignore[attr-defined]
+        authority = self.path
+        client_ip = self.client_address[0] if self.client_address else ""
+        ctx, status, code, _receipt = owner.prepare_connect(authority, client_ip)
+        if ctx is None:
+            body = _json_bytes({"error": code, "blocked": True})
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except Exception:
+                pass
+            self.close_connection = True
+            return
+        try:
+            self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            self.wfile.flush()
+        except Exception:
+            self.close_connection = True
+            return
+        tls_sock = None
+        try:
+            self.connection.settimeout(15)
+            tls_sock = ctx.wrap_socket(self.connection, server_side=True)
+            _serve_tunnel(owner, tls_sock, authority, client_ip)
+        except Exception:
+            pass
+        finally:
+            if tls_sock is not None:
+                try:
+                    tls_sock.close()
+                except Exception:
+                    pass
+            self.close_connection = True
+
+
+def _serve_tunnel(owner: RecordingProxy, tls_sock: ssl.SSLSocket, authority: str, client_ip: str) -> None:
+    """Read one decrypted HTTP request from a TLS tunnel and write the response."""
+    tls_sock.settimeout(15)
+    rfile = tls_sock.makefile("rb")
+    wfile = tls_sock.makefile("wb")
+    def _reject(status: int, code: str) -> None:
+        payload = _json_bytes({"error": code, "blocked": True})
+        reason = {400: "Bad Request", 431: "Request Header Fields Too Large"}.get(status, "Bad Request")
+        wfile.write(
+            f"HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n".encode("ascii")
+            + f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode("ascii")
+            + payload
+        )
+        wfile.flush()
+    try:
+        request_line = rfile.readline(8192)
+        if not request_line:
+            return
+        try:
+            line = request_line.decode("iso-8859-1").rstrip("\r\n")
+            method, target, version = line.split(" ", 2)
+        except (UnicodeDecodeError, ValueError):
+            payload = _json_bytes({"error": "MALFORMED_TARGET", "blocked": True})
+            wfile.write(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n"
+                + f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + payload
+            )
+            wfile.flush()
+            return
+        headers: dict[str, str] = {}
+        header_bytes = 0
+        while True:
+            raw = rfile.readline(8192)
+            if not raw:
+                _reject(400, "PROXY_TUNNEL_MALFORMED_FRAMING")
+                return
+            if raw in (b"\r\n", b"\n"):
+                break
+            header_bytes += len(raw)
+            if header_bytes > PROXY_MAX_REQUEST_BYTES:
+                _reject(431, "PROXY_TUNNEL_HEADERS_TOO_LARGE")
+                return
+            text = raw.decode("iso-8859-1").rstrip("\r\n")
+            if ":" in text:
+                key, value = text.split(":", 1)
+                headers[key.strip()] = value.strip()
+        lower_headers = {k.lower(): v for k, v in headers.items()}
+        if "transfer-encoding" in lower_headers:
+            _reject(400, "PROXY_TUNNEL_FRAMING_UNSUPPORTED")
+            return
+        length_text = headers.get("Content-Length", lower_headers.get("content-length", "0")) or "0"
+        try:
+            length = int(length_text)
+        except (TypeError, ValueError):
+            _reject(400, "PROXY_TUNNEL_MALFORMED_LENGTH")
+            return
+        if length < 0:
+            _reject(400, "PROXY_TUNNEL_MALFORMED_LENGTH")
+            return
+        if length > owner.max_request_bytes:
+            body = b"x" * (owner.max_request_bytes + 1)
+        else:
+            body = rfile.read(length) if length else b""
+        status, out_headers, out_body, _receipt = owner.handle_tunnel_request(
+            authority, method, target, headers, body, client_ip
+        )
+        reason = {200: "OK", 302: "Found", 400: "Bad Request", 403: "Forbidden", 405: "Method Not Allowed", 413: "Payload Too Large", 502: "Bad Gateway", 503: "Service Unavailable"}.get(status, "Response")
+        head = [f"HTTP/1.1 {int(status)} {reason}"]
+        for key, value in out_headers.items():
+            head.append(f"{key}: {value}")
+        head.append("Connection: close")
+        payload = ("\r\n".join(head) + "\r\n\r\n").encode("iso-8859-1")
+        wfile.write(payload)
+        if method.upper() != "HEAD":
+            wfile.write(out_body)
+        wfile.flush()
+    finally:
+        for stream in (rfile, wfile):
+            try:
+                stream.close()
+            except Exception:
+                pass
 
 
 __all__ = [
     "ALLOWED_METHODS",
+    "CONNECT_MODES",
+    "EphemeralCA",
     "PROXY_MAX_REQUEST_BYTES",
     "PROXY_MAX_IN_MEMORY_RECEIPTS",
     "PROXY_MAX_RESPONSE_BYTES",

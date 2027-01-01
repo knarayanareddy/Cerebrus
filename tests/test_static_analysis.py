@@ -91,7 +91,81 @@ class AstRuleTests(unittest.TestCase):
     def test_lab_fixture_counts_unchanged_and_has_no_ast_hits(self) -> None:
         hits = scan_text(LAB.read_text(encoding="utf-8"))
         self.assertFalse([hit for hit in hits if hit["rule_id"].startswith("AEGIS-AST-")])
-        self.assertEqual(len(hits), 7)
+        # Line/regex rule hits are unchanged. V3-05 adds bounded taint findings
+        # on the lab fixture; they use distinct AEGIS-TAINT-* IDs and are
+        # explicitly expected and checked below (the fixture is vulnerable).
+        non_taint = [hit for hit in hits if not hit["rule_id"].startswith("AEGIS-TAINT-")]
+        self.assertEqual(len(non_taint), 7)
+        taint = [hit for hit in hits if hit["rule_id"].startswith("AEGIS-TAINT-")]
+        self.assertTrue(taint)
+        for hit in taint:
+            self.assertEqual(hit["proof_level"], "OBSERVED")
+
+
+class TaintRuleTests(unittest.TestCase):
+    def _rules(self, text: str) -> list[str]:
+        return [h["rule_id"] for h in scan_python_ast(text)]
+
+    def test_sql_taint_positive_and_parameterized_negative(self) -> None:
+        self.assertIn(
+            "AEGIS-TAINT-SQL-001",
+            self._rules("def search(q):\n    return cursor.execute(f\"SELECT * FROM t WHERE n = '{q}'\")\n"),
+        )
+        for text in (
+            'cursor.execute("SELECT * FROM users WHERE name = %s", (name,))\n',
+            'cursor.execute("SELECT 1")\n',
+        ):
+            self.assertNotIn("AEGIS-TAINT-SQL-001", self._rules(text), text)
+
+    def test_command_taint_positive_and_sanitized_negative(self) -> None:
+        self.assertIn(
+            "AEGIS-TAINT-CMD-001",
+            self._rules('subprocess.run("echo " + request.get("host", ""), shell=True)\n'),
+        )
+        self.assertIn(
+            "AEGIS-TAINT-CMD-001",
+            self._rules("def f(cmd):\n    return subprocess.run(cmd, shell=True)\n"),
+        )
+        self.assertNotIn(
+            "AEGIS-TAINT-CMD-001",
+            self._rules('def f(cmd):\n    return subprocess.run(["ls", cmd], shell=False)\n'),
+        )
+        self.assertNotIn(
+            "AEGIS-TAINT-CMD-001",
+            self._rules('def f(cmd):\n    return subprocess.run(shlex.quote(cmd), shell=True)\n'),
+        )
+
+    def test_path_and_xss_and_ssrf_taint(self) -> None:
+        self.assertIn("AEGIS-TAINT-PATH-001", self._rules("def f(p):\n    return open(p).read()\n"))
+        self.assertNotIn("AEGIS-TAINT-PATH-001", self._rules('def f(p):\n    return open("fixed.txt")\n'))
+        self.assertIn(
+            "AEGIS-TAINT-XSS-001",
+            self._rules("def page(q):\n    return render_template_string(TEMPLATE, q=q)\n"),
+        )
+        self.assertNotIn(
+            "AEGIS-TAINT-XSS-001",
+            self._rules('return render_template_string("static literal")\n'),
+        )
+        self.assertIn("AEGIS-TAINT-SSRF-001", self._rules("def f(url):\n    return requests.get(url)\n"))
+        self.assertNotIn("AEGIS-TAINT-SSRF-001", self._rules('requests.get("http://127.0.0.1/")\n'))
+
+    def test_taint_hits_keep_observed_shape_and_syntax_error_fails_closed(self) -> None:
+        hits = [h for h in scan_python_ast("def f(p):\n    return open(p).read()\n")
+                if h["rule_id"] == "AEGIS-TAINT-PATH-001"]
+        self.assertEqual(len(hits), 1)
+        hit = hits[0]
+        self.assertEqual(hit["proof_level"], "OBSERVED")
+        self.assertEqual(hit["ruleset_provenance"]["engine"], "python-ast-taint")
+        self.assertEqual(hit["ruleset_provenance"]["external_semgrep"], "not-run")
+        for key in ("title", "severity", "vulnerability_class", "snippet", "sink_fingerprint",
+                    "description", "remediation"):
+            self.assertTrue(hit.get(key), key)
+        self.assertEqual(scan_python_ast("def broken(:\n    open(p)\n"), [])
+
+    def test_taint_does_not_emit_ast_rule_ids(self) -> None:
+        for rule_id in scan_python_ast("def f(p):\n    return open(p).read()\n"):
+            if rule_id["rule_id"].startswith("AEGIS-TAINT-"):
+                self.assertNotIn(rule_id["rule_id"], AST_RULE_META)
 
 
 if __name__ == "__main__":

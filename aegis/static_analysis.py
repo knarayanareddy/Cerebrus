@@ -19,8 +19,13 @@ import ast
 from typing import Any
 
 from aegis.redaction import redact_text
+from aegis.taint_analysis import scan_python_taint
 
 AST_RULESET_VERSION = "1.1"
+# V3-05: the code audit now also runs the bounded stdlib taint rules.  The
+# published AST ruleset version stays 1.1 so existing consumers keep the same
+# rule IDs; taint hits carry their own ``AEGIS-TAINT-*`` IDs and provenance.
+CODE_AUDIT_ENGINES = ("aegis-ast-v1.1", "aegis-taint-v1.0")
 
 # rule_id -> (title, severity, vulnerability_class, remediation)
 AST_RULE_META: dict[str, tuple[str, str, str, str]] = {
@@ -187,7 +192,20 @@ class _Visitor(ast.NodeVisitor):
 
 
 def scan_python_ast(text: str) -> list[dict[str, Any]]:
-    """Return AST rule hits for Python text, or an empty list on parse failure."""
+    """Return Python code-audit hits (AST rules plus bounded taint rules).
+
+    A syntax error fails closed for Python parsing (no AST/taint hits).
+    Taint hits use ``AEGIS-TAINT-*`` rule IDs and carry their own ruleset
+    provenance; they are still ``OBSERVED`` static observations only.
+    """
+    hits = [hit for hit in _scan_ast_only(text)]
+    if isinstance(text, str) and text.strip():
+        hits.extend(scan_python_taint(text))
+    hits.sort(key=lambda item: int(item.get("line", 0) or 0))
+    return hits
+
+
+def _scan_ast_only(text: str) -> list[dict[str, Any]]:
     if not isinstance(text, str) or not text.strip():
         return []
     try:
@@ -203,4 +221,9 @@ def scan_python_ast(text: str) -> list[dict[str, Any]]:
     return visitor.hits
 
 
-__all__ = ["AST_RULE_META", "AST_RULESET_VERSION", "scan_python_ast"]
+__all__ = [
+    "AST_RULE_META",
+    "AST_RULESET_VERSION",
+    "CODE_AUDIT_ENGINES",
+    "scan_python_ast",
+]

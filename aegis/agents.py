@@ -1033,7 +1033,7 @@ class VerifierAgent:
 
     def run(self, ctx: AgentContext) -> dict:
         result = _empty_result()
-        result.update({"validated": [], "cannot_confirm": [], "skipped": []})
+        result.update({"validated": [], "corroborated": [], "cannot_confirm": [], "skipped": []})
         if _guard(ctx, result):
             return result
 
@@ -1063,6 +1063,7 @@ class VerifierAgent:
                     self._cannot_confirm(ctx, finding.finding_id, "NOT_VERIFIED_SUPERVISOR_TERMINATED")
                     break
                 matched = False
+                matched_line = 0
                 failure = "NOT_REPRODUCED"
                 if exec_res is not None and action is not None and exec_res.status == "executed" and exec_res.output is not None and exec_res.evidence_id:
                     for hit in exec_res.output.get("findings") or []:
@@ -1079,19 +1080,27 @@ class VerifierAgent:
                             and hit.get("rule_id")
                         ):
                             matched = True
+                            try:
+                                matched_line = int(hit.get("line", 0) or 0)
+                            except (TypeError, ValueError):
+                                matched_line = 0
                             break
                     if matched:
+                        # A code.scan re-match (even with a taint counterpart in
+                        # the same output) is static corroboration only. It never
+                        # sets VALIDATED/REPRODUCED; that needs fresh evidence
+                        # from a genuinely different independent action.
                         try:
-                            ctx.findings.transition(
+                            ctx.findings.record_static_corroboration(
                                 finding.finding_id,
-                                FindingStatus.VALIDATED.value,
                                 actor=ctx.actor,
                                 run_id=ctx.run_id,
-                                proof_level=ProofLevel.REPRODUCED.value,
                                 verification_evidence_refs=[exec_res.evidence_id],
                                 verification_action_id=action.id,
+                                basis="RULE_RECONFIRMED",
+                                reason="STATIC_RULE_RECONFIRMED",
                             )
-                            result["validated"].append(finding.finding_id)
+                            result["corroborated"].append(finding.finding_id)
                         except FindingError as exc:
                             self._cannot_confirm(ctx, finding.finding_id, exc.code)
                             result["cannot_confirm"].append(finding.finding_id)

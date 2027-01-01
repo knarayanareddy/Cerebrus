@@ -654,19 +654,23 @@ def run_cases(
                     if manifest.get("status") not in (None, "COMPLETED"):
                         incomplete_reasons.append(f"scan status {manifest.get('status')}")
                 confirmed: list[dict] = []
+                all_findings: list[dict] = []
                 if findings_path.is_file():
                     try:
                         findings_doc = json.loads(findings_path.read_text(encoding="utf-8"))
                         raw_findings = findings_doc.get("findings") if isinstance(findings_doc, dict) else []
                         for finding in raw_findings or []:
-                            if isinstance(finding, dict) and finding.get("status") in CONFIRMED_STATUSES:
+                            if not isinstance(finding, dict):
+                                continue
+                            all_findings.append(finding)
+                            if finding.get("status") in CONFIRMED_STATUSES:
                                 confirmed.append(finding)
                     except (OSError, ValueError):
                         incomplete_reasons.append("findings.json unreadable")
                 observed_rules = sorted(
                     {
                         str(finding["location"]["rule_id"])
-                        for finding in confirmed
+                        for finding in all_findings
                         if isinstance(finding.get("location"), dict) and finding["location"].get("rule_id")
                     }
                 )

@@ -38,6 +38,9 @@ spec:
     spec:
       serviceAccountName: aegis-controlplane
       automountServiceAccountToken: false
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001

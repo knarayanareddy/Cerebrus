@@ -814,6 +814,11 @@ class ScriptStructureTests(unittest.TestCase):
         self.assertIn("refusing to overwrite", proc.stderr)
         self.assertEqual((tmp / ".env").read_text(encoding="utf-8"), "POSTGRES_PASSWORD=x\n")
 
+    def test_kind_smoke_creates_complete_bootstrap_admin_secret(self) -> None:
+        source = _read(SCRIPTS / "kind_smoke.py")
+        self.assertIn("--from-literal=AEGIS_BOOTSTRAP_ADMIN_USER=admin", source)
+        self.assertIn("--from-literal=AEGIS_BOOTSTRAP_ADMIN_PASSWORD=", source)
+
     def test_kind_overlay_references_existing_manifests(self) -> None:
         overlay = ROOT / "deploy" / "k8s" / "overlays" / "kind" / "kustomization.yaml"
         self.assertTrue(overlay.is_file())

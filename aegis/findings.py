@@ -602,6 +602,111 @@ class FindingService:
             if not verification_action_id or verification_action_id in discovery_actions:
                 raise TransitionError("VALIDATION_ACTION_NOT_INDEPENDENT", verification_action_id)
 
+    # -- static corroboration ------------------------------------------------
+
+    def record_static_corroboration(
+        self,
+        finding_id: str,
+        *,
+        actor: str,
+        run_id: str | None,
+        verification_evidence_refs: list[str] | None,
+        verification_action_id: str | None = None,
+        basis: str = "RULE_RECONFIRMED",
+        reason: str = "STATIC_RULE_RECONFIRMED",
+    ) -> Finding:
+        """Record a static re-match as lower-confidence corroboration only.
+
+        A second match of the same static rule/sink is not dynamic proof.  It
+        leaves the finding in TRIAGE/RETEST_REQUIRED with proof at most
+        CORROBORATED; it cannot set VALIDATED/REPRODUCED.  VALIDATED needs a
+        genuinely independent second signal and proof >= REPRODUCED per
+        AGENTS.md rule 4.
+        """
+        data = self.store.get("findings", finding_id)
+        if not isinstance(data, dict):
+            raise TransitionError("FINDING_NOT_FOUND", finding_id)
+        finding = Finding.from_dict(data)
+        if finding.status not in (
+            FindingStatus.TRIAGE.value,
+            FindingStatus.RETEST_REQUIRED.value,
+        ):
+            raise TransitionError("ILLEGAL_TRANSITION", f"{finding.status} -> corroborated")
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise TransitionError("VALIDATION_RUN_REQUIRED", "run_id is required")
+        if not isinstance(actor, str) or not actor.strip() or actor == finding.created_by:
+            raise TransitionError("SELF_VERIFICATION_FORBIDDEN", str(actor))
+        if not isinstance(verification_evidence_refs, list) or not verification_evidence_refs:
+            raise TransitionError("VALIDATION_EVIDENCE_REQUIRED", "verification evidence refs required")
+        if not isinstance(basis, str) or not basis.strip():
+            raise TransitionError("CORROBORATION_BASIS_REQUIRED", "basis is required")
+
+        discovery_refs = set(finding.evidence_refs) - set(finding.verification_evidence_refs)
+        discovery_actions: set[str] = set()
+        for ref in discovery_refs:
+            artifact = self.store.get("evidence", ref)
+            if isinstance(artifact, dict):
+                action_id = self._action_id(artifact)
+                if action_id:
+                    discovery_actions.add(action_id)
+        artifacts: dict[str, dict] = {}
+        for ref in verification_evidence_refs:
+            artifacts[ref] = self._require_artifact(ref, finding.engagement_id, finding.tenant_id)
+            if ref in discovery_refs or ref in finding.verification_evidence_refs:
+                raise TransitionError("VALIDATION_EVIDENCE_NOT_INDEPENDENT", ref)
+            action_id = self._action_id(artifacts[ref])
+            if not action_id or action_id in discovery_actions:
+                raise TransitionError("VALIDATION_ACTION_NOT_INDEPENDENT", ref)
+        if verification_action_id is not None:
+            if not verification_action_id or verification_action_id in discovery_actions:
+                raise TransitionError("VALIDATION_ACTION_NOT_INDEPENDENT", verification_action_id)
+
+        now = utc_now()
+        target_proof = ProofLevel.CORROBORATED.value
+        if PROOF_ORDER.get(finding.proof_level, 0) < PROOF_ORDER[target_proof]:
+            finding.proof_level = target_proof
+        for ref in verification_evidence_refs:
+            if ref not in finding.evidence_refs:
+                finding.evidence_refs.append(ref)
+            if ref not in finding.verification_evidence_refs:
+                finding.verification_evidence_refs.append(ref)
+        finding.updated_at = now
+        finding.history.append(
+            {
+                "event": "proof_upgraded",
+                "from": finding.status,
+                "to": finding.status,
+                "from_status": finding.status,
+                "to_status": finding.status,
+                "actor": actor,
+                "at": now,
+                "reason": reason or basis,
+                "basis": basis,
+                "proof_level": finding.proof_level,
+                "run_id": run_id,
+                "evidence_refs": list(verification_evidence_refs),
+                "action_id": verification_action_id or "",
+            }
+        )
+        self._persist(finding)
+        self._event(
+            finding.engagement_id,
+            finding.tenant_id,
+            "finding.proof_upgraded",
+            actor,
+            {
+                "finding_id": finding.finding_id,
+                "status": finding.status,
+                "proof_level": finding.proof_level,
+                "actor": actor,
+                "reason": reason or basis,
+                "basis": basis,
+                "run_id": run_id,
+                "evidence_refs": list(verification_evidence_refs),
+            },
+        )
+        return finding
+
     def _check_fixed(
         self,
         finding: Finding,
@@ -818,8 +923,6 @@ class FindingService:
                 raise TransitionError("PROOF_EVIDENCE_INVALID", f"{ref}: unreadable evidence") from exc
             if not isinstance(payload, dict):
                 raise TransitionError("PROOF_EVIDENCE_INVALID", f"{ref}: evidence is not an object")
-            if payload.get("impact_demonstrated") is not True:
-                raise TransitionError("PROOF_EVIDENCE_INVALID", f"{ref}: impact not demonstrated")
             if payload.get("cleanup") != "sandbox_destroyed":
                 raise TransitionError("PROOF_EVIDENCE_INVALID", f"{ref}: cleanup not verified")
             if not expected_rule or payload.get("rule_id") != expected_rule:
@@ -850,6 +953,14 @@ class FindingService:
                     raise TransitionError(
                         "PROOF_EVIDENCE_INVALID", f"{ref}: PROOF_PLUGIN_CLASS_MISMATCH"
                     )
+                # Non-impact oracles (reflection/status checks) may corroborate or
+                # reproduce a finding but must never upgrade it to
+                # IMPACT_DEMONSTRATED.  The verification above and this capability
+                # check are both required; fail closed if either disagrees.
+                if not plugin.impact_capable or plugin.max_proof_level != "IMPACT_DEMONSTRATED":
+                    raise TransitionError(
+                        "PROOF_EVIDENCE_INVALID", f"{ref}: PROOF_IMPACT_UNSUPPORTED"
+                    )
             elif source_tool == "proof.lab_demo":
                 # Lab demo evidence is validated by the existing fields above;
                 # its declared contract and artifact hashes come from the trusted
@@ -858,6 +969,8 @@ class FindingService:
                     raise TransitionError("PROOF_EVIDENCE_INVALID", f"{ref}: artifact hash missing")
                 if not isinstance(artifact.get("redacted_sha256"), str) or not artifact.get("redacted_sha256"):
                     raise TransitionError("PROOF_EVIDENCE_INVALID", f"{ref}: redacted artifact hash missing")
+            if payload.get("impact_demonstrated") is not True:
+                raise TransitionError("PROOF_EVIDENCE_INVALID", f"{ref}: impact not demonstrated")
             artifact_hashes = payload.get("artifact_hashes")
             if isinstance(artifact_hashes, dict) and "evidence_sha256" in artifact_hashes:
                 if artifact_hashes.get("evidence_sha256") != artifact.get("sha256"):

@@ -34,8 +34,10 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
+from aegis.crypto import CryptoError, ensure_native_crypto_ready
 from aegis.models import Action, RoE, RunEvent, new_id, utc_now
 from aegis.outbox import SideEffectLedger
+from aegis.sandbox import SandboxUnavailable, ensure_sandbox_ready
 
 AUTHORIZED_USE = "Authorized use only: test systems you own or have explicit written permission to assess."
 
@@ -953,6 +955,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2 if exc.code not in (0, None) else 0
     if args.poll_interval <= 0 or args.poll_interval > 60:
         _log("error", "invalid --poll-interval")
+        return 2
+    # Production preflight: fail closed before opening the database, loading a
+    # key, or claiming work when native crypto/seccomp isolation is required but
+    # unavailable.  Development/test mode is a no-op.
+    try:
+        ensure_native_crypto_ready()
+        ensure_sandbox_ready()
+    except (CryptoError, SandboxUnavailable) as exc:
+        _log("error", "runtime preflight failed", error=getattr(exc, "code", type(exc).__name__))
         return 2
     try:
         from aegis.pgstore import PostgresStore  # type: ignore

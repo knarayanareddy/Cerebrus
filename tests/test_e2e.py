@@ -53,29 +53,46 @@ class E2ELabTests(unittest.TestCase):
         self.assertEqual(self.manifest["incomplete_reasons"], [])
         self.assertEqual(self.manifest["coverage_unaccounted"], [])
 
-    def test_planted_rules_are_confirmed_with_independent_proof(self) -> None:
+    def test_planted_rules_are_confirmed_or_honestly_corroborated(self) -> None:
         findings = [Finding.from_dict(item) for item in self.findings_doc["findings"]]
         self.assertGreaterEqual(len(findings), 8)
         rule_ids = {f.location.get("rule_id") for f in findings}
         for expected in ("AEGIS-SQL-001", "AEGIS-SECRET-001", "AEGIS-XSS-001", "AEGIS-DEBUG-001",
                          "AEGIS-PATH-001", "AEGIS-SHELL-001", "AEGIS-HDR-001", "AEGIS-COOKIE-001"):
             self.assertIn(expected, rule_ids)
+        validated_rules = {f.location.get("rule_id") for f in findings if f.status == FindingStatus.VALIDATED.value}
+        corroborated_rules = {f.location.get("rule_id") for f in findings if f.status == FindingStatus.TRIAGE.value}
+        for expected in ("AEGIS-HDR-001", "AEGIS-COOKIE-001"):
+            self.assertIn(expected, validated_rules)
+        for expected in ("AEGIS-SQL-001", "AEGIS-XSS-001", "AEGIS-PATH-001", "AEGIS-SHELL-001",
+                         "AEGIS-SECRET-001", "AEGIS-DEBUG-001"):
+            self.assertIn(expected, corroborated_rules)
         evidence_store = EvidenceStore(self.out / "evidence-store")
         store = Store(self.out / "aegis.db")
         try:
             for finding in findings:
-                self.assertEqual(finding.status, FindingStatus.VALIDATED.value, finding.title)
-                self.assertEqual(finding.proof_level, ProofLevel.REPRODUCED.value)
-                self.assertEqual(finding.validated_run_id, self.result.run_id)
-                self.assertNotEqual(finding.validated_by, finding.created_by)
-                discovery = set(finding.evidence_refs) - set(finding.verification_evidence_refs)
-                self.assertTrue(discovery, "discovery evidence must remain")
-                self.assertTrue(finding.verification_evidence_refs)
+                if finding.status == FindingStatus.VALIDATED.value:
+                    self.assertEqual(finding.proof_level, ProofLevel.REPRODUCED.value)
+                    self.assertEqual(finding.validated_run_id, self.result.run_id)
+                    self.assertNotEqual(finding.validated_by, finding.created_by)
+                    discovery = set(finding.evidence_refs) - set(finding.verification_evidence_refs)
+                    self.assertTrue(discovery, "discovery evidence must remain")
+                    self.assertTrue(finding.verification_evidence_refs)
+                else:
+                    # Static-only reconfirmation must never claim VALIDATED/REPRODUCED.
+                    self.assertEqual(finding.status, FindingStatus.TRIAGE.value, finding.title)
+                    self.assertEqual(finding.proof_level, ProofLevel.CORROBORATED.value, finding.title)
+                    self.assertTrue(any(
+                        entry.get("basis") == "RULE_RECONFIRMED"
+                        for entry in finding.history
+                        if isinstance(entry, dict)
+                    ))
                 for ref in finding.evidence_refs:
                     artifact = store.get("evidence", ref)
                     self.assertIsInstance(artifact, dict)
                     self.assertTrue(evidence_store.verify(artifact), ref)
                     self.assertEqual(artifact["engagement_id"], "eng_lab_e2e")
+                discovery = set(finding.evidence_refs) - set(finding.verification_evidence_refs)
                 discovery_action_ids = {
                     (store.get("evidence", ref) or {}).get("source", {}).get("action_id") for ref in discovery
                 }
@@ -128,13 +145,15 @@ class E2ELabTests(unittest.TestCase):
         self.assertIn("$schema", self.sarif)
         run = self.sarif["runs"][0]
         self.assertEqual(run["tool"]["driver"]["name"], "aegis")
-        self.assertEqual(len(run["results"]), self.findings_doc["counts"]["confirmed"])
+        self.assertEqual(len(run["results"]), self.findings_doc["counts"]["total"])
         rule_ids = {rule["id"] for rule in run["tool"]["driver"]["rules"]}
         findings_by_id = {f["finding_id"]: f for f in self.findings_doc["findings"]}
         for result in run["results"]:
             self.assertIn(result["ruleId"], rule_ids)
             finding = findings_by_id[result["properties"]["finding_id"]]
-            self.assertIn(finding["status"], ("VALIDATED", "FIX_READY", "RETEST_REQUIRED", "FIXED"))
+            self.assertIn(finding["status"], ("VALIDATED", "FIX_READY", "RETEST_REQUIRED", "FIXED", "TRIAGE"))
+            self.assertEqual(result["properties"]["verified"], finding["status"] in ("VALIDATED", "FIX_READY", "RETEST_REQUIRED", "FIXED"))
+            self.assertEqual(result["properties"]["corroborated"], finding["status"] == "TRIAGE")
             self.assertEqual(result["partialFingerprints"]["aegisDedupKey"], finding["dedup_key"])
             self.assertEqual(result["level"], {"critical": "error", "high": "error", "medium": "warning", "low": "note", "info": "note"}[finding["severity"]])
             self.assertIsNotNone(result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"])
@@ -226,9 +245,16 @@ class E2EValidationTests(unittest.TestCase):
                               fail_on="high")
             self.assertEqual(result.exit_code, EXIT_FINDINGS)
             self.assertEqual(result.exit_code, 2)
-            sev = result.manifest["counts"]["by_severity_confirmed"]
-            self.assertGreaterEqual(sev.get("high", 0), 1)
             self.assertGreater(SEVERITY_ORDER["high"], SEVERITY_ORDER["medium"])
+            findings_doc = json.loads(Path(out, "findings.json").read_text(encoding="utf-8"))
+            corroborated_high = [
+                f for f in findings_doc["findings"]
+                if f["severity"] == "high"
+                and f["status"] == FindingStatus.TRIAGE.value
+                and f["proof_level"] == ProofLevel.CORROBORATED.value
+            ]
+            self.assertTrue(corroborated_high)
+            sev = result.manifest["counts"]["by_severity_confirmed"]
             self.assertEqual(sev.get("critical", 0), 0)
             critical = run_scan(roe=roe, signing_key=key, store_path=None, out_dir=Path(out) / "critical",
                                 source_asset=SOURCE_ASSET, source_root=SOURCE_ROOT, target_url=lab.url,

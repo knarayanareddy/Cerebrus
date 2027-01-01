@@ -10,8 +10,11 @@ import http.client
 import json
 import os
 import re
+import shutil
 import socket
 import ssl
+import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -61,6 +64,7 @@ class ToolContext:
     egress: Any  # EgressGuard
     tenant_id: str = "default"
     store: Any = None  # optional session/audit store for v1.0 session tools
+    run_id: str = ""  # active run id for coverage accounting when invoked inside a run
 
 
 # ---------------------------------------------------------------------------
@@ -586,6 +590,84 @@ def scan_text(text: str) -> list[dict]:
     return findings
 
 
+_SANDBOX_SCAN_MODULES = (
+    "__init__.py",
+    "models.py",
+    "redaction.py",
+    "scope.py",
+    "static_analysis.py",
+    "taint_analysis.py",
+    "tools.py",
+)
+
+
+def sandboxed_scan_text(text: str) -> list[dict]:
+    """Run the untrusted-source parser in a separate read-only sandbox child.
+
+    ``scan_text`` performs regex, ``ast.parse`` and taint analysis on untrusted
+    repository content.  The R0 ``code.scan`` tool must not run that parser in
+    the trusted worker process: a crash, deep recursion or resource-exhaustion
+    input must fail closed without taking down the worker.  Only the minimal
+    scanner modules and the bounded input text are copied into a disposable
+    working directory.  Production mode requires the namespace/seccomp sandbox;
+    development mode may use the labelled rlimit-only subprocess fallback so
+    unit tests still run on hosts without unshare.
+    """
+    from aegis import sandbox as sandbox_module
+
+    package_dir = Path(__file__).resolve().parent
+    with tempfile.TemporaryDirectory(prefix="aegis-scan-") as tmp:
+        root = Path(tmp)
+        package = root / "aegis"
+        package.mkdir()
+        for name in _SANDBOX_SCAN_MODULES:
+            source = package_dir / name
+            if not source.is_file():
+                raise ToolError("PARSER_SANDBOX_FAILED", f"scanner module missing: {name}")
+            shutil.copy2(source, package / name)
+        (root / "input.txt").write_text(text, encoding="utf-8", errors="replace")
+        script = (
+            "import json, os, sys\n"
+            "sys.path.insert(0, os.getcwd())\n"
+            "from aegis.tools import scan_text\n"
+            "with open('input.txt', 'r', encoding='utf-8', errors='replace') as handle:\n"
+            "    data = handle.read()\n"
+            "print(json.dumps({'findings': scan_text(data)}))\n"
+        )
+        allow_insecure = sandbox_module.sandbox_mode() != "production"
+        try:
+            result = sandbox_module.run_sandboxed(
+                [sandbox_module.sandbox_python(), "-I", "-S", "-B", "-c", script],
+                cwd=root,
+                timeout_seconds=5,
+                network="none",
+                writable=False,
+                allow_insecure=allow_insecure,
+                seccomp=None,
+                max_output_bytes=2 * 1024 * 1024,
+                max_memory_mb=256,
+                max_cpu_seconds=5,
+                max_pids=32,
+            )
+        except sandbox_module.SandboxUnavailable as exc:
+            raise ToolError("PARSER_SANDBOX_UNAVAILABLE", f"{exc.code}: {exc.message}") from exc
+        if result.timed_out:
+            raise ToolError("PARSER_TIMEOUT", "static parser timed out in sandbox")
+        if result.exit_code != 0 or result.truncated:
+            raise ToolError(
+                "PARSER_SANDBOX_FAILED",
+                f"static parser child failed (exit={result.exit_code}, truncated={result.truncated})",
+            )
+        try:
+            payload = json.loads(result.stdout)
+            findings = payload.get("findings") if isinstance(payload, dict) else None
+            if not isinstance(findings, list):
+                raise ValueError("findings missing")
+        except (ValueError, TypeError) as exc:
+            raise ToolError("PARSER_SANDBOX_FAILED", "static parser returned invalid output") from exc
+        return findings
+
+
 def _code_scan(context: ToolContext, parameters: dict) -> dict:
     params = _check_params(parameters, {"asset": str, "path": str})
     asset = params["asset"]
@@ -605,7 +687,7 @@ def _code_scan(context: ToolContext, parameters: dict) -> dict:
     return {
         "asset": asset,
         "path": rel_path,
-        "findings": scan_text(text),
+        "findings": sandboxed_scan_text(text),
         "binary": False,
         "truncated": truncated,
         "bytes": len(data),
@@ -936,6 +1018,7 @@ __all__ = [
     "ToolRegistry",
     "default_registry",
     "scan_text",
+    "sandboxed_scan_text",
     "RULES",
     "RULESET_VERSION",
     "EXCLUDED_DIRS",

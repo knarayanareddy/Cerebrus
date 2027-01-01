@@ -10,6 +10,12 @@ test.describe("approvals", () => {
     await login(page, "approver");
     await openRoute(page, "#/approvals", "Approvals and actions");
     const card = page.locator(".sub-card").filter({ hasText: "act_pending" });
+    await expect(card).toBeVisible();
+    await expect(page.getByRole("cell", { name: "standard" })).toBeVisible();
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    expect(overflow).toBeLessThanOrEqual(1);
     await card.getByRole("button", { name: "Approve (queue job)" }).click();
     await expect(page.getByRole("status").first()).toContainText("Approval job");
     await expect(page.getByRole("heading", { name: "Signed approvals" })).toBeVisible();

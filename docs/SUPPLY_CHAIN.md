@@ -96,10 +96,16 @@ package is not gated locally to avoid a misleading low threshold.
   - `v1_state/` holds v1.0 finding and run documents without Wave 3 planner
     fields. They must load in current models and round-trip through the store.
   - `wave3_proof_harness.json` is a pre-Wave-4 `proof.harness` payload without
-    `contract_version`. Wave 4 deliberately tightened `verify_harness_payload()`
-    to require `contract_version == "aegis-proof-v1"`; legacy payloads fail
-    closed with `PROOF_CONTRACT_VERSION_INVALID` and are not re-verified under
-    the new contract. The fixture test pins that behavior.
+    `contract_version`. V3 Wave 1 bumped the contract to
+    `contract_version == "aegis-proof-v2"` (with `max_proof_level` and
+    `impact_capable` metadata); versionless payloads, older `aegis-proof-v1`
+    payloads and unknown versions fail closed with
+    `PROOF_CONTRACT_VERSION_INVALID` and are not re-verified under the new
+    contract. The compatibility fixture test pins the versionless case and the
+    proof contract tests pin v2 plus rejection of stale/unknown versions. Under
+    v2 the four investigation harnesses are non-impact-capable and their
+    `IMPACT_DEMONSTRATED` claims fail closed; only pinned `proof.lab_demo`
+    currently reaches impact.
 - Do not edit an old fixture to make a new release pass. When a format changes,
   add a new fixture and keep verifying the previous one.
 - Generated fixtures contain no real target data, keys or secrets.

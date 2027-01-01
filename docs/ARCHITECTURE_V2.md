@@ -38,7 +38,15 @@ Owned by Planner Runtime (`aegis/planner.py`, `aegis/frontier.py`,
     -> evidence links, tenant-scoped. Facts are immutable (no update path).
   - `PlannerState` helper if useful; no LLM calls.
 - `aegis/frontier.py`:
-  - `Frontier(store, *, now_fn=None, lease_seconds=60, max_attempts=3)`:
+  - **V3 update (2026-12-31):** see `docs/ARCHITECTURE_V3_ADDENDUM.md` for the
+    binding changes to this contract. `Frontier` now requires the store to
+    advertise `capabilities()` with `STORE_CAP_ATOMIC_CHANGE` (transactional
+    `atomic_change`) or raises `FrontierError("STORE_ATOMIC_CHANGE_REQUIRED")`;
+    the explicit single-process opt-in is `allow_process_local=True` and must
+    not be used for multi-worker deployments. Planner/frontier event failures
+    now write append-only `audit_gaps` markers, mark affected state
+    `audit_degraded` and surface degraded status in the run manifest/exit code.
+  - `Frontier(store, *, now_fn=None, lease_seconds=60, max_attempts=3, allow_process_local=False)`:
     `add_intent(goal_id=..., tenant_id=..., engagement_id=..., kind=..., tool=...,
     description=..., parameters=..., depends_on=[...]) -> dict` (Intent doc,
     validates depends_on exists in same scope, emits `intent.created`).
@@ -130,12 +138,18 @@ Owned by Active Tooling (`aegis/egress.py`, `aegis/sessions.py`, `aegis/tools.py
   version pins, risk tiers and fail-closed when binary absent; no shell=True; no
   new Python runtime dependencies. OpenAPI/Swagger/Postman intake as R1 data-only
   parser (bounded sizes, no network).
-- Proof harness generalization: keep existing `proof.lab_demo` behavior; add
-  reversible capability-scoped harnesses (in-band reflected canary, auth-diff/IDOR
-  oracle, canary SQL/XSS probes) gated by strong R3 approvals + two-actor
-  `record_proof()` (harness artifacts are on the trusted allowlist with the same
-  rule/asset/finding/cleanup checks); unsupported classes fail closed with
-  `PROOF_UNAVAILABLE`. The canary probe does not claim out-of-band callbacks.
+- Proof harness generalization (superseded by V3-01 on 2026-12-31; see
+  `docs/ARCHITECTURE_V3_ADDENDUM.md`): Wave 3 added reversible loopback
+  investigation harnesses (in-band reflected canary, auth-diff/IDOR, canary
+  SQL/XSS probes) gated by strong R3 approvals. Under current contract
+  `aegis-proof-v2` these four are `impact_capable=False`
+  (`xss_canary`/`reflected_canary`/`sql_canary` cap at `REPRODUCED`; `auth_diff`
+  caps at `CORROBORATED`) and `record_proof()` rejects their impact claims;
+  only pinned `proof.lab_demo` currently reaches `IMPACT_DEMONSTRATED`.
+  `aegis-proof-v1` payloads fail closed and unsupported classes fail closed with
+  `PROOF_UNAVAILABLE`. Browser-execution and two-identity IDOR impact oracles
+  remain deferred to V3-04/V3-06. The canary probe does not claim out-of-band
+  callbacks.
 - Scope/egress enforced at connection time including redirects and proxy traffic.
 
 ## Verification and honesty

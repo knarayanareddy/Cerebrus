@@ -20,6 +20,7 @@ from aegis.crypto import (
     SigningKey,
     aead_decrypt,
     derive_key,
+    ensure_native_crypto_ready,
     generate_signing_key,
     load_signing_key,
     save_signing_key,
@@ -28,6 +29,7 @@ from aegis.evidence import EvidenceStore
 from aegis.models import EXIT_INCOMPLETE, EXIT_INVALID, RoE, new_id, parse_ts, utc_now
 from aegis.roe import approve_roe, revoke_roe, roe_hash, verify_roe
 from aegis.runner import FileRunControl, run_scan
+from aegis.sandbox import SandboxUnavailable, ensure_sandbox_ready
 from aegis.scope import extract_host
 from aegis.store import Store
 from aegis.telemetry import Telemetry
@@ -1520,6 +1522,14 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else EXIT_INVALID
         return code
+    # Production preflight: fail closed when trusted local config requires
+    # native crypto or seccomp sandboxing but the host lacks it.  Development
+    # mode is a no-op so the pure-Python test path stays available.
+    try:
+        ensure_native_crypto_ready()
+        ensure_sandbox_ready()
+    except (CryptoError, SandboxUnavailable) as exc:
+        return _fail(f"runtime preflight failed: {getattr(exc, 'code', type(exc).__name__)}", EXIT_INVALID)
     try:
         if args.command == "scope":
             if args.scope_command == "init":

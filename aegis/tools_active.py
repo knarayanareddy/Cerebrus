@@ -48,7 +48,7 @@ LAB_MARKER = "AegisVulnLab/0.1"
 # Pinned sha256 of labs/vulnerable_app/app.py.  R3 proof actions carry this
 # hash (and the finding id) so an approval is bound to the exact lab source.
 # Update both constants deliberately if the lab app changes.
-LAB_APP_SHA256 = "dc467da1e2b4a52915c804e8cddd267b2c6ebe9e594e569b3bc16b28c156e40b"
+LAB_APP_SHA256 = "c8ac361333f504924917ee5231ba4e24fe1b188a737d72ba654695f159592c65"
 FINDING_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})

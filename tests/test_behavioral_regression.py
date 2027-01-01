@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from aegis.remediation import RemediationWorker
+from aegis.remediation import PatchConstraints, RemediationWorker
 from aegis.specialists import PatchSpecialist, SpecialistError
 from tests.test_remediation import LAB, LocalRunner, RemediationTestBase
 
@@ -218,6 +218,61 @@ class AdvisoryPatchSpecialistTests(RemediationTestBase):
         )
         self.assertEqual(record["patch_specialist"]["status"], "REJECTED")
         self.assertIn("SPECIALIST_DIFF_APPLY_FAILED", record["patch_specialist"]["reasons"])
+
+    def test_specialist_rejected_when_isolated_worktree_missing(self) -> None:
+        finding = self._validated_finding("AEGIS-XSS-001")
+        modified = self.original_text.replace("DEBUG = True", "DEBUG = False", 1)
+        worker = self._worker(self._real_diff(self.original_text, modified))
+        result = worker._review_specialist_proposal(
+            finding, self.original_text, "app.py", "rem_missing_worktree", worktree=None
+        )
+        self.assertEqual(result["status"], "REJECTED")
+        self.assertFalse(result["applied"])
+        self.assertIn("SPECIALIST_SANDBOX_UNAVAILABLE", result["reasons"])
+
+    def test_specialist_rejects_multi_file_bypass_attempt(self) -> None:
+        finding = self._validated_finding("AEGIS-XSS-001")
+        diff = (
+            "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n-DEBUG = True\n+DEBUG = False\n"
+            "--- a/other.py\n+++ b/other.py\n@@ -1,2 +1,2 @@\n-OLD = True\n+OLD = False\n"
+        )
+        reply = json.dumps({"root_cause": "r", "diff": diff})
+        worker = self._worker(reply)
+        worktree = Path(worker.work_root or tempfile.mkdtemp()) / "wt"
+        worktree.mkdir(parents=True, exist_ok=True)
+        result = worker._review_specialist_proposal(
+            finding, self.original_text, "app.py", "rem_multi_file", worktree=worktree
+        )
+        self.assertEqual(result["status"], "REJECTED")
+        self.assertFalse(result["applied"])
+        self.assertIn("SPECIALIST_TOO_MANY_FILES", result["reasons"])
+
+    def test_specialist_constraints_limit_llm_patch_size(self) -> None:
+        finding = self._validated_finding("AEGIS-XSS-001")
+        modified = self.original_text.replace("DEBUG = True", "DEBUG = False", 1)
+        worker = self._worker(
+            self._real_diff(self.original_text, modified),
+            constraints=PatchConstraints(max_new_lines=0),
+        )
+        worktree = Path(worker.work_root or tempfile.mkdtemp()) / "wt"
+        worktree.mkdir(parents=True, exist_ok=True)
+        result = worker._review_specialist_proposal(
+            finding, self.original_text, "app.py", "rem_size_limit", worktree=worktree
+        )
+        self.assertEqual(result["status"], "REJECTED")
+        self.assertFalse(result["applied"])
+        self.assertIn("TOO_MANY_NEW_LINES", result["reasons"])
+
+    def test_specialist_propose_writes_no_files_and_returns_only_proposal(self) -> None:
+        modified = self.original_text.replace("DEBUG = True", "DEBUG = False", 1)
+        reply = self._real_diff(self.original_text, modified)
+        with tempfile.TemporaryDirectory() as tmp:
+            before = sorted(Path(tmp).iterdir())
+            proposal = PatchSpecialist(_FakeGateway(reply)).propose(
+                {"finding_id": "f", "title": "t"}, self.original_text
+            )
+            self.assertEqual(set(proposal), {"root_cause", "diff"})
+            self.assertEqual(sorted(Path(tmp).iterdir()), before)
 
     def test_proposal_that_fails_sandbox_test_is_rejected(self) -> None:
         finding = self._validated_finding("AEGIS-XSS-001")

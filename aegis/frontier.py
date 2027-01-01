@@ -7,6 +7,7 @@ owner are rejected with ``STALE_FENCE`` and write nothing.
 """
 from __future__ import annotations
 
+import copy
 import threading
 from typing import Any, Callable
 
@@ -18,6 +19,12 @@ from aegis.models import (
     new_id,
     parse_ts,
     utc_now,
+)
+from aegis.store import (
+    STORE_CAP_ATOMIC_CHANGE,
+    AuditWriteError,
+    append_event_with_audit_gap,
+    audit_status as store_audit_status,
 )
 
 # Claim selection must be atomic across threads sharing one store in a process.
@@ -41,6 +48,20 @@ def _require_text(value: Any, code: str, field: str) -> str:
     return value
 
 
+def _supports_atomic_change(store: Any) -> bool:
+    """True only when the store advertises and implements atomic_change."""
+    caps_fn = getattr(store, "capabilities", None)
+    if not callable(caps_fn):
+        return False
+    try:
+        caps = caps_fn()
+    except Exception:
+        return False
+    return STORE_CAP_ATOMIC_CHANGE in set(caps or ()) and callable(
+        getattr(store, "atomic_change", None)
+    )
+
+
 class Frontier:
     """Persisted intent queue: add, claim, heartbeat, complete, fail, release."""
 
@@ -51,6 +72,7 @@ class Frontier:
         now_fn: Callable[[], Any] | None = None,
         lease_seconds: float = 60.0,
         max_attempts: int = 3,
+        allow_process_local: bool = False,
     ) -> None:
         if store is None or not hasattr(store, "put") or not hasattr(store, "get"):
             raise FrontierError("STORE_REQUIRED", "a document store is required")
@@ -58,10 +80,20 @@ class Frontier:
             raise FrontierError("INVALID_LEASE", "lease_seconds must be positive")
         if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
             raise FrontierError("INVALID_MAX_ATTEMPTS", "max_attempts must be >= 1")
+        if not isinstance(allow_process_local, bool):
+            raise FrontierError("INVALID_PROCESS_LOCAL_OPTION", "allow_process_local must be boolean")
         self.store = store
         self.now_fn = now_fn
         self.lease_seconds = float(lease_seconds)
         self.max_attempts = int(max_attempts)
+        self.allow_process_local = allow_process_local
+        self._atomic_capable = _supports_atomic_change(store)
+        if not self._atomic_capable and not allow_process_local:
+            raise FrontierError(
+                "STORE_ATOMIC_CHANGE_REQUIRED",
+                "store must advertise transactional atomic_change for multi-worker safety; "
+                "set allow_process_local=True only for an explicit single-process store",
+            )
 
     # -- time ----------------------------------------------------------------
 
@@ -88,9 +120,11 @@ class Frontier:
 
         return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
-    def _event(self, event_type: str, intent: dict, payload: dict) -> None:
+    def _event(self, event_type: str, intent: dict, payload: dict) -> str | None:
+        """Append a frontier event or return a durable audit-gap marker id."""
         try:
-            self.store.append_event(
+            return append_event_with_audit_gap(
+                self.store,
                 RunEvent(
                     event_id=new_id("evt"),
                     engagement_id=str(intent.get("engagement_id", "")),
@@ -100,11 +134,11 @@ class Frontier:
                     intent_id=str(intent.get("intent_id", "")),
                     actor={"kind": "system", "id": "aegis-frontier"},
                     payload=payload,
-                )
+                ),
+                source="aegis-frontier",
             )
-        except Exception:
-            # Event logging is auxiliary; state transitions are already durable.
-            pass
+        except AuditWriteError as exc:
+            raise FrontierError("AUDIT_WRITE_FAILED", str(exc)) from exc
 
     # -- helpers -------------------------------------------------------------
 
@@ -142,11 +176,18 @@ class Frontier:
         return out
 
     def _atomic_change(self, collection: str, choose: Callable[[list[dict]], tuple[str, dict, str, str] | None]) -> dict | None:
-        """Run a store-level atomic read-modify-write when the store supports it."""
-        atomic = getattr(self.store, "atomic_change", None)
-        if callable(atomic):
-            return atomic(collection, choose)
-        # Fallback for stores without a transaction primitive (single process).
+        """Run a store-level atomic read-modify-write.
+
+        Stores without the advertised transactional capability fail closed unless
+        the caller explicitly opted into a single-process fallback.
+        """
+        if self._atomic_capable:
+            return self.store.atomic_change(collection, choose)
+        if not self.allow_process_local:
+            raise FrontierError(
+                "STORE_ATOMIC_CHANGE_REQUIRED",
+                "store does not advertise transactional atomic_change",
+            )
         with _FRONTIER_LOCK:
             change = choose([d for d in self.store.list(collection) if isinstance(d, dict)])
             if change is None:
@@ -154,6 +195,136 @@ class Frontier:
             obj_id, data, tenant_id, engagement_id = change
             self.store.put(collection, obj_id, data, tenant_id=tenant_id, engagement_id=engagement_id)
             return data
+
+    def audit_status(self, tenant_id: str, engagement_id: str) -> dict:
+        """Durable audit-gap state for this frontier's scope."""
+        _require_text(tenant_id, "TENANT_REQUIRED", "tenant_id")
+        _require_text(engagement_id, "ENGAGEMENT_REQUIRED", "engagement_id")
+        try:
+            return store_audit_status(self.store, tenant_id=tenant_id, engagement_id=engagement_id)
+        except Exception as exc:
+            raise FrontierError("AUDIT_STATUS_UNAVAILABLE", f"cannot read audit gap state: {type(exc).__name__}") from exc
+
+    def _mark_audit_gap(self, intent_id: str, gap_id: str, *, fence_token: int | None = None) -> dict | None:
+        """Attach durable degraded-audit status to the intent document."""
+        def choose(docs: list[dict]) -> tuple[str, dict, str, str] | None:
+            current = next(
+                (doc for doc in docs if isinstance(doc, dict) and doc.get("intent_id") == intent_id),
+                None,
+            )
+            if current is None:
+                return None
+            if fence_token is not None and int(current.get("fence_token", 0) or 0) != int(fence_token):
+                return None
+            doc = dict(current)
+            doc["audit_degraded"] = True
+            gap_ids = list(doc.get("audit_gap_ids") or [])
+            if gap_id not in gap_ids:
+                gap_ids.append(gap_id)
+            doc["audit_gap_ids"] = gap_ids
+            return (intent_id, doc, str(doc.get("tenant_id", "")), str(doc.get("engagement_id", "")))
+
+        try:
+            return self._atomic_change("intents", choose)
+        except FrontierError:
+            raise
+        except Exception as exc:
+            raise FrontierError(
+                "AUDIT_GAP_MARKER_FAILED",
+                f"cannot persist degraded audit state: {type(exc).__name__}",
+            ) from exc
+
+    def _rollback_intent(
+        self,
+        intent_id: str,
+        previous: dict | None,
+        *,
+        expected_mutated: dict,
+    ) -> None:
+        """Undo an intent mutation only if the store still holds our exact write.
+
+        Replacing an existing intent uses a compare-and-swap through the store
+        so a concurrent claim/heartbeat/update is preserved.  A failed create is
+        deleted only when the stored document still equals the created document;
+        otherwise rollback fails closed with ``AUDIT_ROLLBACK_CONFLICT`` and
+        leaves the newer document intact.
+        """
+        tenant_id = str(expected_mutated.get("tenant_id", ""))
+        engagement_id = str(expected_mutated.get("engagement_id", ""))
+        try:
+            if previous is None:
+                delete = getattr(self.store, "delete", None)
+                if not callable(delete):
+                    raise FrontierError("AUDIT_ROLLBACK_FAILED", "store cannot delete intents")
+                lock = getattr(self.store, "_lock", None)
+                if lock is not None and hasattr(lock, "__enter__"):
+                    with lock:
+                        current = self.store.get("intents", intent_id)
+                        if current is None:
+                            return
+                        if current != expected_mutated:
+                            raise FrontierError(
+                                "AUDIT_ROLLBACK_CONFLICT",
+                                "intent changed concurrently; newer state preserved",
+                            )
+                        delete("intents", intent_id)
+                else:
+                    current = self.store.get("intents", intent_id)
+                    if current is None:
+                        return
+                    if current != expected_mutated:
+                        raise FrontierError(
+                            "AUDIT_ROLLBACK_CONFLICT",
+                            "intent changed concurrently; newer state preserved",
+                        )
+                    delete("intents", intent_id)
+                return
+
+            atomic = getattr(self.store, "atomic_change", None)
+            if self._atomic_capable and callable(atomic):
+                conflict: list[bool] = [False]
+
+                def choose(docs: list[dict]) -> tuple[str, dict, str, str] | None:
+                    current = next(
+                        (d for d in docs if isinstance(d, dict) and d.get("intent_id") == intent_id),
+                        None,
+                    )
+                    if current is None or current != expected_mutated:
+                        conflict[0] = True
+                        return None
+                    return (intent_id, copy.deepcopy(previous), tenant_id, engagement_id)
+
+                restored = atomic("intents", choose)
+                if conflict[0] or restored is None:
+                    raise FrontierError(
+                        "AUDIT_ROLLBACK_CONFLICT",
+                        "intent changed concurrently; newer state preserved",
+                    )
+                return
+
+            if not self.allow_process_local:
+                raise FrontierError(
+                    "STORE_ATOMIC_CHANGE_REQUIRED",
+                    "store does not advertise transactional atomic_change",
+                )
+            with _FRONTIER_LOCK:
+                current = self.store.get("intents", intent_id)
+                if current is None or current != expected_mutated:
+                    raise FrontierError(
+                        "AUDIT_ROLLBACK_CONFLICT",
+                        "intent changed concurrently; newer state preserved",
+                    )
+                self.store.put(
+                    "intents", intent_id, copy.deepcopy(previous),
+                    tenant_id=tenant_id, engagement_id=engagement_id,
+                )
+        except FrontierError:
+            raise
+        except Exception as exc:
+            raise FrontierError(
+                "AUDIT_ROLLBACK_FAILED",
+                f"cannot roll back unaudited intent state: {type(exc).__name__}",
+            ) from exc
 
     # -- execution idempotency records ---------------------------------------
 
@@ -292,12 +463,23 @@ class Frontier:
                     raise FrontierError("DEPENDENCY_NOT_FOUND", f"dependency not found in scope: {dep}")
             return (intent_id, doc, tenant_id, engagement_id)
 
-        self._atomic_change("intents", choose)
-        self._event(
-            "intent.created",
-            doc,
-            {"intent_id": intent_id, "goal_id": goal_id, "kind": kind, "depends_on": list(normalized_deps)},
-        )
+        written = self._atomic_change("intents", choose)
+        if isinstance(written, dict):
+            doc = written
+        try:
+            gap_id = self._event(
+                "intent.created",
+                doc,
+                {"intent_id": intent_id, "goal_id": goal_id, "kind": kind, "depends_on": list(normalized_deps)},
+            )
+            if gap_id is not None:
+                marked = self._mark_audit_gap(intent_id, gap_id)
+                if isinstance(marked, dict):
+                    doc = marked
+        except FrontierError as exc:
+            if exc.code == "AUDIT_WRITE_FAILED":
+                self._rollback_intent(intent_id, None, expected_mutated=doc)
+            raise
         return doc
 
     def _claimable(self, doc: dict, by_id: dict[str, dict], now_epoch: float) -> bool:
@@ -331,6 +513,8 @@ class Frontier:
         lease_expires = self._iso(now_epoch + self.lease_seconds)
         now_iso = utc_now()
 
+        previous_holder: list[dict | None] = [None]
+
         def choose(docs: list[dict]) -> tuple[str, dict, str, str] | None:
             scoped = [
                 doc for doc in docs
@@ -357,22 +541,38 @@ class Frontier:
                 new_doc["lease_expires_at"] = lease_expires
                 new_doc["status"] = "CLAIMED"
                 new_doc["updated_at"] = now_iso
+                previous_holder[0] = dict(doc)
                 return (str(new_doc["intent_id"]), new_doc, tenant_id, engagement_id)
             return None
 
         doc = self._atomic_change("intents", choose)
         if doc is None:
             return None
-        self._event(
-            "intent.claimed",
-            doc,
-            {
-                "intent_id": doc["intent_id"],
-                "worker_id": worker_id,
-                "fence_token": doc["fence_token"],
-                "attempt": doc["attempts"],
-            },
-        )
+        mutated_doc = doc
+        try:
+            gap_id = self._event(
+                "intent.claimed",
+                doc,
+                {
+                    "intent_id": doc["intent_id"],
+                    "worker_id": worker_id,
+                    "fence_token": doc["fence_token"],
+                    "attempt": doc["attempts"],
+                },
+            )
+            if gap_id is not None:
+                marked = self._mark_audit_gap(
+                    str(doc["intent_id"]), gap_id, fence_token=int(doc.get("fence_token", 0) or 0)
+                )
+                if isinstance(marked, dict):
+                    doc = marked
+        except FrontierError as exc:
+            if exc.code == "AUDIT_WRITE_FAILED":
+                self._rollback_intent(
+                    str(mutated_doc["intent_id"]), previous_holder[0],
+                    expected_mutated=mutated_doc,
+                )
+            raise
         return doc
 
     def _check_current(self, doc: dict | None, worker_id: str, fence_token: int, now_epoch: float) -> dict:
@@ -427,9 +627,12 @@ class Frontier:
         now_epoch = self._now_epoch()
         now_iso = utc_now()
 
+        previous_holder: list[dict | None] = [None]
+
         def choose(docs: list[dict]) -> tuple[str, dict, str, str]:
             current = self._find_scoped(docs, intent_id, tenant_id, engagement_id)
             current = self._check_current(current, worker_id, fence_token, now_epoch)
+            previous_holder[0] = dict(current)
             doc = dict(current)
             doc["status"] = status
             doc["lease_owner"] = None
@@ -444,17 +647,29 @@ class Frontier:
         doc = self._atomic_change("intents", choose)
         if doc is None:
             raise FrontierError("STALE_FENCE", "worker no longer owns this intent")
-        self._event(
-            event_type,
-            doc,
-            {
-                "intent_id": intent_id,
-                "worker_id": worker_id,
-                "fence_token": fence_token,
-                "status": status,
-                "reason": reason,
-            },
-        )
+        mutated_doc = doc
+        try:
+            gap_id = self._event(
+                event_type,
+                doc,
+                {
+                    "intent_id": intent_id,
+                    "worker_id": worker_id,
+                    "fence_token": fence_token,
+                    "status": status,
+                    "reason": reason,
+                },
+            )
+            if gap_id is not None:
+                marked = self._mark_audit_gap(intent_id, gap_id, fence_token=fence_token)
+                if isinstance(marked, dict):
+                    doc = marked
+        except FrontierError as exc:
+            if exc.code == "AUDIT_WRITE_FAILED":
+                self._rollback_intent(
+                    intent_id, previous_holder[0], expected_mutated=mutated_doc
+                )
+            raise
         return doc
 
     def complete(self, intent_id: str, worker_id: str, fence_token: int, result: Any = None, *, tenant_id: str | None = None, engagement_id: str | None = None) -> dict:
@@ -473,9 +688,12 @@ class Frontier:
         now_epoch = self._now_epoch()
         now_iso = utc_now()
 
+        previous_holder: list[dict | None] = [None]
+
         def choose(docs: list[dict]) -> tuple[str, dict, str, str]:
             current = self._find_scoped(docs, intent_id, tenant_id, engagement_id)
             current = self._check_current(current, worker_id, fence_token, now_epoch)
+            previous_holder[0] = dict(current)
             doc = dict(current)
             doc["status"] = "PENDING"
             doc["lease_owner"] = None
@@ -486,11 +704,23 @@ class Frontier:
         doc = self._atomic_change("intents", choose)
         if doc is None:
             raise FrontierError("STALE_FENCE", "worker no longer owns this intent")
-        self._event(
-            "intent.released",
-            doc,
-            {"intent_id": intent_id, "worker_id": worker_id, "fence_token": fence_token},
-        )
+        mutated_doc = doc
+        try:
+            gap_id = self._event(
+                "intent.released",
+                doc,
+                {"intent_id": intent_id, "worker_id": worker_id, "fence_token": fence_token},
+            )
+            if gap_id is not None:
+                marked = self._mark_audit_gap(intent_id, gap_id, fence_token=fence_token)
+                if isinstance(marked, dict):
+                    doc = marked
+        except FrontierError as exc:
+            if exc.code == "AUDIT_WRITE_FAILED":
+                self._rollback_intent(
+                    intent_id, previous_holder[0], expected_mutated=mutated_doc
+                )
+            raise
         return doc
 
     def summary(self, tenant_id: str, engagement_id: str) -> dict:
@@ -538,12 +768,15 @@ class Frontier:
                             expired = True
                         if expired:
                             blocked.append({"intent_id": doc.get("intent_id"), "reason": "MAX_ATTEMPTS"})
+            audit = self.audit_status(tenant_id, engagement_id)
             return {
                 "tenant_id": tenant_id,
                 "engagement_id": engagement_id,
                 "counts": counts,
                 "total": len(docs),
                 "blocked": blocked,
+                "audit_degraded": audit["audit_degraded"],
+                "audit_gap_ids": audit["audit_gap_ids"],
             }
 
     def intent_graph(self, tenant_id: str, engagement_id: str, goal_id: str | None = None) -> dict:

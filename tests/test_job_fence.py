@@ -208,7 +208,10 @@ class SchemaAndApiTests(unittest.TestCase):
         ):
             self.assertIn(needle, sql)
         versions = [version for version, _ in _MIGRATIONS]
-        self.assertEqual(versions, ["0001", "0002"])
+        self.assertEqual(versions[:2], ["0001", "0002"])
+        self.assertIn("0003", versions)
+        self.assertIn("0004", versions)
+        self.assertNotIn("0005", versions)
         self.assertTrue(all(p.is_file() for _, p in _MIGRATIONS))
 
     def test_store_api_smoke(self) -> None:

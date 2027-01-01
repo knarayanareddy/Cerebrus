@@ -255,3 +255,84 @@ was executed against a real PostgreSQL/nginx/container stack in this VM. Run
 and record each drill before a production claim. Local SQLite-only chaos and
 backup/restore evidence is recorded in `docs/DRILLS.md` and is not a substitute
 for the live stack drills.
+
+## 9. V3 audit gaps, manifests and store capability
+
+See `docs/ARCHITECTURE_V3_ADDENDUM.md` for the binding V3 Wave 1 contract.
+
+- **Audit gaps are durable and append-only.** If a planner/frontier event cannot
+  be written, the engine writes a redacted marker to the `audit_gaps` collection
+  and marks affected goals, facts and intents `audit_degraded` with
+  `audit_gap_ids`/missing-event metadata where applicable. Normal store
+  update/delete calls, SQLite guards and PostgreSQL triggers
+  (`migrations/0005_audit_gaps_append_only.sql`) reject modifying or deleting
+  markers. If both the event and the marker fail, the operation fails closed
+  with `AUDIT_WRITE_FAILED`. Goal transitions never roll back after an event
+  commits; other rollback is conditional compare-and-swap (guarded delete for
+  failed creates) and refuses with `AUDIT_ROLLBACK_CONFLICT` if a newer writer
+  changed the document. If a finalize event fails, runner outputs are rewritten
+  as audit-degraded incomplete or FAILED/incomplete so nothing stays falsely
+  clean on disk.
+- **Run manifests and exit status.** `run-manifest.json` now includes
+  `audit_degraded` (boolean), `audit_gap_ids` (string array), `audit_gaps`
+  (object array) and `audit_status_error` (string). A run in a scope with an
+  existing audit gap is incomplete: the manifest, findings JSON and SARIF input
+  carry degraded/incomplete status and the process exits with `EXIT_INCOMPLETE`
+  (6), including non-autonomous scans. A clean run keeps its normal exit code.
+- **Store capability.** `Frontier` requires the store to advertise
+  `capabilities()` containing `atomic_change` (transactional, cross-process
+  read-modify-write over a trusted store; `Frontier` callers enforce
+  tenant/engagement scope, and the PostgreSQL implementation checks an active
+  job fence in the same transaction). If the
+  capability is missing, construction fails closed with
+  `FrontierError("STORE_ATOMIC_CHANGE_REQUIRED")`. `allow_process_local=True` is
+  an explicit single-process development/test opt-in only; do not enable it for
+  multi-worker or multi-replica deployments. SQLite `Store` and PostgreSQL
+  `PostgresStore` advertise the capability; PostgreSQL concurrency tests run in
+  the PostgreSQL CI job and remain unverified on a host without PostgreSQL.
+- **Reconciliation cap (no automatic clean-up).** Wave 1 has no automatic
+  acknowledgement or expiry path; one gap permanently marks later runs in that
+  tenant/engagement scope degraded. Operators must not delete or edit markers.
+  Record manual reconciliation in the incident record and preserve the
+  append-only markers until an append-only acknowledgement feature is added.
+  This permanent-degradation behavior is a documented cap, not a clean scope
+  claim.
+
+## V3 Wave 2 production-mode settings (unverified in the local VM)
+
+These settings were added by the partial V3 Wave 2 runtime slice. The worker,
+proxy and browser images were **not built or run in this VM**; the positive
+native-crypto and TLS MITM paths were **not run** because `cryptography` is not
+installed here. Treat all of them as unverified until CI builds the images.
+
+- `AEGIS_REQUIRE_NATIVE_CRYPTO=1` (worker image only): signing and AEAD refuse
+  the pure-Python backend and fail closed when native `cryptography` is absent
+  (`PURE_BACKEND_FORBIDDEN` / `MITM_CRYPTO_UNAVAILABLE`). The default CLI scan
+  does not set this variable and keeps the lazy pure-Python fallback.
+- `AEGIS_SANDBOX_MODE=production` (worker image only): the sandbox forces the
+  `aegis-seccomp-v1` profile and forbids `allow_insecure`/`rlimit-only`
+  fallback; it fails closed when namespaces or seccomp install are unavailable.
+  `development` keeps the previous explicit opt-in behavior.
+- `AEGIS_PROXY_CONNECT_MODE=mitm|refuse` (proxy; default `mitm`): `mitm`
+  terminates `CONNECT` with an ephemeral CA and fails closed when
+  `cryptography` is absent; `refuse` restores `PROXY_CONNECT_UNSUPPORTED`.
+- `AEGIS_PROXY_CA_PEM_PATH` (proxy): where the public ephemeral CA PEM is
+  written. Import that PEM into the browser/operator trust store before using
+  `CONNECT` interception; remove it when the proxy stops. Never import the CA
+  private key (it stays in memory only).
+- **Encryption-at-rest compatibility (AS2-5 cap):** in production mode only
+  `aegis-aead-v2-native` blobs decrypt. Legacy `AEGIS1` and
+  `aegis-aead-v2-pure` blobs are refused with `PURE_BACKEND_FORBIDDEN`; no
+  migration helper exists yet. Re-encrypt or rekey stored evidence with the
+  native backend before enabling `AEGIS_REQUIRE_NATIVE_CRYPTO=1` on an
+  existing deployment.
+- **Semgrep provenance (PR2-3 cap):** the default `semgrep.scan` argv uses the
+  registry config `p/security-audit`, which is an unpinned external input. The
+  local file `deploy/docker/tools/semgrep-rules/taint-rules.yml` is an
+  unexecuted draft rule pack and is not wired to any runtime argv or digest.
+- **Tool and browser caps:** Nuclei/sqlmap/Semgrep/nmap wrappers and fail-closed
+  parsers exist, but real tool binaries and tool container images are metadata
+  only in this VM and were not run/built; the tool container manifests are not
+  wired as a default Compose path. `browser.session` needs an external
+  `BROWSER_DRIVER` (draft browser container unbuilt/unverified), and the proxy
+  `CONNECT` TLS MITM path is unverified against real certificates locally.

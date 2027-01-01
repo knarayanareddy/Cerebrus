@@ -91,6 +91,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"--from-literal=POSTGRES_DB=aegis",
                 f"--from-literal=POSTGRES_PASSWORD={db_password}",
                 f"--from-literal=AEGIS_DATABASE_URL=postgresql://aegis:{db_password}@postgres:5432/aegis?sslmode=disable",
+                "--from-literal=AEGIS_BOOTSTRAP_ADMIN_USER=admin",
                 f"--from-literal=AEGIS_BOOTSTRAP_ADMIN_PASSWORD={admin_password}",
                 f"--from-file=operator.key={key_path}",
                 "--dry-run=client", "-o", "yaml",

@@ -22,6 +22,13 @@ upgrade, rollback and backup/restore procedures and the recorded V2-06 cap; see
 retention jobs and TLS. Wave 4 assets (MFA migration 0004, TLS example, metrics token,
 retention/key-rotation scripts) are tested locally only and are **unverified** in a live stack here.
 
+V4-03 sandbox boundary, backend selection (`AEGIS_SANDBOX_BACKEND` /
+`AEGIS_SANDBOX_IMAGE`) and the AppArmor/SELinux scope decision are in
+[`deploy/security/README.md`](security/README.md). CI job `sandbox-adversarial`
+is defined to run real Linux preflight/adversarial checks and rootless
+Podman/gVisor container checks; those container runs and the workflow itself
+were not executed in this VM.
+
 ## Components
 
 | Component | Image / source | Notes |

@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 from aegis.scope import parse_url
 from aegis.sandbox import SandboxError, SandboxUnavailable, run_sandboxed
+from aegis.tool_parsers import TOOL_PARSERS, parse_tool_output, record_tool_coverage
 from aegis.tools import ToolContext, ToolError, _asset_root, _check_params, _manifest
 
 # Indirection points so tests can inject a fake binary/runner.
@@ -233,10 +234,31 @@ def _run_tool(context: ToolContext, name: str, params: dict) -> dict:
         raise ToolError(exc.code, exc.message) from exc
     except ValueError as exc:
         raise ToolError("SANDBOX_ERROR", str(exc)[:200]) from exc
+    parsed = parse_tool_output(
+        name,
+        result.stdout,
+        asset=str(params.get("asset") or ""),
+        timed_out=bool(result.timed_out),
+        truncated=bool(result.truncated),
+    )
+    asset = str(params.get("asset") or "")
+    if asset and context.store is not None:
+        try:
+            record_tool_coverage(
+                context.store,
+                engagement_id=context.engagement_id,
+                tenant_id=getattr(context, "tenant_id", "default") or "default",
+                run_id=str(getattr(context, "run_id", "") or f"tool:{name}"),
+                asset=asset,
+                parsed=parsed,
+            )
+        except Exception as exc:
+            raise ToolError("AUDIT_WRITE_FAILED", f"tool parser coverage write failed: {type(exc).__name__}") from exc
     return {
         "tool": name,
         "binary": spec["binary"],
         "pinned_version": spec["pinned_version"],
+        "parser_version": TOOL_PARSERS[name][0],
         "argv": argv[:1] + [a if a not in params.values() else "<redacted-arg>" for a in argv[1:]],
         "exit_code": int(result.exit_code),
         "timed_out": bool(result.timed_out),
@@ -246,6 +268,7 @@ def _run_tool(context: ToolContext, name: str, params: dict) -> dict:
         "backend": result.backend,
         "network": result.network,
         "cleanup": result.cleanup,
+        "parsed": parsed,
     }
 
 
@@ -334,4 +357,4 @@ def register_manifest_tools(registry: Any) -> None:
     )
 
 
-__all__ = ["MANIFEST_TOOL_SPECS", "build_argv", "register_manifest_tools"]
+__all__ = ["MANIFEST_TOOL_SPECS", "TOOL_PARSERS", "build_argv", "register_manifest_tools"]

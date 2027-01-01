@@ -26,10 +26,11 @@ Optional hardening (opt-in, fail closed when requested but unavailable):
   exercised in this VM.
 - ``run_rootless_sandboxed`` / ``build_rootless_command`` run in rootless
   podman, optionally under the gVisor ``runsc`` runtime.  Missing podman or
-  runsc, or a loopback-network request, fails closed.  Neither the seccomp
-  profile nor the rootless/gVisor runner was executed in this VM (no runtime
-  or container engine present); structural tests cover the builders and
-  fail-closed paths only.
+  runsc, or a loopback-network request, fails closed.  Production selects the
+  backend with ``AEGIS_SANDBOX_BACKEND`` and ``AEGIS_SANDBOX_IMAGE``; startup
+  preflight probes the selected backend.  Local Linux real-unshare adversarial
+  tests run here; rootless Podman/gVisor container execution is gated in CI
+  (not run in this VM because podman/runsc are absent).
 """
 from __future__ import annotations
 
@@ -62,6 +63,199 @@ UNSHARE_BIN = "unshare"
 HELPER_SETUP_EXIT = 97
 HELPER_SETUP_MARKER = "AEGIS_SANDBOX_SETUP_ERROR:"
 SECCOMP_PROFILE = "aegis-seccomp-v1"
+# Trusted local deployment mode.  ``AEGIS_SANDBOX_MODE=production`` (set by the
+# worker image and Kubernetes manifests) forces the namespace sandbox plus the
+# built-in seccomp profile and forbids the insecure rlimit-only fallback.
+# Development mode (the default when unset) keeps the historical defaults so
+# direct callers can request ``seccomp=True`` or the explicit ``allow_insecure``
+# fallback.  Neither value is read from job payloads, tool parameters or model
+# output.
+SANDBOX_MODE_ENV = "AEGIS_SANDBOX_MODE"
+SANDBOX_MODES = ("production", "development")
+# Trusted local backend selection.  ``unshare`` uses the in-process namespace
+# helper plus the built-in seccomp profile.  The rootless backends run the R0/R1
+# child inside a rootless Podman container; ``rootless-gvisor`` adds runsc.
+SANDBOX_BACKEND_ENV = "AEGIS_SANDBOX_BACKEND"
+SANDBOX_BACKENDS = ("unshare", "rootless-podman", "rootless-gvisor")
+SANDBOX_IMAGE_ENV = "AEGIS_SANDBOX_IMAGE"
+# Optional trusted interpreter path/name executed inside the sandbox rootfs or
+# container image.  Defaults to "python3" so host-specific paths such as a
+# GitHub Actions toolcache or a virtualenv are never used after pivot/container
+# entry.
+SANDBOX_PYTHON_ENV = "AEGIS_SANDBOX_PYTHON"
+CONTAINER_PATH = "/usr/local/bin:/usr/local/sbin:/usr/bin:/bin"
+
+
+def sandbox_python() -> str:
+    value = os.environ.get(SANDBOX_PYTHON_ENV, "").strip()
+    return value or "python3"
+
+
+def _container_env(env: dict | None) -> dict[str, str]:
+    clean = _base_env(env)
+    clean["PATH"] = CONTAINER_PATH
+    return clean
+
+
+def sandbox_mode() -> str:
+    """Return the trusted local sandbox mode; unknown values fail closed."""
+    value = os.environ.get(SANDBOX_MODE_ENV, "").strip().lower()
+    if not value:
+        return "development"
+    if value not in SANDBOX_MODES:
+        raise SandboxUnavailable("SANDBOX_MODE_INVALID", value)
+    return value
+
+
+def sandbox_backend() -> str:
+    """Return the trusted local sandbox backend; unknown values fail closed."""
+    value = os.environ.get(SANDBOX_BACKEND_ENV, "").strip().lower()
+    if not value:
+        return "unshare"
+    if value not in SANDBOX_BACKENDS:
+        raise SandboxUnavailable("SANDBOX_BACKEND_INVALID", value)
+    return value
+
+
+def sandbox_image() -> str:
+    """Return the trusted container image for rootless backends, or empty."""
+    return os.environ.get(SANDBOX_IMAGE_ENV, "").strip()
+
+
+def _require_container_prerequisites(backend: str) -> str:
+    """Fail closed unless the selected rootless container runtime is usable."""
+    if backend not in ("rootless-podman", "rootless-gvisor"):
+        raise SandboxUnavailable("SANDBOX_BACKEND_INVALID", backend)
+    image = sandbox_image()
+    if not image:
+        raise SandboxUnavailable(
+            "SANDBOX_IMAGE_REQUIRED",
+            "rootless container sandbox requires AEGIS_SANDBOX_IMAGE",
+        )
+    if backend == "rootless-gvisor" and not shutil.which("runsc"):
+        raise SandboxUnavailable("GVISOR_UNAVAILABLE", "runsc binary not found")
+    if not shutil.which("podman"):
+        raise SandboxUnavailable(
+            "CONTAINER_RUNTIME_UNAVAILABLE",
+            "rootless container backend requires podman; refusing to substitute rootful docker",
+        )
+    return image
+
+
+def isolation_policy() -> dict:
+    """Report the effective sandbox policy (no secrets)."""
+    try:
+        mode = sandbox_mode()
+        backend = sandbox_backend()
+    except SandboxUnavailable:
+        return {
+            "mode": "invalid",
+            "backend": "invalid",
+            "seccomp_required": True,
+            "insecure_fallback_allowed": False,
+        }
+    production = mode == "production"
+    return {
+        "mode": mode,
+        "backend": backend,
+        "image_configured": bool(sandbox_image()),
+        "seccomp_required": production,
+        "insecure_fallback_allowed": not production,
+    }
+
+
+_ISOLATION_PROBE_CODE = (
+    "import ctypes, os\n"
+    "marker = os.path.exists('/work/marker.txt')\n"
+    "status = open('/proc/self/status', encoding='ascii', errors='replace').read()\n"
+    "seccomp = next((int(line.split()[1]) for line in status.splitlines() if line.startswith('Seccomp:')), -1)\n"
+    "libc = ctypes.CDLL(None, use_errno=True)\n"
+    "libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]\n"
+    "rc = libc.mount(None, b'/tmp/aegis-x', b'tmpfs', 0, None)\n"
+    "errno = ctypes.get_errno()\n"
+    "denied = rc == -1 and errno in (1, 13, 38)\n"
+    "print('AEGIS_SANDBOX_OK' if marker and denied and seccomp == 2 else f'AEGIS_SANDBOX_WEAK:{marker}:{rc}:{errno}:seccomp={seccomp}')\n"
+)
+
+
+def probe_sandbox_isolation() -> tuple[bool, str]:
+    """Actually execute a tiny isolated child to prove isolation and seccomp.
+
+    Returns ``(ok, detail)``.  The child must see its copied marker inside
+    ``/work``, must get EPERM/EACCES/ENOSYS when it attempts a seccomp-blocked
+    ``mount`` call, and must report ``Seccomp: 2`` (filter mode active) from
+    ``/proc/self/status``.  Any missing runtime capability returns False; it
+    never allows a silent fallback.  The target uses ``python3`` from the
+    sandbox rootfs/image, never a host-only interpreter path.
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="aegis-sb-preflight-"))
+    try:
+        (tmp / "marker.txt").write_text("probe", encoding="utf-8")
+        code = _ISOLATION_PROBE_CODE
+        try:
+            result = run_sandboxed(
+                [sandbox_python(), "-I", "-S", "-B", "-c", code],
+                cwd=tmp,
+                timeout_seconds=10,
+                network="none",
+                writable=False,
+                seccomp=True,
+                allow_insecure=False,
+            )
+        except SandboxUnavailable as exc:
+            return False, f"{exc.code}: {exc.message}"
+        ok = result.exit_code == 0 and "AEGIS_SANDBOX_OK" in result.stdout and not result.timed_out
+        detail = result.stdout.strip() or result.stderr.strip()[-200:]
+        return ok, detail
+    except Exception as exc:  # fail closed on any probe error
+        return False, f"{type(exc).__name__}: {str(exc)[:200]}"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def ensure_sandbox_ready() -> None:
+    """Fail closed at process startup when production sandboxing is unavailable.
+
+    Development mode is a no-op.  In production mode the process must be on
+    Linux with ``unshare`` available, a usable built-in seccomp-bpf profile and
+    a passing isolated self-test; otherwise startup raises ``SandboxUnavailable``
+    before any R2/R3 work can run with a weaker fallback.  This is trusted local
+    configuration (``AEGIS_SANDBOX_MODE``), never selected by job payloads or
+    model output.
+    """
+    mode = sandbox_mode()
+    if mode != "production":
+        return
+    if platform.system() != "Linux":
+        raise SandboxUnavailable(
+            "SANDBOX_PLATFORM_UNSUPPORTED",
+            "production sandbox requires Linux",
+        )
+    backend = sandbox_backend()
+    if backend == "unshare":
+        if not shutil.which(UNSHARE_BIN):
+            raise SandboxUnavailable(
+                "SANDBOX_UNAVAILABLE",
+                "unshare binary not found",
+            )
+        if not seccomp_available():
+            raise SandboxUnavailable(
+                "SECCOMP_UNAVAILABLE",
+                "seccomp-bpf profile is not available for this host or architecture",
+            )
+    else:
+        _require_container_prerequisites(backend)
+        if not seccomp_available():
+            raise SandboxUnavailable(
+                "SECCOMP_UNAVAILABLE",
+                "seccomp-bpf is not available for this host or architecture",
+            )
+    ok, detail = probe_sandbox_isolation()
+    if not ok:
+        raise SandboxUnavailable(
+            "SANDBOX_SELFTEST_FAILED",
+            f"isolated sandbox self-test failed: {detail}",
+        )
 # Blocked syscall numbers per architecture for the built-in profile.  The list
 # mirrors the privileged/escape-relevant syscalls used by the threat model.
 _SECCOMP_BLOCKED: dict[str, tuple[int, ...]] = {
@@ -157,6 +351,7 @@ class SandboxResult:
     truncated: bool
     cleanup: str
     seccomp: str = "disabled"
+    isolation_mode: str = "development"
 
     def to_dict(self) -> dict:
         return {
@@ -170,6 +365,7 @@ class SandboxResult:
             "truncated": self.truncated,
             "cleanup": self.cleanup,
             "seccomp": self.seccomp,
+            "isolation_mode": self.isolation_mode,
         }
 
 
@@ -637,8 +833,9 @@ def _run_unshare_sandbox(
         if proc.returncode not in (0, None) and not out and err.lstrip().startswith("unshare:"):
             detail = err.strip().splitlines()[-1][:200] if err.strip() else "unshare failed"
             raise SandboxUnavailable("SANDBOX_UNAVAILABLE", "unshare failed to start: " + detail)
-        if proc.returncode not in (0, None) and not out and not err and not timed_out:
-            raise SandboxUnavailable("SANDBOX_UNAVAILABLE", "unshare failed to start")
+        # A child that exits nonzero with no output is a child crash, not a
+        # failure to start unshare; only an explicit unshare error line or
+        # helper setup marker means the sandbox itself could not start.
         if timed_out and not err and not out and proc.returncode in (1, 126, 127):
             raise SandboxUnavailable("SANDBOX_UNAVAILABLE", "unshare failed to start")
         return SandboxResult(
@@ -723,7 +920,7 @@ def run_sandboxed(
     max_cpu_seconds: int = 30,
     max_pids: int = 64,
     allow_insecure: bool = False,
-    seccomp: bool = False,
+    seccomp: bool | None = None,
 ) -> SandboxResult:
     """Run ``argv`` inside a Linux namespace sandbox.
 
@@ -732,7 +929,23 @@ def run_sandboxed(
     rlimits runs and the result is labelled ``backend="rlimit-only"``).
     ``seccomp=True`` requests the built-in filter: it fails closed when
     unavailable and ``allow_insecure`` never bypasses a requested filter.
+
+    ``seccomp=None`` (the default) resolves from trusted local mode
+    (``AEGIS_SANDBOX_MODE``): production forces the seccomp profile and forbids
+    ``allow_insecure``; development keeps the filter off unless requested.
     """
+    mode = sandbox_mode()
+    production = mode == "production"
+    backend = sandbox_backend()
+    if production:
+        if allow_insecure:
+            raise SandboxUnavailable(
+                "SANDBOX_INSECURE_FORBIDDEN",
+                "production mode forbids the rlimit-only fallback",
+            )
+        seccomp_requested = True
+    else:
+        seccomp_requested = bool(seccomp)
     if not isinstance(argv, (list, tuple)) or not argv or not all(isinstance(a, str) and a for a in argv):
         raise ValueError("argv must be a non-empty list of strings")
     if network not in ("none", "loopback"):
@@ -748,13 +961,40 @@ def run_sandboxed(
         raise ValueError("max_output_bytes must be positive")
     clean_env = _base_env(env)
     argv_list = list(argv)
-    if seccomp and not seccomp_available():
+    if backend != "unshare":
+        # Rootless Podman/gVisor runs the child in a container instead of the
+        # host namespace helper.  The image and runtime are trusted local
+        # configuration, and missing prerequisites fail closed.
+        if production and not seccomp_available():
+            raise SandboxUnavailable(
+                "SECCOMP_UNAVAILABLE",
+                "seccomp-bpf is not available for this host or architecture",
+            )
+        image = _require_container_prerequisites(backend)
+        result = run_rootless_sandboxed(
+            argv_list,
+            image=image,
+            cwd=cwd_resolved,
+            env=clean_env,
+            stdin=stdin,
+            timeout_seconds=timeout,
+            network=network,
+            writable=bool(writable),
+            max_output_bytes=int(max_output_bytes),
+            max_memory_mb=int(max_memory_mb),
+            max_cpu_seconds=int(max_cpu_seconds),
+            max_pids=int(max_pids),
+            gvisor=(backend == "rootless-gvisor"),
+        )
+        result.isolation_mode = mode
+        return result
+    if seccomp_requested and not seccomp_available():
         raise SandboxUnavailable(
             "SECCOMP_UNAVAILABLE",
             "seccomp-bpf profile is not available for this host or architecture",
         )
     try:
-        return _run_unshare_sandbox(
+        result = _run_unshare_sandbox(
             argv_list,
             cwd=cwd_resolved,
             env=clean_env,
@@ -766,14 +1006,16 @@ def run_sandboxed(
             max_memory_mb=int(max_memory_mb),
             max_cpu_seconds=int(max_cpu_seconds),
             max_pids=int(max_pids),
-            seccomp=bool(seccomp),
+            seccomp=bool(seccomp_requested),
         )
+        result.isolation_mode = mode
+        return result
     except SandboxError:
         raise
     except SandboxUnavailable:
-        if not allow_insecure or seccomp:
+        if production or not allow_insecure or seccomp_requested:
             raise
-        return _run_insecure_fallback(
+        result = _run_insecure_fallback(
             argv_list,
             cwd=cwd_resolved,
             env=clean_env,
@@ -785,6 +1027,8 @@ def run_sandboxed(
             max_cpu_seconds=int(max_cpu_seconds),
             max_pids=int(max_pids),
         )
+        result.isolation_mode = mode
+        return result
 
 
 def probe_sandbox() -> dict:
@@ -801,7 +1045,7 @@ def probe_sandbox() -> dict:
         )
         try:
             result = run_sandboxed(
-                ["/usr/bin/python3", "-I", "-S", "-B", "-c", code],
+                [sandbox_python(), "-I", "-S", "-B", "-c", code],
                 cwd=tmp,
                 timeout_seconds=10,
                 network="none",
@@ -824,20 +1068,61 @@ def probe_sandbox() -> dict:
 
 
 def _prepare_container_work_copy(cwd: str | Path) -> tuple[Path, Path]:
-    """Copy a source tree to a disposable directory for writable containers.
+    """Copy a source tree to a disposable directory for container backends.
 
-    Symlinks are skipped (never copied) and the original tree is never mounted
-    read-write.  Returns ``(work_copy, host_workdir)``.
+    Both read-only and writable container runs use a disposable copy so a
+    private 0700 host workdir owned by the runner is readable by container uid
+    65534.  Symlinks are skipped (never copied), the original tree is never
+    mounted, and the unshare copy limits (2000 files / 32 MB) are enforced.
+    Returns ``(work_copy, host_workdir)``.
     """
     work_copy = Path(tempfile.mkdtemp(prefix="aegis-container-work-"))
     host_workdir = work_copy / "work"
     src = Path(cwd).resolve()
 
     def _skip_symlinks(directory: str, names: list[str]) -> list[str]:
-        return [name for name in names if (Path(directory) / name).is_symlink()]
+        skipped = []
+        for name in names:
+            path = Path(directory) / name
+            if path.is_symlink() or (path.is_dir() and name in EXCLUDED_COPY_DIRS):
+                skipped.append(name)
+        return skipped
 
-    shutil.copytree(src, host_workdir, symlinks=False, ignore=_skip_symlinks)
-    # The container runs as uid 65534; make the disposable copy writable.
+    files = 0
+    total = 0
+    bounded = False
+    for base, dirs, names in os.walk(src, followlinks=False):
+        dirs[:] = [
+            d for d in dirs
+            if d not in EXCLUDED_COPY_DIRS and not (Path(base) / d).is_symlink()
+        ]
+        for name in names:
+            path = Path(base) / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            files += 1
+            try:
+                total += path.stat().st_size
+            except OSError:
+                continue
+            if files > MAX_SOURCE_FILES or total > MAX_SOURCE_BYTES:
+                bounded = True
+                break
+        if bounded:
+            break
+    if bounded:
+        shutil.rmtree(work_copy, ignore_errors=True)
+        raise SandboxError(
+            "SANDBOX_SOURCE_TOO_LARGE",
+            "source tree exceeds sandbox copy limit (2000 files / 32 MB)",
+        )
+    try:
+        shutil.copytree(src, host_workdir, symlinks=False, ignore=_skip_symlinks)
+    except Exception:
+        shutil.rmtree(work_copy, ignore_errors=True)
+        raise
+    # The container runs as uid 65534 and may be mapped to a different subuid
+    # than the host runner; make the disposable copy readable and writable.
     for root, dirs, files in os.walk(host_workdir):
         try:
             os.chmod(root, 0o777)
@@ -902,7 +1187,7 @@ def build_docker_command(
         "-w", "/work",
         "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
     ]
-    for key, value in _base_env(env).items():
+    for key, value in _container_env(env).items():
         cmd.extend(["-e", f"{key}={value}"])
     cmd.append(image)
     cmd.extend(argv)
@@ -982,6 +1267,21 @@ def run_docker_sandboxed(
 # ---------------------------------------------------------------------------
 
 
+def _cleanup_rootless_container(podman: str, name: str) -> str:
+    """Force-remove a named container and report the real cleanup result."""
+    try:
+        proc = subprocess.run(
+            [podman, "rm", "-f", "--ignore", name],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "cleanup_failed"
+    return "destroyed" if proc.returncode == 0 else "cleanup_failed"
+
+
 def build_rootless_command(
     argv: list[str],
     *,
@@ -993,15 +1293,19 @@ def build_rootless_command(
     host_workdir: str | Path | None = None,
     gvisor: bool = False,
     max_memory_mb: int = 256,
+    max_cpu_seconds: int = 30,
     max_pids: int = 64,
+    container_name: str | None = None,
 ) -> list[str]:
     """Build a rootless ``podman run`` command, optionally under gVisor.
 
     Rootless mode requires ``podman`` (the daemonless rootless engine).  The
     rootful ``docker`` backend is never silently substituted.  Loopback-only
     networking cannot be enforced by a plain container network namespace, so
-    ``network="loopback"`` is rejected.  ``gvisor=True`` adds
-    ``--runtime runsc``; the binary must be installed for execution.
+    ``network="loopback"`` is rejected.  A disposable ``host_workdir`` copy is
+    required for both read-only and writable runs so container uid 65534 can
+    read a private 0700 host workdir.  ``gvisor=True`` adds ``--runtime runsc``;
+    the binary must be installed for execution.
     """
     if not isinstance(image, str) or not image.strip():
         raise ValueError("image is required")
@@ -1012,14 +1316,10 @@ def build_rootless_command(
         )
     if network != "none":
         raise ValueError("network must be 'none' or 'loopback'")
-    if writable:
-        if host_workdir is None:
-            raise ValueError("writable rootless mode requires a copied host_workdir")
-        workdir = Path(host_workdir).resolve()
-        mode = "rw"
-    else:
-        workdir = Path(cwd).resolve()
-        mode = "ro"
+    if host_workdir is None:
+        raise ValueError("rootless container mode requires a copied host_workdir")
+    workdir = Path(host_workdir).resolve()
+    mode = "rw" if writable else "ro"
     cmd = [
         "podman", "run", "--rm",
         "--read-only",
@@ -1029,8 +1329,11 @@ def build_rootless_command(
         "--pids-limit", str(int(max_pids)),
         "--memory", f"{int(max_memory_mb)}m",
         "--cpus", "1",
+        "--ulimit", f"cpu={int(max_cpu_seconds)}:{int(max_cpu_seconds)}",
         "--user", "65534:65534",
     ]
+    if container_name:
+        cmd.extend(["--name", container_name])
     if gvisor:
         cmd.extend(["--runtime", "runsc"])
     cmd.extend([
@@ -1038,7 +1341,7 @@ def build_rootless_command(
         "-w", "/work",
         "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
     ])
-    for key, value in _base_env(env).items():
+    for key, value in _container_env(env).items():
         cmd.extend(["-e", f"{key}={value}"])
     cmd.append(image)
     cmd.extend(argv)
@@ -1057,12 +1360,15 @@ def run_rootless_sandboxed(
     writable: bool = False,
     max_output_bytes: int = 65536,
     max_memory_mb: int = 256,
+    max_cpu_seconds: int = 30,
     max_pids: int = 64,
     gvisor: bool = False,
 ) -> SandboxResult:
     """Run in rootless podman (optionally gVisor).  Fail closed when absent.
 
-    Not verified in this environment: podman and runsc are not installed.
+    Every run uses a disposable work copy readable by container uid 65534 and a
+    unique container name.  Timeout, crash and normal exits all force-remove
+    the container and report the actual cleanup result.
     """
     if not isinstance(argv, (list, tuple)) or not argv or not all(isinstance(a, str) and a for a in argv):
         raise ValueError("argv must be a non-empty list of strings")
@@ -1075,15 +1381,16 @@ def run_rootless_sandboxed(
         raise ValueError("network must be 'none' or 'loopback'")
     if gvisor and not shutil.which("runsc"):
         raise SandboxUnavailable("GVISOR_UNAVAILABLE", "runsc binary not found")
-    if not shutil.which("podman"):
+    podman = shutil.which("podman")
+    if not podman:
         raise SandboxUnavailable(
             "CONTAINER_RUNTIME_UNAVAILABLE",
             "rootless container backend requires podman; refusing to substitute rootful docker",
         )
-    work_copy: Path | None = None
-    host_workdir: Path | None = None
-    if writable:
-        work_copy, host_workdir = _prepare_container_work_copy(cwd)
+    container_name = "aegis-sb-" + os.urandom(6).hex()
+    work_copy, host_workdir = _prepare_container_work_copy(cwd)
+    result: SandboxResult | None = None
+    cleanup_state = "cleanup_failed"
     try:
         cmd = build_rootless_command(
             list(argv),
@@ -1095,7 +1402,9 @@ def run_rootless_sandboxed(
             host_workdir=host_workdir,
             gvisor=gvisor,
             max_memory_mb=max_memory_mb,
+            max_cpu_seconds=max_cpu_seconds,
             max_pids=max_pids,
+            container_name=container_name,
         )
         started = time.monotonic()
         proc = subprocess.Popen(
@@ -1106,7 +1415,7 @@ def run_rootless_sandboxed(
             start_new_session=True,
         )
         out, err, truncated, timed_out = _read_capped(proc, timeout_seconds, max_output_bytes)
-        return SandboxResult(
+        result = SandboxResult(
             exit_code=int(proc.returncode if proc.returncode is not None else -1),
             stdout=out,
             stderr=err,
@@ -1115,23 +1424,40 @@ def run_rootless_sandboxed(
             backend="rootless-gvisor" if gvisor else "rootless-podman",
             network=network,
             truncated=truncated,
-            cleanup="destroyed",
+            cleanup="cleanup_failed",
+            seccomp="gvisor-runtime" if gvisor else "container-runtime-default",
         )
     finally:
-        if work_copy is not None:
-            shutil.rmtree(work_copy, ignore_errors=True)
+        cleanup_state = _cleanup_rootless_container(podman, container_name)
+        shutil.rmtree(work_copy, ignore_errors=True)
+    if result is not None:
+        result.cleanup = cleanup_state
+    return result
 
 
 __all__ = [
+    "CONTAINER_PATH",
+    "SANDBOX_BACKEND_ENV",
+    "SANDBOX_BACKENDS",
+    "SANDBOX_IMAGE_ENV",
+    "SANDBOX_MODE_ENV",
+    "SANDBOX_MODES",
+    "SANDBOX_PYTHON_ENV",
     "SECCOMP_PROFILE",
     "SandboxError",
     "SandboxResult",
     "SandboxUnavailable",
     "build_docker_command",
     "build_rootless_command",
+    "ensure_sandbox_ready",
+    "isolation_policy",
     "probe_sandbox",
     "run_docker_sandboxed",
     "run_rootless_sandboxed",
     "run_sandboxed",
+    "sandbox_backend",
+    "sandbox_image",
+    "sandbox_mode",
+    "sandbox_python",
     "seccomp_available",
 ]

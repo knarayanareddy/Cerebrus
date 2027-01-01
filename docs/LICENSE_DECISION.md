@@ -34,7 +34,7 @@ v1.0 adds optional and separate-subproject dependencies. The full component ledg
   PostgreSQL store/worker/pgvector memory. The Python core stays standard-library only.
 - React console: React, Vite, TypeScript and type packages (MIT / Apache-2.0), pinned in
   `console/package-lock.json`.
-- Deployment examples reference `pgvector/pgvector:pg16`, `python:3.12-slim`, Node, Go and
+- Deployment examples reference `pgvector/pgvector:pg16`, `python:3.12-alpine`, Node, Go and
   optional nginx-unprivileged images. No images are vendored; pin by digest for production.
 - `pgserver` and `PyYAML` are used only in the local test venv and are not shipped.
 

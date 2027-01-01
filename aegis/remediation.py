@@ -10,7 +10,6 @@ honestly; no broad rewrite or dependency install is attempted.
 """
 from __future__ import annotations
 
-import ast
 import difflib
 import json
 import os
@@ -37,7 +36,7 @@ from .models import (
     utc_now,
 )
 from .redaction import redact_text
-from .tools import scan_text
+from .tools import sandboxed_scan_text
 
 SOURCE_TREE_EXCLUDES = {".git", "node_modules", "__pycache__", ".venv", "venv", ".tox", "dist", "build"}
 _DEP_MANIFEST_RE = re.compile(
@@ -353,68 +352,124 @@ def _apply_unified_diff(original_text: str, diff: str, rel_path: str) -> str | N
     return "\n".join(result) + trailing
 
 
+_BEHAVIOR_SPEC_SCRIPT = r'''
+import ast, json, re
+with open("spec_input.json", "r", encoding="utf-8") as handle:
+    data = json.load(handle)
+rule_id = data["rule_id"]
+new_text = data["new_text"]
+fixed_norm = data["fixed_norm"]
+try:
+    # Runs only inside the disposable sandbox child, never in the worker.
+    tree = getattr(ast, "parse")(new_text)
+except SyntaxError:
+    print(json.dumps(None))
+    raise SystemExit(0)
+lines = new_text.splitlines()
+def enclosing(line_no):
+    best = None
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        start = getattr(node, "lineno", 0)
+        end = getattr(node, "end_lineno", start)
+        if start <= line_no <= end:
+            if best is None or (end - start) < (getattr(best, "end_lineno", start) - getattr(best, "lineno", start)):
+                best = node
+    return best
+def one_arg(name):
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+            positional = list(getattr(node.args, "posonlyargs", [])) + list(node.args.args)
+            defaults = len(node.args.defaults)
+            required = len(positional) - defaults
+            return len(positional) >= 1 and required <= 1
+    return False
+result = None
+if rule_id == "AEGIS-XSS-001" and "html.escape" in new_text:
+    for idx, line in enumerate(lines, start=1):
+        if "html.escape" in line:
+            fn = enclosing(idx)
+            if fn is not None and one_arg(fn.name):
+                result = {"kind": "xss", "func": fn.name}
+                break
+elif rule_id == "AEGIS-SECRET-001":
+    for line in lines:
+        if "os.environ" not in line or "AEGIS_SECRET_" not in line:
+            continue
+        var_match = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
+        env_match = re.search(r"AEGIS_SECRET_[A-Za-z0-9_]+", line)
+        if var_match and env_match:
+            result = {"kind": "secret", "var": var_match.group(1), "env": env_match.group(0)}
+            break
+elif rule_id == "AEGIS-DEBUG-001":
+    for line in lines:
+        if re.sub(r"\s+", " ", line.strip()).lower() != fixed_norm:
+            continue
+        var_match = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
+        if var_match:
+            result = {"kind": "debug", "var": var_match.group(1)}
+            break
+elif rule_id == "AEGIS-TLS-001":
+    for idx, line in enumerate(lines, start=1):
+        if "verify=True" not in line:
+            continue
+        fn = enclosing(idx)
+        if fn is not None and one_arg(fn.name):
+            result = {"kind": "tls", "func": fn.name}
+            break
+print(json.dumps(result))
+'''
+
+
 def _behavior_spec(rule_id: str, new_text: str, sink: str, fixed_norm: str) -> dict | None:
-    """Describe a small runtime behavior check for the patched source, if possible."""
-    try:
-        tree = ast.parse(new_text)
-    except SyntaxError:
-        return None
-    lines = new_text.splitlines()
+    """Describe a small runtime behavior check for the patched source in the sandbox."""
+    from aegis import sandbox as sandbox_module
 
-    def enclosing_function(line_no: int) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
-        best: ast.FunctionDef | ast.AsyncFunctionDef | None = None
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            start = getattr(node, "lineno", 0)
-            end = getattr(node, "end_lineno", start)
-            if start <= line_no <= end:
-                if best is None or (end - start) < (getattr(best, "end_lineno", start) - getattr(best, "lineno", start)):
-                    best = node
-        return best
-
-    def one_arg_function(name: str) -> bool:
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
-                positional = list(getattr(node.args, "posonlyargs", [])) + list(node.args.args)
-                defaults = len(node.args.defaults)
-                required = len(positional) - defaults
-                return len(positional) >= 1 and required <= 1
-        return False
-
-    if rule_id == "AEGIS-XSS-001" and "html.escape" in new_text:
-        for idx, line in enumerate(lines, start=1):
-            if "html.escape" in line:
-                fn = enclosing_function(idx)
-                if fn is not None and one_arg_function(fn.name):
-                    return {"kind": "xss", "func": fn.name}
-        return None
-    if rule_id == "AEGIS-SECRET-001":
-        for line in lines:
-            if "os.environ" not in line or "AEGIS_SECRET_" not in line:
-                continue
-            var_match = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
-            env_match = re.search(r"AEGIS_SECRET_[A-Za-z0-9_]+", line)
-            if var_match and env_match:
-                return {"kind": "secret", "var": var_match.group(1), "env": env_match.group(0)}
-        return None
-    if rule_id == "AEGIS-DEBUG-001":
-        for line in lines:
-            if _normalize_line(line) != fixed_norm:
-                continue
-            var_match = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
-            if var_match:
-                return {"kind": "debug", "var": var_match.group(1)}
-        return None
-    if rule_id == "AEGIS-TLS-001":
-        for idx, line in enumerate(lines, start=1):
-            if "verify=True" not in line:
-                continue
-            fn = enclosing_function(idx)
-            if fn is not None and one_arg_function(fn.name):
-                return {"kind": "tls", "func": fn.name}
-        return None
-    return None
+    payload = {"rule_id": rule_id, "new_text": new_text, "fixed_norm": fixed_norm}
+    production = sandbox_module.sandbox_mode() == "production"
+    with tempfile.TemporaryDirectory(prefix="aegis-behavior-") as tmp:
+        root = Path(tmp)
+        (root / "spec_input.json").write_text(json.dumps(payload), encoding="utf-8")
+        try:
+            result = sandbox_module.run_sandboxed(
+                [sandbox_module.sandbox_python(), "-I", "-S", "-B", "-c", _BEHAVIOR_SPEC_SCRIPT],
+                cwd=root,
+                timeout_seconds=5,
+                network="none",
+                writable=False,
+                allow_insecure=not production,
+                seccomp=None,
+                max_output_bytes=1 * 1024 * 1024,
+                max_memory_mb=128,
+                max_cpu_seconds=5,
+                max_pids=16,
+            )
+        except sandbox_module.SandboxUnavailable as exc:
+            if production:
+                raise RemediationError("PARSER_SANDBOX_UNAVAILABLE", f"{exc.code}: {exc.message}") from exc
+            return None
+        except RemediationError:
+            raise
+        except Exception as exc:
+            if production:
+                raise RemediationError("PARSER_SANDBOX_FAILED", type(exc).__name__) from exc
+            return None
+        if result.timed_out:
+            if production:
+                raise RemediationError("PARSER_TIMEOUT", "behavior parser timed out in sandbox")
+            return None
+        if result.exit_code != 0 or result.truncated:
+            if production:
+                raise RemediationError("PARSER_SANDBOX_FAILED", f"behavior parser failed (exit={result.exit_code})")
+            return None
+        try:
+            parsed = json.loads(result.stdout)
+        except (ValueError, TypeError) as exc:
+            if production:
+                raise RemediationError("PARSER_SANDBOX_FAILED", "behavior parser returned invalid output") from exc
+            return None
+        return parsed if isinstance(parsed, dict) else None
 
 
 def _fix_secret(line: str, sink: str, rel_path: str) -> _FixResult | None:
@@ -1036,7 +1091,7 @@ class RemediationWorker:
         )
 
         original_text = original_bytes.decode("utf-8", errors="replace")
-        old_hits = scan_text(original_text)
+        old_hits = sandboxed_scan_text(original_text)
         hit = self._find_hit(finding, old_hits)
         if hit is None:
             return self._reject(record, finding, "FINDING_NOT_REPRODUCIBLE", actor=actor)
@@ -1091,7 +1146,7 @@ class RemediationWorker:
         new_text = "\n".join(new_lines) + ("\n" if trailing_newline else "")
 
         old_keys = _hit_keys(old_hits)
-        new_hits = scan_text(new_text)
+        new_hits = sandboxed_scan_text(new_text)
         new_keys = _hit_keys(new_hits)
         finding_key = (rule_id, sink, int(location.get("occurrence", 0) or 0))
         original_sink_removed = finding_key not in new_keys

@@ -210,7 +210,8 @@ class RunnerPolicyTests(unittest.TestCase):
             )
             self.assertEqual(reference.exit_code, EXIT_CLEAN)
             ref_doc = json.loads(Path(ref_out, "findings.json").read_text(encoding="utf-8"))
-            self.assertGreaterEqual(ref_doc["counts"]["confirmed"], 8)
+            self.assertGreaterEqual(ref_doc["counts"]["confirmed"], 5)
+            self.assertGreaterEqual(ref_doc["counts"]["total"], 8)
 
             control = RunControl()
             control.pause()
@@ -240,7 +241,9 @@ class RunnerPolicyTests(unittest.TestCase):
             resumed_ids = sorted(_identity(f) for f in doc["findings"])
             self.assertEqual(resumed_ids, ref_ids)
             self.assertEqual(len(resumed_ids), len(set(resumed_ids)))
-            self.assertEqual([f["status"] for f in doc["findings"]], ["VALIDATED"] * len(ids))
+            self.assertEqual([f["status"] for f in doc["findings"]], [f["status"] for f in ref_doc["findings"]])
+            self.assertTrue(all(f["status"] in ("VALIDATED", "TRIAGE") for f in doc["findings"]))
+            self.assertTrue(any(f["status"] == "TRIAGE" for f in doc["findings"]))
 
     def test_resume_with_changed_roe_revision_is_denied(self) -> None:
         roe = make_roe(self.key, engagement_id="eng_rev")
@@ -422,7 +425,9 @@ class RunnerMultiRunScopingTests(unittest.TestCase):
             self.assertEqual(r1.exit_code, EXIT_FINDINGS, r1.error)
             first = json.loads((out1 / "findings.json").read_text(encoding="utf-8"))
             confirmed_first = first["counts"]["confirmed"]
-            self.assertGreaterEqual(confirmed_first, 6)
+            total_first = first["counts"]["total"]
+            self.assertEqual(confirmed_first, 0)  # source-only scan has no dynamic HTTP validation
+            self.assertGreaterEqual(total_first, 6)
 
             r2 = run_scan(roe=roe, signing_key=self.key, store_path=store_path, out_dir=out2,
                           source_asset=SOURCE_ASSET, source_root=clean, run_id="run_two_clean", fail_on="high")
@@ -431,8 +436,13 @@ class RunnerMultiRunScopingTests(unittest.TestCase):
             doc = json.loads((out2 / "findings.json").read_text(encoding="utf-8"))
             self.assertEqual(doc["counts"]["confirmed"], 0)
             self.assertEqual(doc["findings"], [])
-            self.assertEqual(len(doc["carried_over"]), confirmed_first)
-            self.assertTrue(all(c["validated_run_id"] == r1.run_id for c in doc["carried_over"]))
+            self.assertEqual(len(doc["carried_over"]), total_first)
+            for carried in doc["carried_over"]:
+                if carried["status"] == "VALIDATED":
+                    self.assertEqual(carried["validated_run_id"], r1.run_id)
+                else:
+                    self.assertEqual(carried["status"], "TRIAGE")
+                    self.assertEqual(carried["proof_level"], "CORROBORATED")
             sarif = json.loads((out2 / "findings.sarif").read_text(encoding="utf-8"))
             self.assertEqual(sarif["runs"][0]["results"], [])
             report = (out2 / "report.md").read_text(encoding="utf-8")
@@ -440,7 +450,7 @@ class RunnerMultiRunScopingTests(unittest.TestCase):
             self.assertIn("Confirmed findings: **0**", report)
             manifest = json.loads((out2 / "run-manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["counts"]["confirmed"], 0)
-            self.assertEqual(len(manifest["carried_over"]), confirmed_first)
+            self.assertEqual(len(manifest["carried_over"]), total_first)
             check = EvidenceStore.verify_bundle(out2 / "evidence-bundle", key=self.key)
             self.assertTrue(check["valid"], check["errors"])
 
@@ -457,11 +467,16 @@ class RunnerMultiRunScopingTests(unittest.TestCase):
             self.assertEqual(r2.status, "COMPLETED", r2.error)
             self.assertEqual(r2.exit_code, EXIT_FINDINGS, r2.error)
             doc = json.loads((out2 / "findings.json").read_text(encoding="utf-8"))
-            self.assertGreaterEqual(doc["counts"]["confirmed"], 6)
+            self.assertEqual(doc["counts"]["confirmed"], 0)
+            self.assertGreaterEqual(doc["counts"]["total"], 6)
             run_two_ids = {f["finding_id"] for f in doc["findings"]}
             for item in doc["findings"]:
-                self.assertEqual(item["status"], "VALIDATED")
-                self.assertEqual(item["validated_run_id"], "run_two_vuln")
+                if item["status"] == "VALIDATED":
+                    self.assertEqual(item["validated_run_id"], "run_two_vuln")
+                else:
+                    self.assertEqual(item["status"], "TRIAGE")
+                    self.assertEqual(item["proof_level"], "CORROBORATED")
+                    self.assertIsNone(item.get("validated_run_id"))
             self.assertTrue(all(c["finding_id"] not in run_two_ids for c in doc["carried_over"]))
             check = EvidenceStore.verify_bundle(out2 / "evidence-bundle", key=self.key)
             self.assertTrue(check["valid"], check["errors"])

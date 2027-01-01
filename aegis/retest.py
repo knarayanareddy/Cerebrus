@@ -141,9 +141,15 @@ class RetestWorker:
             actor=actor,
         )
         result = broker.execute(action)
+        # A static code.scan re-match is corroboration, not proof of dynamic
+        # reproduction (V4-02 / AGENTS.md rule 4).  Two static signals in the
+        # same action/evidence artifact cannot confirm STILL_REPRODUCIBLE; only
+        # a genuinely independent dynamic action may do that.
         matched = False
-        if result.status == "executed" and isinstance(result.output, dict):
-            for hit in result.output.get("findings") or []:
+        static_matched = False
+        hits = result.output.get("findings") if result.status == "executed" and isinstance(result.output, dict) else None
+        if isinstance(hits, list):
+            for hit in hits:
                 if not isinstance(hit, dict):
                     continue
                 try:
@@ -155,14 +161,14 @@ class RetestWorker:
                     and hit.get("sink_fingerprint") == sink
                     and hit_occurrence == occurrence
                 ):
-                    matched = True
-                    break
+                    static_matched = True
         return {
             "status": result.status,
             "error": result.error,
             "evidence_id": result.evidence_id,
             "action_id": action.id,
             "matched": matched,
+            "static_matched": static_matched,
         }
 
     def _record(self, finding: Finding, retest_id: str, payload: dict) -> None:
@@ -401,6 +407,20 @@ class RetestWorker:
                 )
             probe_evidence = str(probe["evidence_id"])
             probe_action = str(probe["action_id"])
+
+            if probe.get("static_matched"):
+                # A changed source tree can still contain the same static
+                # rule/sink hit. That is not dynamic reproduction and it also
+                # cannot prove the finding is FIXED; fail closed for human review.
+                return self._cannot_confirm(
+                    finding, actor=actor, retest_id=retest_id, reason="STATIC_HIT_REMAINS",
+                    scan_run_id=scan_run_id,
+                    payload={
+                        "comparison": comparison,
+                        "probe_evidence_refs": [probe_evidence],
+                        "probe_action_id": probe_action,
+                    },
+                )
 
             if probe["matched"]:
                 current = self.findings.get(finding_id)

@@ -1,7 +1,9 @@
 """Report builders for AEGIS v1.0: SARIF 2.1.0, JSON, Markdown.
 
-Only confirmed findings (VALIDATED or later) enter the SARIF file and the
-executive severity summary.  All untrusted text is stripped of control
+Confirmed findings (VALIDATED or later) enter SARIF and the executive severity
+summary; statically corroborated findings (TRIAGE with proof CORROBORATED) also
+enter SARIF with ``verified=false`` so baseline suppression and reporting stay
+honest without overstating proof.  All untrusted text is stripped of control
 characters and escaped before it reaches Markdown.  Raw evidence is never
 included; evidence ids are referenced only.
 """
@@ -15,9 +17,11 @@ from aegis.baseline import apply_baseline_to_sarif, split_by_baseline
 from aegis.evidence import EvidenceStore
 from aegis.models import (
     CONFIRMED_STATUSES,
+    PROOF_ORDER,
     SEVERITY_ORDER,
     Finding,
     FindingStatus,
+    ProofLevel,
     utc_now,
 )
 
@@ -86,6 +90,20 @@ def confirmed_findings(findings: list[Any]) -> list[Finding]:
 
 def unconfirmed_findings(findings: list[Any]) -> list[Finding]:
     return [f for f in _normalize_findings(findings) if f.status not in CONFIRMED_STATUSES]
+
+
+def _is_static_corroborated(finding: Finding) -> bool:
+    return (
+        finding.status in (FindingStatus.TRIAGE.value, FindingStatus.RETEST_REQUIRED.value)
+        and PROOF_ORDER.get(str(finding.proof_level), 0) >= PROOF_ORDER[ProofLevel.CORROBORATED.value]
+    )
+
+
+def _sarif_findings(findings: list[Any]) -> list[Finding]:
+    return [
+        f for f in _normalize_findings(findings)
+        if f.status in CONFIRMED_STATUSES or _is_static_corroborated(f)
+    ]
 
 
 def finding_belongs_to_run(finding: Any, run_id: str) -> bool:
@@ -214,8 +232,8 @@ def build_sarif(
     coverage_accounting: list[dict] | None = None,
     exit_code: int | None = None,
 ) -> dict:
-    """SARIF 2.1.0 document.  Confirmed findings only."""
-    items = confirmed_findings(findings)
+    """SARIF 2.1.0 document.  Confirmed and statically corroborated findings."""
+    items = _sarif_findings(findings)
     rules: dict[str, dict] = {}
     results: list[dict] = []
     for finding in items:
@@ -249,6 +267,7 @@ def build_sarif(
                     "vulnerability_class": finding.vulnerability_class,
                     "evidence_count": len(finding.evidence_refs),
                     "verified": finding.status in CONFIRMED_STATUSES,
+                    "corroborated": _is_static_corroborated(finding),
                 },
             }
         )

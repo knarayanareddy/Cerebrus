@@ -98,6 +98,11 @@ class ProofHarnessToolTests(unittest.TestCase):
         self.assertIn("auth_diff", manifest.input_schema["properties"]["harness"]["enum"])
         self.assertIn("reflected_canary", manifest.input_schema["properties"]["harness"]["enum"])
         self.assertNotIn("oob_canary", manifest.input_schema["properties"]["harness"]["enum"])
+        for name in ("xss_canary", "sql_canary", "reflected_canary", "auth_diff"):
+            plugin = proof_plugin(name)
+            self.assertFalse(plugin.impact_capable, name)
+            self.assertIn(plugin.max_proof_level, ("CORROBORATED", "REPRODUCED"), name)
+        self.assertEqual(proof_plugin("auth_diff").max_proof_level, "CORROBORATED")
 
     def test_policy_requires_strong_r3_approval_and_loopback(self):
         manifest = self.registry.get(PROOF_HARNESS_TOOL)
@@ -168,7 +173,11 @@ class ProofHarnessToolTests(unittest.TestCase):
         self._put_finding("fnd_idor", "AEGIS-IDOR-001")
         fake = SimpleNamespace(
             exit_code=0,
-            stdout=json.dumps({"impact_demonstrated": True, "observations": ["probe_status=200;control_status=403"], "requests_made": 2}),
+            stdout=json.dumps({
+                "impact_demonstrated": False, "proof_level": "CORROBORATED",
+                "impact_result": "no_impact",
+                "observations": ["probe_status=200;control_status=403"], "requests_made": 2,
+            }),
             stderr="", timed_out=False, truncated=False, backend="unshare", network="loopback", cleanup="destroyed",
         )
         with mock.patch("aegis.proof_harnesses.run_sandboxed", return_value=fake) as runner:
@@ -177,21 +186,23 @@ class ProofHarnessToolTests(unittest.TestCase):
                 "control_url": "http://127.0.0.1:8080/control", "harness": "auth_diff",
                 "finding_id": "fnd_idor", "canary": "AEGISCANARY01",
             })
-        self.assertTrue(out["impact_demonstrated"])
-        self.assertEqual(out["proof_level"], "IMPACT_DEMONSTRATED")
+        self.assertFalse(out["impact_demonstrated"])
+        self.assertEqual(out["proof_level"], "CORROBORATED")
+        self.assertEqual(out["max_proof_level"], "CORROBORATED")
+        self.assertFalse(out["impact_capable"])
         self.assertEqual(out["cleanup"], "sandbox_destroyed")
         self.assertEqual(out["harness"], "auth_diff")
         self.assertEqual(out["rule_id"], "AEGIS-IDOR-001")
         self.assertEqual(out["contract_version"], PROOF_CONTRACT_VERSION)
         self.assertEqual(out["plugin"], "auth_diff")
-        self.assertEqual(out["impact_result"], "impact_demonstrated")
+        self.assertEqual(out["impact_result"], "no_impact")
         self.assertEqual(out["preconditions"], list(proof_plugin("auth_diff").preconditions))
         self.assertRegex(out["artifact_hashes"]["observable_sha256"], r"^[0-9a-f]{64}$")
         self.assertEqual(verify_harness_payload(out), (True, ""))
         self.assertEqual(runner.call_args.kwargs["network"], "loopback")
         self.assertFalse(runner.call_args.kwargs["allow_insecure"])
 
-        fake.stdout = json.dumps({"impact_demonstrated": True, "observations": [], "requests_made": 99})
+        fake.stdout = json.dumps({"impact_demonstrated": False, "proof_level": "OBSERVED", "observations": [], "requests_made": 99})
         with mock.patch("aegis.proof_harnesses.run_sandboxed", return_value=fake):
             with self.assertRaises(ToolError) as ctx:
                 self.registry.execute(PROOF_HARNESS_TOOL, self.ctx, {
@@ -199,6 +210,28 @@ class ProofHarnessToolTests(unittest.TestCase):
                     "finding_id": "fnd_1",
                 })
         self.assertEqual(ctx.exception.code, "PROOF_FAILED")
+
+    def test_non_impact_oracle_cannot_claim_impact_from_sandbox_output(self):
+        self._put_finding("fnd_idor", "AEGIS-IDOR-001")
+        fake = SimpleNamespace(
+            exit_code=0,
+            stdout=json.dumps({
+                "impact_demonstrated": True, "proof_level": "IMPACT_DEMONSTRATED",
+                "impact_result": "impact_demonstrated", "observations": [], "requests_made": 2,
+            }),
+            stderr="", timed_out=False, truncated=False, backend="unshare", network="loopback", cleanup="destroyed",
+        )
+        with mock.patch("aegis.proof_harnesses.run_sandboxed", return_value=fake):
+            with self.assertRaises(ToolError) as ctx:
+                self.registry.execute(PROOF_HARNESS_TOOL, self.ctx, {
+                    "asset": "repo:local/test", "url": "http://127.0.0.1:8080/probe",
+                    "control_url": "http://127.0.0.1:8080/control", "harness": "auth_diff",
+                    "finding_id": "fnd_idor", "canary": "AEGISCANARY01",
+                })
+        self.assertEqual(ctx.exception.code, "PROOF_IMPACT_UNSUPPORTED")
+        doc = self.store.get("findings", "fnd_idor") or {}
+        self.assertEqual(doc.get("status"), "VALIDATED")
+        self.assertNotIn("proof_level", doc)
 
     def test_harness_script_logic_against_loopback(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), _ReflectHandler)
@@ -216,8 +249,9 @@ class ProofHarnessToolTests(unittest.TestCase):
             proc = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", _HARNESS_SCRIPT],
                                   env=env, capture_output=True, text=True, timeout=15)
             result = json.loads(proc.stdout.strip().splitlines()[-1])
-            self.assertTrue(result["impact_demonstrated"])
-            self.assertEqual(result["impact_result"], "impact_demonstrated")
+            self.assertFalse(result["impact_demonstrated"])
+            self.assertEqual(result["proof_level"], "REPRODUCED")
+            self.assertEqual(result["impact_result"], "no_impact")
             self.assertIn("control_result", result)
             env.update({
                 "AEGIS_HARNESS": "auth_diff",
@@ -227,14 +261,17 @@ class ProofHarnessToolTests(unittest.TestCase):
             proc2 = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", _HARNESS_SCRIPT],
                                    env=env, capture_output=True, text=True, timeout=15)
             result2 = json.loads(proc2.stdout.strip().splitlines()[-1])
-            self.assertTrue(result2["impact_demonstrated"])
-            self.assertEqual(result2["impact_result"], "impact_demonstrated")
+            self.assertFalse(result2["impact_demonstrated"])
+            self.assertEqual(result2["proof_level"], "CORROBORATED")
+            self.assertEqual(result2["impact_result"], "no_impact")
             self.assertIn("status_control", result2["control_result"])
             env.update({"AEGIS_HARNESS": "reflected_canary", "AEGIS_URL": f"http://127.0.0.1:{port}/reflect"})
             proc3 = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", _HARNESS_SCRIPT],
                                    env=env, capture_output=True, text=True, timeout=15)
             result3 = json.loads(proc3.stdout.strip().splitlines()[-1])
-            self.assertTrue(result3["impact_demonstrated"])
+            self.assertFalse(result3["impact_demonstrated"])
+            self.assertEqual(result3["proof_level"], "REPRODUCED")
+            self.assertEqual(result3["impact_result"], "no_impact")
             self.assertIn("canary_reflected", result3["observations"])
         finally:
             server.shutdown()
@@ -286,6 +323,8 @@ class ProofHarnessToolTests(unittest.TestCase):
                                   env=env, capture_output=True, text=True, timeout=15)
             result = json.loads(proc.stdout.strip().splitlines()[-1])
             self.assertFalse(result["impact_demonstrated"])
+            self.assertEqual(result["proof_level"], "OBSERVED")
+            self.assertEqual(result["impact_result"], "no_impact")
             self.assertEqual(hits, [])
         finally:
             server_a.shutdown()

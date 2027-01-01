@@ -171,16 +171,27 @@ class AgentPipelineTests(unittest.TestCase):
         all_findings = self.findings.list("eng_lab", "default")
         self.assertTrue(all_findings)
         for finding in all_findings:
-            self.assertEqual(finding.status, FindingStatus.VALIDATED.value, finding.title)
-            self.assertEqual(finding.proof_level, "REPRODUCED")
-            self.assertEqual(finding.validated_by, "agent:verifier")
-            self.assertEqual(finding.validated_run_id, self.run_id)
             self.assertTrue(finding.verification_evidence_refs)
-            self.assertNotEqual(finding.created_by, finding.validated_by)
             for ref in finding.evidence_refs:
                 artifact = self.store.get("evidence", ref)
                 self.assertTrue(self.evidence.verify(artifact), ref)
             self.assertEqual(finding.discovery_environment_digest, self.env_digest)
+            if finding.status == FindingStatus.VALIDATED.value:
+                # Dynamic HTTP observation is independent proof.
+                self.assertEqual(finding.proof_level, "REPRODUCED")
+                self.assertEqual(finding.validated_by, "agent:verifier")
+                self.assertEqual(finding.validated_run_id, self.run_id)
+                self.assertNotEqual(finding.created_by, finding.validated_by)
+            else:
+                # Static-only reconfirmation is CORROBORATED, never VALIDATED.
+                self.assertEqual(finding.status, FindingStatus.TRIAGE.value, finding.title)
+                self.assertEqual(finding.proof_level, "CORROBORATED")
+                self.assertTrue(any(
+                    entry.get("basis") == "RULE_RECONFIRMED"
+                    for entry in finding.history if isinstance(entry, dict)
+                ))
+        self.assertTrue(any(f.status == FindingStatus.VALIDATED.value for f in all_findings))
+        self.assertTrue(any(f.status == FindingStatus.TRIAGE.value for f in all_findings))
 
         summary = self.coverage.summary("eng_lab")
         self.assertEqual(summary["repo:local/lab"]["source_review"], "covered")
@@ -323,7 +334,10 @@ class AgentPipelineTests(unittest.TestCase):
         self.run_chain()
         first = {f.finding_id: f for f in self.findings.list("eng_lab", "default")}
         self.assertTrue(first)
-        self.assertTrue(all(f.validated_run_id == self.run_id for f in first.values()))
+        self.assertTrue(all(
+            f.validated_run_id == self.run_id
+            for f in first.values() if f.status == FindingStatus.VALIDATED.value
+        ))
 
         run2 = "run_test_2"
         sup2 = Supervisor()
@@ -335,11 +349,14 @@ class AgentPipelineTests(unittest.TestCase):
         self.assertTrue(verify2["validated"])
 
         for finding in self.findings.list("eng_lab", "default"):
-            self.assertEqual(finding.status, FindingStatus.VALIDATED.value, finding.title)
-            self.assertEqual(finding.validated_run_id, run2, finding.title)
             self.assertTrue(any(h.get("event") == "rediscovered" and h.get("run_id") == run2 for h in finding.history))
-            # Fresh verification evidence from run 2, still distinct from discovery.
             self.assertTrue(finding.verification_evidence_refs)
+            if finding.status == FindingStatus.VALIDATED.value:
+                self.assertEqual(finding.validated_run_id, run2, finding.title)
+            else:
+                self.assertEqual(finding.status, FindingStatus.TRIAGE.value, finding.title)
+                self.assertEqual(finding.proof_level, "CORROBORATED")
+                self.assertIsNone(finding.validated_run_id)
 
     def test_clean_second_run_does_not_verify_old_findings(self):
         self.run_chain()

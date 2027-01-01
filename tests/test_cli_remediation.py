@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 from aegis.crypto import generate_signing_key, save_signing_key
-from aegis.evidence import EvidenceStore
+from aegis.evidence import EvidenceStore, save_artifact
 from aegis.findings import FindingService
 from aegis.models import FindingStatus, ProofLevel
 from aegis.sandbox import probe_sandbox
@@ -63,6 +63,23 @@ class CliRemediationTests(unittest.TestCase):
                 )
                 sql = next(
                     f for f in findings.list("eng_cli_rem") if f.location.get("rule_id") == "AEGIS-SQL-001"
+                )
+                # Default scan keeps static findings at TRIAGE/CORROBORATED. This
+                # fixture validates XSS with a separate independent verification
+                # action/evidence before exercising the R3 proof and remediation loop.
+                verification_ev = evidence.put(
+                    json.dumps({"findings": []}).encode("utf-8"),
+                    kind="tool_output", media_type="application/json",
+                    engagement_id="eng_cli_rem", actor="agent:verifier",
+                    source={"action_id": "act_independent_cli_fixture", "tool": "http.observe"},
+                )
+                save_artifact(store, verification_ev)
+                xss = findings.transition(
+                    xss.finding_id, FindingStatus.VALIDATED.value,
+                    actor="agent:verifier", run_id="run_cli_fixture_verify",
+                    proof_level=ProofLevel.REPRODUCED.value,
+                    verification_evidence_refs=[verification_ev.evidence_id],
+                    verification_action_id="act_independent_cli_fixture",
                 )
                 self.assertEqual(xss.status, FindingStatus.VALIDATED.value)
                 xss_id = xss.finding_id

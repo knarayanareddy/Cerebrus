@@ -7,6 +7,7 @@ engagement.  The default engine is deterministic and needs no LLM.
 """
 from __future__ import annotations
 
+import copy
 from typing import Any, Callable
 
 from aegis.frontier import Frontier, FrontierError
@@ -23,6 +24,11 @@ from aegis.models import (
     utc_now,
 )
 from aegis.redaction import redact_structure, redact_text
+from aegis.store import (
+    AuditWriteError,
+    append_event_with_audit_gap,
+    audit_status as store_audit_status,
+)
 
 STATEMENT_CAP = 4000
 
@@ -52,9 +58,11 @@ def _require_text(value: Any, code: str, field: str) -> str:
     return value
 
 
-def _event(store: Any, *, tenant_id: str, engagement_id: str, event_type: str, payload: dict, actor: str = "aegis-planner") -> None:
+def _event(store: Any, *, tenant_id: str, engagement_id: str, event_type: str, payload: dict, actor: str = "aegis-planner") -> str | None:
+    """Append a planner event or return a durable audit-gap marker id."""
     try:
-        store.append_event(
+        return append_event_with_audit_gap(
+            store,
             RunEvent(
                 event_id=new_id("evt"),
                 engagement_id=engagement_id,
@@ -63,10 +71,45 @@ def _event(store: Any, *, tenant_id: str, engagement_id: str, event_type: str, p
                 occurred_at=utc_now(),
                 actor={"kind": "system", "id": actor},
                 payload=payload,
-            )
+            ),
+            source="aegis-planner",
         )
-    except Exception:
-        pass
+    except AuditWriteError as exc:
+        raise PlannerError("AUDIT_WRITE_FAILED", str(exc)) from exc
+
+
+def _mark_goal_audit_gaps(
+    store: Any,
+    doc: dict,
+    gap_ids: list[str],
+    *,
+    tenant_id: str,
+    engagement_id: str,
+) -> dict:
+    """Persist durable degraded-audit status on a goal document."""
+    if not gap_ids:
+        return doc
+    updated = dict(doc)
+    updated["audit_degraded"] = True
+    existing = list(updated.get("audit_gap_ids") or [])
+    for gap_id in gap_ids:
+        if gap_id and gap_id not in existing:
+            existing.append(gap_id)
+    updated["audit_gap_ids"] = existing
+    try:
+        store.put(
+            "goals",
+            str(updated.get("goal_id") or ""),
+            updated,
+            tenant_id=tenant_id,
+            engagement_id=engagement_id,
+        )
+    except Exception as exc:
+        raise PlannerError(
+            "AUDIT_GAP_MARKER_FAILED",
+            f"cannot persist degraded audit state: {type(exc).__name__}",
+        ) from exc
+    return updated
 
 
 class GoalStore:
@@ -115,9 +158,107 @@ class GoalStore:
         )
         doc = goal.to_dict()
         self.store.put("goals", goal_id, doc, tenant_id=tenant_id, engagement_id=engagement_id)
-        _event(self.store, tenant_id=tenant_id, engagement_id=engagement_id, event_type="goal.created",
-               payload={"goal_id": goal_id, "run_id": run_id, "status": doc["status"], "title": title})
+        try:
+            gap_id = _event(self.store, tenant_id=tenant_id, engagement_id=engagement_id, event_type="goal.created",
+                            payload={"goal_id": goal_id, "run_id": run_id, "status": doc["status"], "title": title})
+        except PlannerError as exc:
+            if exc.code != "AUDIT_WRITE_FAILED":
+                raise
+            self._rollback_goal(goal_id, previous=None, expected_mutated=doc)
+            raise
+        if gap_id is not None:
+            doc = _mark_goal_audit_gaps(
+                self.store, doc, [gap_id], tenant_id=tenant_id, engagement_id=engagement_id
+            )
         return doc
+
+    def _rollback_goal(
+        self,
+        goal_id: str,
+        *,
+        previous: dict | None,
+        expected_mutated: dict,
+    ) -> None:
+        """Undo a goal mutation only when the store still holds our exact write.
+
+        Uses the store's atomic read-modify-write when replacing an existing
+        document so a concurrent writer's newer state is never overwritten.  For
+        a failed create, deletion is guarded by an equality check; if the state
+        changed concurrently, rollback fails with ``AUDIT_ROLLBACK_CONFLICT`` and
+        leaves the newer document intact.
+        """
+        tenant_id = str(expected_mutated.get("tenant_id") or "")
+        engagement_id = str(expected_mutated.get("engagement_id") or "")
+        try:
+            if previous is None:
+                delete = getattr(self.store, "delete", None)
+                if not callable(delete):
+                    raise PlannerError(
+                        "AUDIT_ROLLBACK_FAILED", "store cannot delete goals"
+                    )
+                lock = getattr(self.store, "_lock", None)
+                if lock is not None and hasattr(lock, "__enter__"):
+                    with lock:
+                        current = self.store.get("goals", goal_id)
+                        if current is None:
+                            return
+                        if current != expected_mutated:
+                            raise PlannerError(
+                                "AUDIT_ROLLBACK_CONFLICT",
+                                "goal changed concurrently; newer state preserved",
+                            )
+                        delete("goals", goal_id)
+                else:
+                    current = self.store.get("goals", goal_id)
+                    if current is None:
+                        return
+                    if current != expected_mutated:
+                        raise PlannerError(
+                            "AUDIT_ROLLBACK_CONFLICT",
+                            "goal changed concurrently; newer state preserved",
+                        )
+                    delete("goals", goal_id)
+                return
+
+            atomic = getattr(self.store, "atomic_change", None)
+            if callable(atomic):
+                conflict: list[bool] = [False]
+
+                def choose(docs: list[dict]) -> tuple[str, dict, str, str] | None:
+                    current = next(
+                        (d for d in docs if isinstance(d, dict) and d.get("goal_id") == goal_id),
+                        None,
+                    )
+                    if current is None or current != expected_mutated:
+                        conflict[0] = True
+                        return None
+                    return (goal_id, copy.deepcopy(previous), tenant_id, engagement_id)
+
+                restored = atomic("goals", choose)
+                if conflict[0] or restored is None:
+                    raise PlannerError(
+                        "AUDIT_ROLLBACK_CONFLICT",
+                        "goal changed concurrently; newer state preserved",
+                    )
+                return
+
+            current = self.store.get("goals", goal_id)
+            if current is None or current != expected_mutated:
+                raise PlannerError(
+                    "AUDIT_ROLLBACK_CONFLICT",
+                    "goal changed concurrently; newer state preserved",
+                )
+            self.store.put(
+                "goals", goal_id, copy.deepcopy(previous),
+                tenant_id=tenant_id, engagement_id=engagement_id,
+            )
+        except PlannerError:
+            raise
+        except Exception as exc:
+            raise PlannerError(
+                "AUDIT_ROLLBACK_FAILED",
+                f"cannot roll back unaudited goal state: {type(exc).__name__}",
+            ) from exc
 
     def get(self, goal_id: str, *, tenant_id: str, engagement_id: str | None = None) -> dict | None:
         if not isinstance(goal_id, str) or not goal_id:
@@ -180,6 +321,9 @@ class GoalStore:
             return doc
         if to_status not in GOAL_TRANSITIONS.get(current, set()):
             raise PlannerError("ILLEGAL_GOAL_TRANSITION", f"{current} -> {to_status}")
+        # Snapshot the complete pre-transition document before any mutation
+        # (including evidence_refs) so a total audit failure restores it exactly.
+        previous_doc = copy.deepcopy(doc)
         if to_status == "COMPLETED":
             linked = self._linked_evidence(goal_id, tenant_id, engagement_id)
             refs = [str(ref) for ref in (evidence_refs or []) if isinstance(ref, str) and ref]
@@ -188,23 +332,93 @@ class GoalStore:
                 refs = sorted(linked)
             if not refs or not linked or not set(refs).issubset(linked):
                 raise PlannerError("GOAL_EVIDENCE_REQUIRED", "goal completion requires evidence linked to facts")
-            doc = dict(doc)
+            doc = copy.deepcopy(doc)
             doc["evidence_refs"] = sorted(set(refs))
         else:
-            doc = dict(doc)
+            doc = copy.deepcopy(doc)
         doc["status"] = to_status
         doc["status_reason"] = str(reason or "")
         doc["updated_at"] = self._now()
         self.store.put("goals", goal_id, doc, tenant_id=tenant_id, engagement_id=engagement_id)
-        _event(self.store, tenant_id=tenant_id, engagement_id=engagement_id, event_type="goal.updated",
-               payload={"goal_id": goal_id, "from": current, "to": to_status, "reason": reason, "actor": actor})
+
+        # Exactly one event per transition.  Terminal transitions use their
+        # terminal event name instead of emitting goal.updated plus a second
+        # event, so a partial multi-event failure can never contradict state.
         if to_status == "COMPLETED":
-            _event(self.store, tenant_id=tenant_id, engagement_id=engagement_id, event_type="goal.completed",
-                   payload={"goal_id": goal_id, "evidence_refs": list(doc.get("evidence_refs") or [])})
+            event_type = "goal.completed"
+            event_payload: dict[str, Any] = {
+                "goal_id": goal_id, "from": current, "to": to_status,
+                "reason": reason, "actor": actor,
+                "evidence_refs": list(doc.get("evidence_refs") or []),
+            }
         elif to_status == "FAILED":
-            _event(self.store, tenant_id=tenant_id, engagement_id=engagement_id, event_type="goal.failed",
-                   payload={"goal_id": goal_id, "reason": reason})
+            event_type = "goal.failed"
+            event_payload = {
+                "goal_id": goal_id, "from": current, "to": to_status,
+                "reason": reason, "actor": actor,
+            }
+        else:
+            event_type = "goal.updated"
+            event_payload = {
+                "goal_id": goal_id, "from": current, "to": to_status,
+                "reason": reason, "actor": actor,
+            }
+        gap_ids: list[str] = []
+        try:
+            gap_id = _event(
+                self.store,
+                tenant_id=tenant_id,
+                engagement_id=engagement_id,
+                event_type=event_type,
+                payload=event_payload,
+            )
+        except PlannerError as exc:
+            if exc.code != "AUDIT_WRITE_FAILED":
+                raise
+            # No event committed: conditionally roll back only our exact write.
+            self._rollback_goal(goal_id, previous=previous_doc, expected_mutated=doc)
+            raise
+        if gap_id is not None:
+            gap_ids.append(gap_id)
+        if gap_ids:
+            doc = _mark_goal_audit_gaps(
+                self.store, doc, gap_ids, tenant_id=tenant_id, engagement_id=engagement_id
+            )
         return doc
+
+
+def _mark_fact_audit_gaps(
+    store: Any,
+    doc: dict,
+    gap_ids: list[str],
+    *,
+    tenant_id: str,
+    engagement_id: str,
+) -> dict:
+    """Attach durable degraded-audit status to a newly recorded fact."""
+    if not gap_ids:
+        return doc
+    updated = dict(doc)
+    updated["audit_degraded"] = True
+    existing = list(updated.get("audit_gap_ids") or [])
+    for gap_id in gap_ids:
+        if gap_id and gap_id not in existing:
+            existing.append(gap_id)
+    updated["audit_gap_ids"] = existing
+    try:
+        store.put(
+            "facts",
+            str(updated.get("fact_id") or ""),
+            updated,
+            tenant_id=tenant_id,
+            engagement_id=engagement_id,
+        )
+    except Exception as exc:
+        raise PlannerError(
+            "AUDIT_GAP_MARKER_FAILED",
+            f"cannot persist degraded audit fact state: {type(exc).__name__}",
+        ) from exc
+    return updated
 
 
 class FactStore:
@@ -360,10 +574,30 @@ class FactStore:
                 except Exception:
                     pass
             raise PlannerError("FACT_WRITE_FAILED", f"fact write failed: {type(exc).__name__}") from exc
-        _event(self.store, tenant_id=tenant_id, engagement_id=engagement_id, event_type="fact.recorded",
-               payload={"fact_id": fact_id, "goal_id": goal_id, "intent_id": intent_id,
-                        "action_id": action_id, "kind": kind, "evidence_refs": evidence_refs},
-               actor="aegis-facts")
+        try:
+            gap_id = _event(self.store, tenant_id=tenant_id, engagement_id=engagement_id, event_type="fact.recorded",
+                            payload={"fact_id": fact_id, "goal_id": goal_id, "intent_id": intent_id,
+                                     "action_id": action_id, "kind": kind, "evidence_refs": evidence_refs},
+                            actor="aegis-facts")
+        except PlannerError as exc:
+            if exc.code != "AUDIT_WRITE_FAILED":
+                raise
+            delete = getattr(self.store, "delete", None)
+            if callable(delete):
+                for link_id in written_links:
+                    try:
+                        delete("evidence_links", link_id)
+                    except Exception:
+                        pass
+                try:
+                    delete("facts", fact_id)
+                except Exception:
+                    pass
+            raise
+        if gap_id is not None:
+            doc = _mark_fact_audit_gaps(
+                self.store, doc, [gap_id], tenant_id=tenant_id, engagement_id=engagement_id
+            )
         return doc
 
     def get(self, fact_id: str, *, tenant_id: str, engagement_id: str | None = None) -> dict | None:
@@ -643,11 +877,20 @@ class AutonomousEngine:
                 intent_id=str(intent_id),
                 objective_id=(self.objective_for(spec) if self.objective_for else ""),
             )
-            _event(self.store, tenant_id=self.tenant_id, engagement_id=self.engagement_id,
-                   event_type="frontier.updated",
-                   payload={"goal_id": goal_id, "added_intent": doc["intent_id"], "woken_by_fact": fact.get("fact_id")})
+            gap_id = _event(self.store, tenant_id=self.tenant_id, engagement_id=self.engagement_id,
+                            event_type="frontier.updated",
+                            payload={"goal_id": goal_id, "added_intent": doc["intent_id"], "woken_by_fact": fact.get("fact_id")})
+            if gap_id is not None:
+                goal_doc = self.store.get("goals", goal_id)
+                if isinstance(goal_doc, dict):
+                    _mark_goal_audit_gaps(
+                        self.store, goal_doc, [gap_id],
+                        tenant_id=self.tenant_id, engagement_id=self.engagement_id,
+                    )
             return doc["intent_id"]
-        except FrontierError:
+        except FrontierError as exc:
+            if str(exc.code).startswith("AUDIT_"):
+                raise PlannerError(exc.code, exc.message) from exc
             return None
 
     # -- execution -----------------------------------------------------------
@@ -970,15 +1213,29 @@ class AutonomousEngine:
         goal_id = goal.get("goal_id", "")
         facts = self.facts.list(tenant_id=self.tenant_id, engagement_id=self.engagement_id, goal_id=goal_id) if goal_id else []
         summary = self.frontier.summary(self.tenant_id, self.engagement_id)
+        try:
+            audit = store_audit_status(self.store, tenant_id=self.tenant_id, engagement_id=self.engagement_id)
+        except Exception as exc:
+            raise PlannerError(
+                "AUDIT_STATUS_UNAVAILABLE",
+                f"cannot read audit gap state: {type(exc).__name__}",
+            ) from exc
+        reasons = list(incomplete)
+        if audit["audit_degraded"]:
+            reason = f"audit degraded: {len(audit['audit_gap_ids'])} event(s) failed"
+            if reason not in reasons:
+                reasons.append(reason)
         return {
             "goal": goal,
             "goal_id": goal_id,
             "status": goal.get("status", ""),
             "completed": goal.get("status") == "COMPLETED",
             "blocked": blocked or goal.get("status") in ("BLOCKED", "FAILED", "CANCELLED"),
-            "incomplete_reasons": list(incomplete),
+            "incomplete_reasons": reasons,
             "fact_ids": [f.get("fact_id") for f in facts],
             "frontier": summary,
+            "audit_degraded": audit["audit_degraded"],
+            "audit_gap_ids": audit["audit_gap_ids"],
         }
 
 

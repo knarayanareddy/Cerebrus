@@ -358,31 +358,41 @@ class SandboxTest(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "SANDBOX_UNAVAILABLE")
 
     def test_rootless_container_command_is_hardened(self) -> None:
+        copy_dir = self.tmp / "copy-work"
+        copy_dir.mkdir()
         cmd = sandbox.build_rootless_command(
-            ["python3", "-c", "print(1)"], image="aegis-worker:test", cwd=self.tmp, network="none"
+            ["python3", "-c", "print(1)"], image="aegis-worker:test", cwd=self.tmp,
+            network="none", host_workdir=copy_dir,
         )
         self.assertEqual(cmd[:3], ["podman", "run", "--rm"])
         for required in ("--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-                         "--pids-limit", "--memory", "--user", "65534:65534"):
+                         "--pids-limit", "--memory", "--ulimit", "--user", "65534:65534"):
             self.assertIn(required, cmd)
         self.assertNotIn("runsc", cmd)
         self.assertIn("none", cmd)
+        self.assertIn(f"{copy_dir.resolve()}:/work:ro", cmd)
+        self.assertNotIn(f"{self.tmp.resolve()}:/work:ro", cmd)
+        self.assertIn("-e", cmd)
+        self.assertIn(f"PATH={sandbox.CONTAINER_PATH}", cmd)
+        self.assertTrue(any(arg.startswith("cpu=") for arg in cmd))
         gvisor = sandbox.build_rootless_command(
-            ["true"], image="aegis-worker:test", cwd=self.tmp, network="none", gvisor=True
+            ["true"], image="aegis-worker:test", cwd=self.tmp, network="none",
+            host_workdir=copy_dir, gvisor=True,
         )
         self.assertIn("--runtime", gvisor)
         self.assertEqual(gvisor[gvisor.index("--runtime") + 1], "runsc")
         with self.assertRaises(SandboxUnavailable) as ctx:
             sandbox.build_rootless_command(
-                ["true"], image="aegis-worker:test", cwd=self.tmp, network="loopback"
+                ["true"], image="aegis-worker:test", cwd=self.tmp, network="loopback",
+                host_workdir=copy_dir,
             )
         self.assertEqual(ctx.exception.code, "CONTAINER_LOOPBACK_UNSUPPORTED")
         with self.assertRaises(ValueError):
-            sandbox.build_rootless_command(["true"], image="", cwd=self.tmp)
+            sandbox.build_rootless_command(["true"], image="", cwd=self.tmp, host_workdir=copy_dir)
         with self.assertRaises(ValueError):
             sandbox.build_rootless_command(["true"], image="x", cwd=self.tmp, writable=True)
-        copy_dir = self.tmp / "copy-work"
-        copy_dir.mkdir()
+        with self.assertRaises(ValueError):
+            sandbox.build_rootless_command(["true"], image="x", cwd=self.tmp)
         rw = sandbox.build_rootless_command(
             ["true"], image="aegis-worker:test", cwd=self.tmp, writable=True, host_workdir=copy_dir
         )

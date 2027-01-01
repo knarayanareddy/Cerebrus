@@ -10,6 +10,7 @@ constructing :class:`PostgresStore` without ``psycopg`` raises
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -28,15 +29,54 @@ from .models import (
     utc_now,
 )
 
-_APPEND_ONLY_COLLECTIONS = frozenset({"decisions"})
+from .store import AUDIT_GAP_COLLECTION, _APPEND_ONLY_COLLECTIONS, _append_only_error
+
+# ``decisions`` and ``audit_gaps`` are append-only document collections.
+# ``_APPEND_ONLY_COLLECTIONS`` is shared with the SQLite store.
+assert AUDIT_GAP_COLLECTION in _APPEND_ONLY_COLLECTIONS
 _JOB_STATUSES = frozenset({"DONE", "FAILED", "CANCELLED"})
-_MIGRATION_VERSION = "0001"
-_MIGRATION_PATH = Path(__file__).resolve().parent.parent / "migrations" / "0001_init.sql"
-_MIGRATION_0002 = Path(__file__).resolve().parent.parent / "migrations" / "0002_job_fence.sql"
-_MIGRATIONS: tuple[tuple[str, Path], ...] = (
-    ("0001", _MIGRATION_PATH),
-    ("0002", _MIGRATION_0002),
-)
+_MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "migrations"
+_MIGRATION_FILE_RE = re.compile(r"^(\d{4})_[A-Za-z0-9_]+\.sql$")
+_MIGRATION_VERSION_RE = re.compile(r"INSERT\s+INTO\s+schema_migrations\b", re.IGNORECASE)
+# Explicit unversioned SQL files applied by name outside the ordered loop.
+_KNOWN_UNVERSIONED_MIGRATIONS = frozenset({"0005_audit_gaps_append_only.sql"})
+
+
+def _discover_migrations(migrations_dir: Path | None = None) -> tuple[tuple[str, Path], ...]:
+    """Return every versioned ``NNNN_name.sql`` migration in filename order.
+
+    Versioned migrations are SQL files that insert their version into
+    ``schema_migrations``. Unversioned files such as the idempotent
+    ``0005_audit_gaps_append_only.sql`` guard are applied explicitly once in
+    ``_ensure_schema`` and are not part of the ordered version loop. Missing
+    migrations fail closed instead of silently omitting tables/columns from a
+    standalone Python worker.
+    """
+    directory = migrations_dir or _MIGRATIONS_DIR
+    if not directory.is_dir():
+        raise StoreUnavailable("MIGRATION_DIR_MISSING", f"{directory} is missing")
+    found: list[tuple[str, Path]] = []
+    for path in sorted(directory.iterdir(), key=lambda item: item.name):
+        if not path.is_file():
+            continue
+        match = _MIGRATION_FILE_RE.match(path.name)
+        if not match:
+            continue
+        try:
+            sql = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise StoreUnavailable("MIGRATION_UNREADABLE", path.name) from exc
+        if not _MIGRATION_VERSION_RE.search(sql):
+            if path.name in _KNOWN_UNVERSIONED_MIGRATIONS:
+                continue
+            raise StoreUnavailable("MIGRATION_VERSION_MISSING", path.name)
+        found.append((match.group(1), path))
+    if not found:
+        raise StoreUnavailable("MIGRATION_MISSING", "no migrations found")
+    return tuple(found)
+
+
+_AUDIT_GAP_MIGRATION = Path(__file__).resolve().parent.parent / "migrations" / "0005_audit_gaps_append_only.sql"
 _SCHEMA_LOCK_KEY = 741103001
 _ENSURED: set[str] = set()
 _ENSURED_LOCK = threading.Lock()
@@ -49,6 +89,8 @@ class StoreUnavailable(RuntimeError):
         self.code = code
         super().__init__(message or code)
 
+
+_MIGRATIONS: tuple[tuple[str, Path], ...] = _discover_migrations()
 
 class StaleFenceError(ValueError):
     """Raised when a worker writes with a stale or lost job fence token.
@@ -187,8 +229,20 @@ def _json_dumps(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, default=str)
 
 
+def _atomic_change_lock_key(collection: str) -> int:
+    """Stable signed int64 advisory-lock key for one document collection."""
+    digest = hashlib.sha256(f"aegis:atomic_change:{collection}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
 class PostgresStore:
     """PostgreSQL document/event store compatible with ``aegis.store.Store``."""
+
+    CAPABILITIES = frozenset({"atomic_change"})
+
+    def capabilities(self) -> frozenset[str]:
+        """Advertise store guarantees callers may rely on."""
+        return self.CAPABILITIES
 
     def __init__(self, dsn: str, *, connect_kwargs: dict | None = None):
         if not isinstance(dsn, str) or not dsn.strip():
@@ -227,7 +281,8 @@ class PostgresStore:
             if self.dsn in _ENSURED:
                 return
         scripts: list[tuple[str, list[str]]] = []
-        for version, sql_path in _MIGRATIONS:
+        migrations = _discover_migrations()
+        for version, sql_path in migrations:
             if not sql_path.is_file():
                 raise StoreUnavailable("MIGRATION_MISSING", f"{sql_path.name} is missing")
             scripts.append((version, split_sql_statements(sql_path.read_text(encoding="utf-8"))))
@@ -272,6 +327,9 @@ class PostgresStore:
                         self._conn.execute(
                             "ALTER TABLE outbox_deliveries ADD COLUMN IF NOT EXISTS max_attempts integer NOT NULL DEFAULT 3"
                         )
+                # Idempotent append-only guard for audit_gaps on all schemas.
+                for stmt in split_sql_statements(_AUDIT_GAP_MIGRATION.read_text(encoding="utf-8")):
+                    self._conn.execute(stmt)
         with _ENSURED_LOCK:
             _ENSURED.add(self.dsn)
 
@@ -363,9 +421,9 @@ class PostgresStore:
                         (collection, obj_id, tenant_id, engagement_id, payload),
                     )
                 except self._errors.UniqueViolation as exc:
-                    raise ValueError("DECISIONS_APPEND_ONLY") from exc
+                    raise ValueError(_append_only_error(collection)) from exc
                 except self._errors.RaiseException as exc:
-                    raise ValueError("DECISIONS_APPEND_ONLY") from exc
+                    raise ValueError(_append_only_error(collection)) from exc
                 return
             self._conn.execute(
                 "INSERT INTO documents (collection, obj_id, tenant_id, engagement_id, json, updated_at) "
@@ -389,7 +447,7 @@ class PostgresStore:
 
     def delete(self, collection: str, obj_id: str) -> None:
         if collection in _APPEND_ONLY_COLLECTIONS:
-            raise ValueError("DECISIONS_APPEND_ONLY")
+            raise ValueError(_append_only_error(collection))
         with self._lock, self._write_tx():
             try:
                 self._conn.execute(
@@ -397,7 +455,59 @@ class PostgresStore:
                     (collection, obj_id),
                 )
             except self._errors.RaiseException as exc:
-                raise ValueError("DECISIONS_APPEND_ONLY") from exc
+                raise ValueError(_append_only_error(collection)) from exc
+
+    def atomic_change(
+        self,
+        collection: str,
+        choose: Callable[[list[dict]], tuple[str, dict, str, str] | None],
+    ) -> dict | None:
+        """Atomically read a collection, choose one document, and persist it.
+
+        A transaction-scoped advisory lock serializes writers for the same
+        collection across processes and replicas; ``SELECT ... FOR UPDATE`` plus
+        the upsert keeps the read-modify-write in one PostgreSQL transaction.
+        When a job fence is active, the job row is checked inside the same
+        transaction.  Matches ``aegis.store.Store.atomic_change`` semantics.
+        """
+        if not isinstance(collection, str) or not collection:
+            raise ValueError("COLLECTION_REQUIRED")
+        if collection in _APPEND_ONLY_COLLECTIONS:
+            raise ValueError(_append_only_error(collection))
+        with self._lock:
+            fence = self._active_fence()
+            with self._conn.transaction():
+                if fence is not None:
+                    self._assert_fence_locked(fence)
+                self._conn.execute(
+                    "SELECT pg_advisory_xact_lock(%s)",
+                    (_atomic_change_lock_key(collection),),
+                )
+                rows = self._conn.execute(
+                    "SELECT json FROM documents WHERE collection = %s ORDER BY seq FOR UPDATE",
+                    (collection,),
+                ).fetchall()
+                docs = []
+                for row in rows:
+                    value = row[0]
+                    docs.append(value if isinstance(value, dict) else json.loads(value))
+                change = choose(docs)
+                if change is None:
+                    return None
+                obj_id, data, tenant_id, engagement_id = change
+                if not isinstance(obj_id, str) or not obj_id:
+                    raise ValueError("OBJ_ID_REQUIRED")
+                if not isinstance(data, dict):
+                    raise TypeError("data must be a dict")
+                self._conn.execute(
+                    "INSERT INTO documents (collection, obj_id, tenant_id, engagement_id, json, updated_at) "
+                    "VALUES (%s, %s, %s, %s, %s::jsonb, now()) "
+                    "ON CONFLICT (collection, obj_id) DO UPDATE SET "
+                    "tenant_id = EXCLUDED.tenant_id, engagement_id = EXCLUDED.engagement_id, "
+                    "json = EXCLUDED.json, updated_at = now()",
+                    (collection, obj_id, tenant_id, engagement_id, _json_dumps(data)),
+                )
+                return data
 
     def list(
         self,

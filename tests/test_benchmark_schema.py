@@ -184,16 +184,19 @@ class BenchmarkRunnerOutputTests(unittest.TestCase):
                 self.assertTrue(proof["evidence_bundle_present"])
                 self.assertTrue(proof["evidence_bundle_valid"])
                 self.assertTrue(proof["signature_valid"])
-                self.assertEqual(proof["min_proof_level"], "REPRODUCED")
+                if case["observed"]["confirmed_findings"] > 0:
+                    self.assertEqual(proof["min_proof_level"], "REPRODUCED")
+                else:
+                    self.assertIsNone(proof["min_proof_level"])
                 for key in ("findings_json", "sarif", "report_md", "run_manifest", "evidence_bundle"):
                     rel = case["artifacts"][key]
                     self.assertIsInstance(rel, str, key)
                     self.assertTrue((self.out_path.parent / rel).exists(), f"{case['case_id']}: {key}")
         full = next(case for case in supported if case["case_id"] == "lab_full_blind")
-        self.assertEqual(len(full["observed"]["rules"]), 11)
-        self.assertEqual(full["observed"]["confirmed_findings"], 12)
+        self.assertEqual(len(full["observed"]["rules"]), 16)
+        self.assertEqual(full["observed"]["confirmed_findings"], 5)
         source_only = next(case for case in supported if case["case_id"] == "lab_source_only_blind")
-        self.assertEqual(len(source_only["observed"]["rules"]), 6)
+        self.assertEqual(len(source_only["observed"]["rules"]), 11)
         self.assertNotIn("AEGIS-HDR-001", source_only["observed"]["rules"])
         self.assertEqual(self.result["tracks"]["blind"]["summary"]["passed"], 2)
         self.assertEqual(self.result["tracks"]["hinted"]["summary"]["passed"], 1)

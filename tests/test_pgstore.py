@@ -14,8 +14,15 @@ from aegis.models import (
     RunEvent,
     new_id,
 )
-from aegis.pgstore import PostgresStore, StoreUnavailable, split_sql_statements
-from aegis.store import Store
+from aegis.frontier import Frontier, FrontierError
+from aegis.pgstore import (
+    PostgresStore,
+    StaleFenceError,
+    StoreUnavailable,
+    _discover_migrations,
+    split_sql_statements,
+)
+from aegis.store import Store, audit_status, record_audit_gap
 from tests.pg_support import PG_AVAILABLE, pg_dsn
 
 
@@ -45,6 +52,41 @@ def _make_decision(action: Action, decision: str = "ALLOW") -> PolicyDecision:
     )
 
 
+class MigrationDiscoveryTests(unittest.TestCase):
+    def test_discovers_every_versioned_sql_migration_in_order(self):
+        migrations = _discover_migrations()
+        versions = [version for version, _path in migrations]
+        names = [path.name for _version, path in migrations]
+        self.assertEqual(versions, sorted(versions))
+        for required in ("0001", "0002", "0003", "0004"):
+            self.assertIn(required, versions)
+        self.assertNotIn("0005", versions)
+        self.assertIn("0003_planner.sql", names)
+        self.assertIn("0004_identity.sql", names)
+
+    def test_missing_directory_fails_closed(self):
+        with self.assertRaises(StoreUnavailable) as ctx:
+            _discover_migrations(__import__("pathlib").Path("/nonexistent-aegis-migrations"))
+        self.assertEqual(ctx.exception.code, "MIGRATION_DIR_MISSING")
+
+    def test_unknown_unversioned_numeric_migration_fails_closed(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory(prefix="aegis-mig-") as tmp:
+            root = Path(tmp)
+            (root / "0004_identity.sql").write_text(
+                "INSERT INTO schema_migrations (version) VALUES ('0004');", encoding="utf-8"
+            )
+            (root / "0005_audit_gaps_append_only.sql").write_text("SELECT 1;", encoding="utf-8")
+            found = _discover_migrations(root)
+            self.assertEqual([version for version, _ in found], ["0004"])
+            (root / "0006_unknown_guard.sql").write_text("SELECT 1;", encoding="utf-8")
+            with self.assertRaises(StoreUnavailable) as ctx:
+                _discover_migrations(root)
+            self.assertEqual(ctx.exception.code, "MIGRATION_VERSION_MISSING")
+
+
 class _PgCase(unittest.TestCase):
     dsn: str | None = None
 
@@ -60,6 +102,95 @@ class _PgCase(unittest.TestCase):
 
 
 class PgDocumentTests(_PgCase):
+    def test_fresh_schema_applies_versioned_migrations_and_audit_guard(self):
+        import psycopg
+        from aegis.pgstore import _ENSURED
+
+        schema = "aegis_mig_" + new_id("s").replace("_", "").lower()
+        with psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute(f"CREATE SCHEMA {schema}")
+        self.addCleanup(self._drop_schema, schema)
+        _ENSURED.discard(self.dsn)
+        fresh = PostgresStore(self.dsn, connect_kwargs={"options": f"-c search_path={schema},public"})
+        self.addCleanup(fresh.close)
+        versions = {
+            row[0]
+            for row in fresh._conn.execute("SELECT version FROM schema_migrations").fetchall()
+        }
+        for required in ("0001", "0002", "0003", "0004"):
+            self.assertIn(required, versions)
+        for table in ("planner_goals", "planner_intents", "planner_facts", "users"):
+            row = fresh._conn.execute("SELECT to_regclass(%s)", (f"{schema}.{table}",)).fetchone()
+            self.assertIsNotNone(row and row[0], table)
+        columns = {
+            row[0]
+            for row in fresh._conn.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = %s AND table_name = 'users'",
+                (schema,),
+            ).fetchall()
+        }
+        self.assertIn("mfa_enabled", columns)
+        self.assertIn("mfa_secret", columns)
+        trigger = fresh._conn.execute(
+            "SELECT tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = %s AND c.relname = 'documents' AND t.tgname = 'audit_gaps_immutable'",
+            (schema,),
+        ).fetchone()
+        self.assertIsNotNone(trigger)
+
+    def _drop_schema(self, schema: str) -> None:
+        import psycopg
+
+        try:
+            with psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        except Exception:
+            pass
+
+    def test_atomic_change_and_capability(self):
+        self.assertIn("atomic_change", self.store.capabilities())
+        self.store.put("counters", "c1", {"n": 1}, tenant_id="t1", engagement_id="e1")
+
+        def increment(docs):
+            doc = docs[0]
+            updated = dict(doc)
+            updated["n"] = doc["n"] + 1
+            return ("c1", updated, "t1", "e1")
+
+        result = self.store.atomic_change("counters", increment)
+        self.assertEqual(result["n"], 2)
+        self.assertEqual(self.store.get("counters", "c1")["n"], 2)
+        self.assertIsNone(self.store.atomic_change("counters", lambda docs: None))
+        with self.assertRaises(RuntimeError):
+            self.store.atomic_change("counters", lambda docs: (_ for _ in ()).throw(RuntimeError("boom")))
+        self.assertEqual(self.store.get("counters", "c1")["n"], 2)
+
+    def test_audit_gaps_are_append_only(self):
+        engagement = new_id("eng")
+        gap_id = record_audit_gap(
+            self.store, tenant_id="t-pg", engagement_id=engagement, source="test",
+            event_type="goal.created", payload={"goal_id": "g1"}, actor="test",
+            error=RuntimeError("event store down"),
+        )
+        self.assertIsNotNone(gap_id)
+        before = self.store.get("audit_gaps", gap_id)
+        with self.assertRaises(ValueError) as ctx:
+            self.store.put("audit_gaps", gap_id, {"gap_id": gap_id, "degraded": False},
+                           tenant_id="t-pg", engagement_id=engagement)
+        self.assertEqual(str(ctx.exception), "AUDIT_GAPS_APPEND_ONLY")
+        with self.assertRaises(ValueError) as dctx:
+            self.store.delete("audit_gaps", gap_id)
+        self.assertEqual(str(dctx.exception), "AUDIT_GAPS_APPEND_ONLY")
+        with self.assertRaises(self.store._errors.RaiseException):
+            self.store._conn.execute(
+                "UPDATE documents SET json = '{}'::jsonb WHERE collection = 'audit_gaps' AND obj_id = %s",
+                (gap_id,),
+            )
+        self.assertEqual(self.store.get("audit_gaps", gap_id), before)
+        self.assertTrue(audit_status(self.store, tenant_id="t-pg", engagement_id=engagement)["audit_degraded"])
+
     def test_put_get_delete_and_upsert_order(self):
         tenant = new_id("t")
         for i in range(3):
@@ -527,6 +658,99 @@ class PgParityAndMigrationTests(_PgCase):
         self.assertEqual(len(executed), 1)
         self.assertIn("action.decision.recorded", [e["type"] for e in self.store.events(engagement_id=eng)])
         self.assertIsNotNone(self.store.get("actions", action.id))
+
+
+
+class PgFrontierTests(_PgCase):
+    def _add_intent(self, tenant: str, engagement: str, intent_id: str) -> dict:
+        return Frontier(self.store).add_intent(
+            goal_id="g-pg", tenant_id=tenant, engagement_id=engagement,
+            kind="scan", tool="code.scan", intent_id=intent_id,
+        )
+
+    def test_frontier_claim_exactly_once_across_connections(self):
+        tenant, engagement, intent_id = new_id("t"), new_id("eng"), new_id("int")
+        doc = self._add_intent(tenant, engagement, intent_id)
+        stores = [PostgresStore(self.dsn), PostgresStore(self.dsn)]
+        for store in stores:
+            self.addCleanup(store.close)
+        barrier = threading.Barrier(2)
+        results: list[dict | None] = []
+        errors: list[BaseException] = []
+        lock = threading.Lock()
+
+        def claim(store: PostgresStore) -> None:
+            try:
+                barrier.wait(timeout=10)
+                claimed = Frontier(store).claim("pg-worker", tenant_id=tenant, engagement_id=engagement)
+                with lock:
+                    results.append(claimed)
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                with lock:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=claim, args=(store,)) for store in stores]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(20)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+        claimed = [item for item in results if item is not None]
+        self.assertEqual(len(claimed), 1)
+        self.assertEqual(claimed[0]["intent_id"], doc["intent_id"])
+        persisted = self.store.get("intents", doc["intent_id"])
+        self.assertEqual(persisted["attempts"], 1)
+        self.assertEqual(persisted["fence_token"], 1)
+        self.assertEqual(persisted["lease_owner"], "pg-worker")
+
+    def test_frontier_stale_owner_rejected_after_lease_loss(self):
+        tenant, engagement, intent_id = new_id("t"), new_id("eng"), new_id("int")
+        store1, store2 = PostgresStore(self.dsn), PostgresStore(self.dsn)
+        self.addCleanup(store1.close)
+        self.addCleanup(store2.close)
+        clock = [1000.0]
+        frontier1 = Frontier(store1, now_fn=lambda: clock[0], lease_seconds=1)
+        frontier2 = Frontier(store2, now_fn=lambda: 1002.0, lease_seconds=10)
+        frontier1.add_intent(
+            goal_id="g-pg", tenant_id=tenant, engagement_id=engagement,
+            kind="scan", tool="code.scan", intent_id=intent_id,
+        )
+        first = frontier1.claim("pg-w1", tenant_id=tenant, engagement_id=engagement)
+        self.assertEqual(first["fence_token"], 1)
+        clock[0] = 1002.0
+        reclaimed = frontier2.claim("pg-w2", tenant_id=tenant, engagement_id=engagement)
+        self.assertIsNotNone(reclaimed)
+        self.assertEqual(reclaimed["intent_id"], intent_id)
+        self.assertEqual(reclaimed["fence_token"], 2)
+        with self.assertRaises(FrontierError) as ctx:
+            frontier1.complete(intent_id, "pg-w1", first["fence_token"])
+        self.assertEqual(ctx.exception.code, "STALE_FENCE")
+        persisted = store2.get("intents", intent_id)
+        self.assertEqual(persisted["fence_token"], 2)
+        self.assertEqual(persisted["lease_owner"], "pg-w2")
+        self.assertEqual(persisted["status"], "CLAIMED")
+
+    def test_frontier_active_job_fence_enforced(self):
+        tenant, engagement, intent_id = new_id("t"), new_id("eng"), new_id("int")
+        job = self.store.enqueue_job("run", {"n": "frontier-fence"}, engagement_id=engagement)
+        claimed_job = self.store.claim_job("pg-job-w1", lease_seconds=60)
+        self.assertEqual(claimed_job["job_id"], job["job_id"])
+        token = claimed_job["fence_token"]
+        self._add_intent(tenant, engagement, intent_id)
+        other = PostgresStore(self.dsn)
+        self.addCleanup(other.close)
+        with self.store.fenced_job(job["job_id"], token):
+            frontier = Frontier(self.store)
+            first = frontier.claim("fence-worker", tenant_id=tenant, engagement_id=engagement)
+            self.assertIsNotNone(first)
+            self.assertEqual(first["intent_id"], intent_id)
+            other.finish_job(job["job_id"], "DONE", fence_token=token)
+            with self.assertRaises(StaleFenceError):
+                frontier.claim("fence-worker-2", tenant_id=tenant, engagement_id=engagement)
+        persisted = self.store.get("intents", intent_id)
+        self.assertEqual(persisted["attempts"], 1)
+        self.assertEqual(persisted["lease_owner"], "fence-worker")
 
 
 if __name__ == "__main__":

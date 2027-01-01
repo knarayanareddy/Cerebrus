@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from aegis.evidence import EvidenceStore
+from aegis.evidence import EvidenceStore, save_artifact
 from aegis.findings import FindingService
 from aegis.models import FindingStatus, ProofLevel
 from aegis.remediation import RemediationError, RemediationWorker
@@ -53,6 +53,24 @@ class RetestBase(unittest.TestCase):
         findings = FindingService(store, evidence)
         finding = next(
             f for f in findings.list(engagement) if f.location.get("rule_id") == "AEGIS-XSS-001"
+        )
+        # The default scan now honestly keeps static code.scan findings at
+        # TRIAGE/CORROBORATED. This fixture supplies a fresh independent
+        # verification action/evidence so the retest/remediation workflow itself
+        # can be tested without weakening production proof semantics.
+        verification_ev = evidence.put(
+            json.dumps({"findings": []}).encode("utf-8"),
+            kind="tool_output", media_type="application/json",
+            engagement_id=engagement, actor="agent:verifier",
+            source={"action_id": "act_independent_retest_fixture", "tool": "http.observe"},
+        )
+        save_artifact(store, verification_ev)
+        finding = findings.transition(
+            finding.finding_id, FindingStatus.VALIDATED.value,
+            actor="agent:verifier", run_id=result.run_id,
+            proof_level=ProofLevel.REPRODUCED.value,
+            verification_evidence_refs=[verification_ev.evidence_id],
+            verification_action_id="act_independent_retest_fixture",
         )
         self.assertEqual(finding.status, "VALIDATED")
         self.assertEqual(finding.proof_level, ProofLevel.REPRODUCED.value)
@@ -149,7 +167,7 @@ class RetestTests(RetestBase):
         self.assertEqual((updated.history[-1]["to"]), "FIXED")
         self.assertEqual(updated.history[-1]["reason"], "RETEST_CLEAN_FIXED")
 
-    def test_unfixed_copy_still_reproducible_returns_to_validated(self) -> None:
+    def test_unfixed_copy_static_probe_cannot_confirm(self) -> None:
         ctx = self._discover("eng_rt_still")
         finding = ctx["finding"]
         self._fix_and_move_to_retest(ctx)
@@ -159,16 +177,31 @@ class RetestTests(RetestBase):
             finding.finding_id, source_root=unfixed, source_asset=SOURCE_ASSET,
             out_dir=self.root / "retests-still",
         )
-        self.assertEqual(result["outcome"], "STILL_REPRODUCIBLE", result)
+        self.assertEqual(result["outcome"], "CANNOT_CONFIRM", result)
+        self.assertEqual(result["reason"], "STATIC_HIT_REMAINS")
         updated = ctx["findings"].get(finding.finding_id)
-        self.assertEqual(updated.status, "VALIDATED")
-        self.assertGreaterEqual(updated.proof_level, ProofLevel.REPRODUCED.value)
+        self.assertEqual(updated.status, FindingStatus.CANNOT_CONFIRM.value)
         self.assertNotEqual(updated.status, "FIXED")
         self.assertTrue(result["probe_evidence_refs"])
-        for ref in result["probe_evidence_refs"]:
-            artifact = ctx["store"].get("evidence", ref)
-            self.assertTrue(ctx["evidence"].verify(artifact))
-            self.assertNotIn(ref, finding.evidence_refs)
+
+    def test_changed_source_with_static_hit_remains_cannot_confirm(self) -> None:
+        ctx = self._discover("eng_rt_static_remains")
+        self._fix_and_move_to_retest(ctx)
+        vulnerable_copy = self.root / "still-vulnerable"
+        shutil.copytree(ctx["source"], vulnerable_copy)
+        # Change the source tree (add a harmless comment) while keeping the
+        # original static XSS sink line intact. The static hit remains, so it
+        # can neither validate reproduction nor prove FIXED.
+        target = vulnerable_copy / "app.py"
+        target.write_text(target.read_text(encoding="utf-8") + "\n# harmless change\n", encoding="utf-8")
+        outcome = self._worker(ctx).retest(
+            ctx["finding"].finding_id, source_root=vulnerable_copy, source_asset=SOURCE_ASSET,
+            actor="user:reviewer", out_dir=self.root / "retests-static-remains",
+        )
+        self.assertEqual(outcome["outcome"], "CANNOT_CONFIRM", outcome)
+        final = ctx["findings"].get(ctx["finding"].finding_id)
+        self.assertNotEqual(final.status, "FIXED")
+        self.assertEqual(final.status, "CANNOT_CONFIRM")
 
     def test_environment_mismatch_cannot_confirm(self) -> None:
         with LabServer() as lab:

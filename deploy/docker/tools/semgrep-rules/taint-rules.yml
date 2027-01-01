@@ -1,0 +1,72 @@
+# AEGIS V3-05 draft Semgrep taint rule pack (metadata + rules).
+#
+# STATUS: DRAFT, NOT WIRED, NOT EXECUTED, NOT DIGEST-PINNED. The real `semgrep`
+# binary (pinned 1.95.0 in aegis/tool_manifests.py) is not installed here and
+# the container image is not built in this environment. No runtime argv
+# references this file; the default `semgrep.scan` uses the unpinned registry
+# config `p/security-audit`. The stdlib fallback used by the default R0/R1 code
+# audit lives in aegis/taint_analysis.py (ruleset aegis-taint-v1).
+rules:
+  - id: aegis.taint.sql-format
+    mode: taint
+    languages: [python]
+    severity: ERROR
+    message: Untrusted request/parameter data flows into a SQL execution sink. Use bound parameters.
+    metadata:
+      category: security
+      vulnerability_class: sql_injection
+      tags: [taint, sql-injection]
+    pattern-sources:
+      - pattern-either:
+          - pattern: request.args.get(...)
+          - pattern: request.form.get(...)
+          - pattern: request.get_json(...)
+          - pattern: input(...)
+    pattern-sinks:
+      - pattern-either:
+          - pattern: $CURSOR.execute(...)
+          - pattern: $CURSOR.executemany(...)
+    pattern-sanitizers:
+      - pattern: int(...)
+      - pattern: $X.format(...)  # only safe with literal format strings; reviewed manually
+  - id: aegis.taint.cmd-shell
+    mode: taint
+    languages: [python]
+    severity: ERROR
+    message: Untrusted data flows into a shell command sink. Use shell=False with an argument list.
+    metadata:
+      category: security
+      vulnerability_class: command_injection
+      tags: [taint, command-injection]
+    pattern-sources:
+      - pattern-either:
+          - pattern: request.args.get(...)
+          - pattern: request.form.get(...)
+          - pattern: input(...)
+    pattern-sinks:
+      - pattern-either:
+          - pattern: subprocess.run(..., shell=True, ...)
+          - pattern: subprocess.Popen(..., shell=True, ...)
+          - pattern: os.system(...)
+    pattern-sanitizers:
+      - pattern: shlex.quote(...)
+  - id: aegis.taint.path-open
+    mode: taint
+    languages: [python]
+    severity: WARNING
+    message: Untrusted data flows into a filesystem path sink. Resolve under a fixed base directory.
+    metadata:
+      category: security
+      vulnerability_class: path_traversal
+      tags: [taint, path-traversal]
+    pattern-sources:
+      - pattern-either:
+          - pattern: request.args.get(...)
+          - pattern: request.form.get(...)
+    pattern-sinks:
+      - pattern-either:
+          - pattern: open(...)
+          - pattern: pathlib.Path(...)
+    pattern-sanitizers:
+      - pattern: os.path.basename(...)
+      - pattern: werkzeug.utils.secure_filename(...)
