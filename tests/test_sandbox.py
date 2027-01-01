@@ -386,6 +386,8 @@ class SandboxTest(unittest.TestCase):
         )
         self.assertIn("--runtime", gvisor)
         self.assertEqual(gvisor[gvisor.index("--runtime") + 1], "runsc")
+        self.assertIn("--runtime-flag", gvisor)
+        self.assertEqual(gvisor[gvisor.index("--runtime-flag") + 1], "ignore-cgroups")
         absolute = sandbox.build_rootless_command(
             ["true"], image="aegis-worker:test", cwd=self.tmp, network="none",
             host_workdir=copy_dir, gvisor=True, seccomp_profile=profile,

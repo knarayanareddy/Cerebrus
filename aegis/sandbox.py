@@ -1420,7 +1420,7 @@ def build_rootless_command(
         cmd.extend(["--name", container_name])
     if gvisor:
         runtime = str(gvisor_runtime or "runsc")
-        cmd.extend(["--runtime", runtime])
+        cmd.extend(["--runtime", runtime, "--runtime-flag", "ignore-cgroups"])
     cmd.extend([
         "-v", f"{workdir}:/work:{mode}",
         "-w", "/work",
