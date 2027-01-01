@@ -1,0 +1,43 @@
+name: Apply container rlimit fix readable
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - freebuff/186f5358ba4d2835c4843a04
+permissions:
+  contents: write
+jobs:
+  apply:
+    if: github.event.head_commit.message == 'Apply readable workflow for rlimit fix'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: freebuff/186f5358ba4d2835c4843a04
+          fetch-depth: 0
+      - name: Apply edits and push
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          sandbox = Path("aegis/sandbox.py")
+          text = sandbox.read_text(encoding="utf-8")
+          old = '        "--memory", f"{int(max_memory_mb)}m",\n        "--cpus", "1",\n        "--ulimit", f"cpu={int(max_cpu_seconds)}:{int(max_cpu_seconds)}",\n        "--user", "65534:65534",\n'
+          new = '        "--memory", f"{int(max_memory_mb)}m",\n        "--cpus", "1",\n        "--ulimit", f"cpu={int(max_cpu_seconds)}:{int(max_cpu_seconds)}",\n        # gVisor with --ignore-cgroups drops cgroup limits; enforce memory,\n        # process count and file size as guest rlimits as well.\n        "--ulimit", f"as={int(max_memory_mb) * 1024 * 1024}:{int(max_memory_mb) * 1024 * 1024}",\n        "--ulimit", f"nproc={int(max_pids)}:{int(max_pids)}",\n        "--ulimit", f"fsize={16 * 1024 * 1024}:{16 * 1024 * 1024}",\n        "--user", "65534:65534",\n'
+          assert text.count(old) == 1
+          sandbox.write_text(text.replace(old, new), encoding="utf-8")
+
+          test_sandbox = Path("tests/test_sandbox.py")
+          text = test_sandbox.read_text(encoding="utf-8")
+          old = '        self.assertTrue(any(arg.startswith("cpu=") for arg in cmd))\n'
+          new = old + '        self.assertTrue(any(arg.startswith("as=") for arg in cmd))\n        self.assertTrue(any(arg.startswith("nproc=") for arg in cmd))\n        self.assertTrue(any(arg.startswith("fsize=") for arg in cmd))\n'
+          assert text.count(old) == 1
+          test_sandbox.write_text(text.replace(old, new), encoding="utf-8")
+          PY
+          git diff --check
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add aegis/sandbox.py tests/test_sandbox.py
+          git commit -m "Enforce container memory, pids and file-size rlimits"
+          git push origin HEAD:freebuff/186f5358ba4d2835c4843a04
