@@ -10,11 +10,11 @@ release-artifact, SBOM, verification and fake-control-plane checks).
 **Not run in this VM:** `console/node_modules` is absent
 so the console `npm run build` was not rerun; there is no Docker daemon, no
 `kubectl` and no Kubernetes cluster, so **the images were not built and nothing
-here was deployed or run in a cluster**. CI runs the checks that are
-**unverified until a CI run completes**: `scripts/compose_smoke.py` (Compose
-smoke, after building `console/dist`), `scripts/kind_smoke.py` (kind deploy
-with `deploy/k8s/overlays/kind`), and the Playwright console suite under
-`tests/e2e/`. The control-plane image copies all of `migrations/` and the Go
+here was deployed or run in a cluster**. CI runs these checks; CI run `53199565577` on V4 head `aa3e2e96` passed
+`scripts/compose_smoke.py` (Compose smoke), `scripts/kind_smoke.py` (kind
+deploy with `deploy/k8s/overlays/kind`), the Playwright console suite under
+`tests/e2e/` and the image build/scan job. They remain unverified locally in
+this VM (no Docker daemon, no cluster). The control-plane image copies all of `migrations/` and the Go
 entry point applies each `*.sql` file in sorted order (`0001_init.sql`,
 `0002_job_fence.sql`, `0003_planner.sql`, `0004_identity.sql`). See `docs/RELEASE.md` for the release,
 upgrade, rollback and backup/restore procedures and the recorded V2-06 cap; see
@@ -25,9 +25,9 @@ retention/key-rotation scripts) are tested locally only and are **unverified** i
 V4-03 sandbox boundary, backend selection (`AEGIS_SANDBOX_BACKEND` /
 `AEGIS_SANDBOX_IMAGE`) and the AppArmor/SELinux scope decision are in
 [`deploy/security/README.md`](security/README.md). CI job `sandbox-adversarial`
-is defined to run real Linux preflight/adversarial checks and rootless
-Podman/gVisor container checks; those container runs and the workflow itself
-were not executed in this VM.
+ran and passed in CI run `53199565577` on `aa3e2e96` (real Linux
+preflight/adversarial checks, real rootless Podman check and real gVisor
+check); those container runs were not executed in this VM.
 
 ## Components
 

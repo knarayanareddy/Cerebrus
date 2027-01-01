@@ -18,20 +18,23 @@ Review gate: CI job `sandbox-adversarial` plus structural manifest tests in
   `aegis-seccomp-v1` filter. `AEGIS_SANDBOX_BACKEND=rootless-podman` or
   `rootless-gvisor` plus `AEGIS_SANDBOX_IMAGE` routes R0/R1 child processes
   through rootless Podman or gVisor `runsc` with read-only rootfs, no network,
-  dropped capabilities, CPU-time/PID/memory limits, `no-new-privileges` and a
-  disposable readable work copy. Container backends use the runtime-default
-  seccomp policy (gVisor release-20261231.0 enables OCI seccomp by default);
-  the startup probe requires `Seccomp: 2` from `/proc/self/status` and mount
-  denial, so an unconfined runtime fails closed.
+  dropped capabilities, CPU-time/PID/memory/file-size limits, `no-new-privileges`
+  and a disposable readable work copy. Container backends receive an explicit
+  OCI `aegis-seccomp-v1` seccomp profile (same blocked escape syscalls and
+  denied clone namespace flags as the unshare filter; `clone3` returns ENOSYS);
+  gVisor adds `--runtime-flag ignore-cgroups` and a guest wrapper for
+  RLIMIT_AS/CPU/NPROC/FSIZE because cgroup limits are ignored. The startup
+  probe requires `Seccomp: 2` from `/proc/self/status` plus mount denial, so an
+  unconfined runtime fails closed.
 - Any missing backend, runtime, image, namespace/seccomp capability or failed
   startup probe stops production startup. There is no silent insecure fallback.
   Child targets use `python3` from the sandbox rootfs/image (or trusted
   `AEGIS_SANDBOX_PYTHON`), never a host-only interpreter path.
-- CI job `sandbox-adversarial` is defined to run real Linux unshare+seccomp
-  preflight and adversarial tests (blocked syscalls, escape/secret reads,
-  DNS/outbound network, fork/memory/disk exhaustion, crash/timeout cleanup),
-  plus real rootless Podman and gVisor container checks. The workflow has not
-  been executed yet in this branch's local session.
+- CI job `sandbox-adversarial` ran and passed in CI run `53199565577` on
+  `aa3e2e96` (2027-01-01): real Linux unshare+seccomp preflight and adversarial
+  tests (61 tests OK, 2 skipped), real rootless Podman check (1 test OK,
+  18.775s), and real gVisor check (1 test OK, 9.625s), after building the worker
+  image and loading it into rootless Podman.
 
 ## AppArmor and SELinux scope decision
 
@@ -57,6 +60,6 @@ unverified claim:
 
 - Local Linux VM: real `unshare` + `aegis-seccomp-v1` preflight and adversarial
   tests run here. Rootless Podman, gVisor `runsc`, Docker image builds and
-  Kubernetes execution are wired and defined for CI job `sandbox-adversarial`;
-  they are not installed in this VM and that workflow has not run, so their
-  live results are unverified until CI runs.
+  Kubernetes execution are not installed in this VM; their CI evidence is run
+  `53199565577` on `aa3e2e96` (CI success, including `sandbox-adversarial`,
+  Compose and Kind jobs). Local live container/K8s results are unverified here.

@@ -7,6 +7,12 @@ fixes:
 - `docs/reviews/v4-wave-1-round-4-assurance.md` — `CHANGES REQUIRED`
 - `docs/reviews/v4-wave-1-round-4-product.md` — `CHANGES REQUIRED`
 
+> Round-5 update (2027-01-01): the runtime-default seccomp statement in this
+> historical record was superseded. Container backends now receive an explicit
+> OCI `aegis-seccomp-v1` profile (see `v4-wave-1-round-5-fixes.md`). CI run
+> `53199565577` on `aa3e2e96` passed the real rootless Podman and gVisor
+> checks, so the open V4-03 CI cap described below is closed.
+
 ## Fixes applied
 
 ### Security and Assurance
