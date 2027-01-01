@@ -1,0 +1,32 @@
+name: Apply G1 closure docs patch
+on:
+  push:
+    branches:
+      - freebuff/186f5358ba4d2835c4843a04
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apply:
+    if: github.event.head_commit.message == 'Add apply g1docs workflow'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: freebuff/186f5358ba4d2835c4843a04
+          fetch-depth: 0
+      - name: Apply G1 docs patch and push
+        run: |
+          set -euo pipefail
+          cat .github/g1docs.b64.00 .github/g1docs.b64.01 > /tmp/g1docs.patch.gz
+          echo "fca031c21cce3753a8169a0c627d1d580445faf51df0d01dcabe2e897af91e3f  /tmp/g1docs.patch.gz" | sha256sum -c -
+          gunzip -c /tmp/g1docs.patch.gz > /tmp/g1docs.patch
+          git apply /tmp/g1docs.patch
+          git diff --check
+          git rm .github/g1docs.b64.00 .github/g1docs.b64.01
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs
+          git diff --cached --quiet && { echo "no changes"; exit 1; }
+          git commit -m "Record G1 closure and PostgreSQL CI evidence"
+          git push origin HEAD:freebuff/186f5358ba4d2835c4843a04
