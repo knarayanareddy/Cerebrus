@@ -26,9 +26,18 @@ jobs:
         with:
           python-version: "3.12"
       - name: Validate exception registry (fail closed)
-        run: python3 scripts/check_exceptions.py --json /tmp/exceptions.json
+        run: mkdir -p ci-artifacts && python3 scripts/check_exceptions.py --json ci-artifacts/exceptions.json
       - name: Scan repository for committed secrets
-        run: python3 scripts/scan_secrets.py --json /tmp/secret-scan.json
+        run: python3 scripts/scan_secrets.py --json ci-artifacts/secret-scan.json
+      - name: Upload secret scan artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: security-secret-scan
+          path: |
+            ci-artifacts/exceptions.json
+            ci-artifacts/secret-scan.json
+          if-no-files-found: error
+          retention-days: 7
 
   dependency-scan:
     name: Dependency vulnerability scans
@@ -44,16 +53,30 @@ jobs:
           go-version-file: controlplane/go.mod
           cache-dependency-path: controlplane/go.sum
       - name: Validate exception registry (fail closed)
-        run: python3 scripts/check_exceptions.py --json /tmp/exceptions.json
+        run: mkdir -p ci-artifacts && python3 scripts/check_exceptions.py --json ci-artifacts/exceptions.json
       - name: Audit pinned Python packages (fails on any known vulnerability)
         run: |
+          set -o pipefail
+          mkdir -p ci-artifacts
           python3 -m pip install "pip-audit==2.7.3"
-          pip-audit -r security/audit-requirements.txt
+          pip-audit -r security/audit-requirements.txt 2>&1 | tee ci-artifacts/pip-audit.log
       - name: Audit Go modules with govulncheck (pinned)
         run: |
+          set -o pipefail
+          mkdir -p ../ci-artifacts
           go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           cd controlplane
-          "$(go env GOPATH)/bin/govulncheck" ./...
+          "$(go env GOPATH)/bin/govulncheck" ./... 2>&1 | tee ../ci-artifacts/govulncheck.log
+      - name: Upload dependency scan artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: security-dependency-scan
+          path: |
+            ci-artifacts/exceptions.json
+            ci-artifacts/pip-audit.log
+            ci-artifacts/govulncheck.log
+          if-no-files-found: error
+          retention-days: 7
 
   image-scan:
     name: Container image scan
@@ -70,7 +93,7 @@ jobs:
           cache: npm
           cache-dependency-path: console/package-lock.json
       - name: Validate exception registry and generate image-scan ignorefile
-        run: python3 scripts/check_exceptions.py --trivy-ignore-out /tmp/trivyignore
+        run: mkdir -p ci-artifacts && python3 scripts/check_exceptions.py --trivy-ignore-out ci-artifacts/trivyignore
       - name: Build console (copied into the control-plane image)
         working-directory: console
         run: |
@@ -81,19 +104,31 @@ jobs:
           docker build -f deploy/docker/controlplane.Dockerfile -t aegis-controlplane:scan .
           docker build -f deploy/docker/worker.Dockerfile -t aegis-worker:scan .
           docker build -f deploy/docker/console.Dockerfile -t aegis-console:scan .
+          docker image inspect aegis-controlplane:scan aegis-worker:scan aegis-console:scan > ci-artifacts/images.json
       - name: Install pinned Trivy and scan images (HIGH/CRITICAL fail)
         env:
           TRIVY_VERSION: "0.77.0"
         run: |
-          curl -fsSLo "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          curl -fsSLo trivy_checksums.txt "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_checksums.txt"
-          grep " trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz\$" trivy_checksums.txt | sha256sum -c -
-          tar -xzf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" trivy
+          set -o pipefail
+          curl -fsSLo "trivy_0.77.0_Linux-64bit.tar.gz" "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz"
+          curl -fsSLo trivy_checksums.txt "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_checksums.txt"
+          grep " trivy_0.77.0_Linux-64bit.tar.gz\$" trivy_checksums.txt | sha256sum -c -
+          tar -xzf "trivy_0.77.0_Linux-64bit.tar.gz" trivy
           sudo install -m 0755 trivy /usr/local/bin/trivy
-          rm -f trivy "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" trivy_checksums.txt
-          trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile /tmp/trivyignore aegis-controlplane:scan
-          trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile /tmp/trivyignore aegis-worker:scan
-          trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile /tmp/trivyignore aegis-console:scan
+          rm -f trivy "trivy_0.77.0_Linux-64bit.tar.gz" trivy_checksums.txt
+          trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile ci-artifacts/trivyignore aegis-controlplane:scan 2>&1 | tee ci-artifacts/image-scan.log
+          trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile ci-artifacts/trivyignore aegis-worker:scan 2>&1 | tee -a ci-artifacts/image-scan.log
+          trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile ci-artifacts/trivyignore aegis-console:scan 2>&1 | tee -a ci-artifacts/image-scan.log
+      - name: Upload image scan artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: security-image-scan
+          path: |
+            ci-artifacts/images.json
+            ci-artifacts/image-scan.log
+            ci-artifacts/trivyignore
+          if-no-files-found: error
+          retention-days: 7
 
   fuzz-long:
     name: Scheduled longer fuzz
@@ -110,10 +145,23 @@ jobs:
           go-version-file: controlplane/go.mod
           cache-dependency-path: controlplane/go.sum
       - name: Replay crash corpus and run longer Python fuzz
-        run: python3 fuzz/run_fuzz.py --seconds 300 --json /tmp/fuzz-long.json
+        run: |
+          mkdir -p ci-artifacts
+          python3 fuzz/run_fuzz.py --seconds 300 --json ci-artifacts/fuzz-long.json
       - name: Run longer Go seed fuzzing
         working-directory: controlplane
         run: |
-          go test -run=^$ -fuzz='^FuzzEffectiveRole$' -fuzztime=60s ./internal/auth
-          go test -run=^$ -fuzz='^FuzzQueryDepth$' -fuzztime=60s ./internal/api
-          go test -run=^$ -fuzz='^FuzzGraphQLHandler$' -fuzztime=60s ./internal/api
+          set -o pipefail
+          mkdir -p ../ci-artifacts
+          go test -run=^$ -fuzz='^FuzzEffectiveRole$' -fuzztime=60s ./internal/auth 2>&1 | tee ../ci-artifacts/go-fuzz-long.log
+          go test -run=^$ -fuzz='^FuzzQueryDepth$' -fuzztime=60s ./internal/api 2>&1 | tee -a ../ci-artifacts/go-fuzz-long.log
+          go test -run=^$ -fuzz='^FuzzGraphQLHandler$' -fuzztime=60s ./internal/api 2>&1 | tee -a ../ci-artifacts/go-fuzz-long.log
+      - name: Upload long fuzz artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: security-fuzz-long
+          path: |
+            ci-artifacts/fuzz-long.json
+            ci-artifacts/go-fuzz-long.log
+          if-no-files-found: error
+          retention-days: 7
