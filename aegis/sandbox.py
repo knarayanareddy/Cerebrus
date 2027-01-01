@@ -1403,8 +1403,12 @@ def build_rootless_command(
     profile_path = str(Path(seccomp_profile).resolve())
     workdir = Path(host_workdir).resolve()
     mode = "rw" if writable else "ro"
-    cmd = [
-        "podman", "run", "--rm",
+    cmd = ["podman"]
+    if gvisor:
+        # --runtime-flag is a global Podman option and must precede ``run``.
+        cmd.extend(["--runtime-flag", "ignore-cgroups"])
+    cmd.extend([
+        "run", "--rm",
         "--read-only",
         "--network", "none",
         "--cap-drop", "ALL",
@@ -1415,12 +1419,12 @@ def build_rootless_command(
         "--cpus", "1",
         "--ulimit", f"cpu={int(max_cpu_seconds)}:{int(max_cpu_seconds)}",
         "--user", "65534:65534",
-    ]
+    ])
     if container_name:
         cmd.extend(["--name", container_name])
     if gvisor:
         runtime = str(gvisor_runtime or "runsc")
-        cmd.extend(["--runtime", runtime, "--runtime-flag", "ignore-cgroups"])
+        cmd.extend(["--runtime", runtime])
     cmd.extend([
         "-v", f"{workdir}:/work:{mode}",
         "-w", "/work",

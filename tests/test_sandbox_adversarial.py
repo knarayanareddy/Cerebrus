@@ -389,6 +389,7 @@ class BackendSelectionTests(unittest.TestCase):
         args = capture.read_text(encoding="utf-8").splitlines()
         self.assertEqual(args[args.index("--runtime") + 1], str(self.tmp / "bin" / "runsc"))
         self.assertEqual(args[args.index("--runtime-flag") + 1], "ignore-cgroups")
+        self.assertLess(args.index("--runtime-flag"), args.index("run"))
 
     def test_rootless_read_only_uses_readable_disposable_copy(self) -> None:
         work = self.tmp / "private-work"
