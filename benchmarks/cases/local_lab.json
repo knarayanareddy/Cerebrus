@@ -32,10 +32,15 @@
           "AEGIS-SECRET-001",
           "AEGIS-SHELL-001",
           "AEGIS-SQL-001",
+          "AEGIS-TAINT-CMD-001",
+          "AEGIS-TAINT-PATH-001",
+          "AEGIS-TAINT-SQL-001",
+          "AEGIS-TAINT-SSRF-001",
+          "AEGIS-TAINT-XSS-001",
           "AEGIS-XSS-001"
         ],
         "supported": true,
-        "min_confirmed_findings": 12,
+        "min_confirmed_findings": 17,
         "hints_used_by_scanner": false
       },
       "note": "Full source plus passive web observation on the local lab, blind track (no rule hints are passed to the scanner)."
@@ -53,10 +58,15 @@
           "AEGIS-SECRET-001",
           "AEGIS-SHELL-001",
           "AEGIS-SQL-001",
+          "AEGIS-TAINT-CMD-001",
+          "AEGIS-TAINT-PATH-001",
+          "AEGIS-TAINT-SQL-001",
+          "AEGIS-TAINT-SSRF-001",
+          "AEGIS-TAINT-XSS-001",
           "AEGIS-XSS-001"
         ],
         "supported": true,
-        "min_confirmed_findings": 7,
+        "min_confirmed_findings": 12,
         "hints_used_by_scanner": false
       },
       "note": "Source-only scan of the local lab. No target URL is given, so HTTP header rules must not appear."
@@ -79,10 +89,15 @@
           "AEGIS-SECRET-001",
           "AEGIS-SHELL-001",
           "AEGIS-SQL-001",
+          "AEGIS-TAINT-CMD-001",
+          "AEGIS-TAINT-PATH-001",
+          "AEGIS-TAINT-SQL-001",
+          "AEGIS-TAINT-SSRF-001",
+          "AEGIS-TAINT-XSS-001",
           "AEGIS-XSS-001"
         ],
         "supported": true,
-        "min_confirmed_findings": 12,
+        "min_confirmed_findings": 17,
         "hints_used_by_scanner": false
       },
       "note": "Hinted track. The v1.0 deterministic baseline ignores hints (hints_used_by_scanner=false). Hints exist so a future planner can receive them; results stay in a separate track and are never merged with blind results."

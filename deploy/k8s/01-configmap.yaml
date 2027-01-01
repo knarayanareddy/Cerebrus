@@ -9,6 +9,10 @@ data:
   AEGIS_RUNS_DIR: "/data/runs"
   AEGIS_MIGRATIONS_PATH: "/app/migrations"
   AEGIS_OUT_ROOT: "/data/runs"
+  # Production hardening for the Python worker: require native cryptography and
+  # force namespace + seccomp sandboxing with no insecure fallback.
+  AEGIS_REQUIRE_NATIVE_CRYPTO: "1"
+  AEGIS_SANDBOX_MODE: "production"
   # Comma-separated proxy CIDRs trusted for X-Forwarded-For (empty = direct peer).
   AEGIS_TRUSTED_PROXY_CIDRS: ""
   PYTHONUNBUFFERED: "1"

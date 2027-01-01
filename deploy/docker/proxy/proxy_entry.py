@@ -8,6 +8,11 @@ Receipts are persisted to the configured SQLite store (``AEGIS_STORE_PATH``)
 and evidence directory (``AEGIS_EVIDENCE_DIR``).  Missing persistence config
 fails closed: the entrypoint exits non-zero rather than running memory-only.
 The image was not built or run in this environment (label unverified until CI).
+
+``AEGIS_PROXY_CONNECT_MODE`` selects ``mitm`` (default; TLS termination with a
+per-process ephemeral CA) or ``refuse`` (405 for CONNECT).
+``AEGIS_PROXY_CA_PEM_PATH`` optionally writes the public CA certificate PEM
+for operator trust-store import; the CA private key stays in memory only.
 """
 import os
 import sys
@@ -42,10 +47,13 @@ def build_proxy(environ):
     from aegis.proxy import RecordingProxy
     from aegis.store import Store
 
+    connect_mode = str(environ.get("AEGIS_PROXY_CONNECT_MODE", "mitm") or "mitm").strip().lower()
+    if connect_mode not in ("mitm", "refuse"):
+        raise ValueError("AEGIS_PROXY_CONNECT_MODE must be 'mitm' or 'refuse'")
     store = Store(values["AEGIS_STORE_PATH"])
     evidence = EvidenceStore(values["AEGIS_EVIDENCE_DIR"])
     guard = EgressGuard(ScopeMatcher(include, exclude))
-    return RecordingProxy(
+    proxy = RecordingProxy(
         guard,
         engagement_id=values["AEGIS_ENGAGEMENT_ID"],
         tenant_id=values["AEGIS_TENANT_ID"],
@@ -53,7 +61,17 @@ def build_proxy(environ):
         evidence_store=evidence,
         host=host,
         port=port,
+        connect_mode=connect_mode,
     )
+    ca_path = str(environ.get("AEGIS_PROXY_CA_PEM_PATH", "") or "").strip()
+    if ca_path:
+        # The ephemeral CA certificate is public material operators add to the
+        # browser trust store; the CA private key never leaves process memory.
+        # Missing crypto fails closed at CONNECT time, so only load lazily here.
+        pem = proxy.ca_pem
+        with open(ca_path, "wb") as handle:
+            handle.write(pem)
+    return proxy
 
 
 def main() -> int:

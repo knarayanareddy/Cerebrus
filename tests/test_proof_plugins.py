@@ -35,6 +35,8 @@ class ProofPluginRegistryTests(unittest.TestCase):
             self.assertEqual(summary["contract_version"], PROOF_CONTRACT_VERSION)
             self.assertIn("control", summary)
             self.assertIn("exploit", summary)
+            self.assertFalse(summary["impact_capable"], name)
+            self.assertIn(summary["max_proof_level"], ("CORROBORATED", "REPRODUCED"), name)
         lab = proof_plugin("lab_demo")
         self.assertIsNotNone(lab)
         self.assertEqual(lab.tool, "proof.lab_demo")
@@ -52,7 +54,9 @@ class ProofPluginRegistryTests(unittest.TestCase):
 class HarnessContractVerificationTests(unittest.TestCase):
     def _valid_payload(self, **overrides) -> dict:
         base = {
-            "impact_demonstrated": True,
+            "impact_demonstrated": False,
+            "proof_level": "REPRODUCED",
+            "impact_result": "no_impact",
             "cleanup": "sandbox_destroyed",
             "rule_id": "AEGIS-XSS-001",
             "asset": "repo:local/vulnlab",
@@ -60,7 +64,6 @@ class HarnessContractVerificationTests(unittest.TestCase):
             "canary": "AEGISCANARY01",
         }
         base.update(overrides)
-        impact = base.get("impact_demonstrated") is True
         return build_harness_contract(
             base,
             harness="xss_canary",
@@ -69,24 +72,29 @@ class HarnessContractVerificationTests(unittest.TestCase):
             finding_id=str(base.get("finding_id") or ""),
             rule_id=str(base.get("rule_id") or ""),
             canary=str(base.get("canary") or ""),
-            impact_demonstrated=impact,
-            observations=["canary_tag_reflected_unescaped"] if impact else ["no_impact"],
+            impact_demonstrated=False,
+            observations=["canary_tag_reflected_unescaped"],
             requests_made=1,
             control_result="baseline_not_required",
-            impact_result="impact_demonstrated" if impact else "no_impact",
+            impact_result="no_impact",
+            proof_level=str(base.get("proof_level") or "REPRODUCED"),
         )
 
     def test_valid_payload_verifies(self) -> None:
         payload = self._valid_payload()
         self.assertEqual(verify_harness_payload(payload), (True, ""))
         self.assertEqual(payload["contract_version"], PROOF_CONTRACT_VERSION)
+        self.assertEqual(payload["proof_level"], "REPRODUCED")
+        self.assertEqual(payload["max_proof_level"], "REPRODUCED")
+        self.assertFalse(payload["impact_capable"])
         self.assertRegex(payload["artifact_hashes"]["observable_sha256"], r"^[0-9a-f]{64}$")
 
     def test_missing_or_tampered_contract_fields_fail_closed(self) -> None:
         valid = self._valid_payload()
         cases: list[tuple[dict, str]] = []
         for field in ("contract_version", "plugin", "preconditions", "control_result",
-                      "impact_result", "cleanup", "artifact_hashes", "observations"):
+                      "impact_result", "proof_level", "max_proof_level", "impact_capable",
+                      "cleanup", "artifact_hashes", "observations"):
             broken = copy.deepcopy(valid)
             broken.pop(field)
             cases.append((broken, f"missing {field}"))
@@ -100,8 +108,11 @@ class HarnessContractVerificationTests(unittest.TestCase):
         wrong_pre["preconditions"] = ["short"]
         cases.append((wrong_pre, "wrong preconditions"))
         bad_impact = copy.deepcopy(valid)
-        bad_impact["impact_result"] = "no_impact"
+        bad_impact["impact_result"] = "impact_demonstrated"
         cases.append((bad_impact, "impact_result mismatch"))
+        bad_level = copy.deepcopy(valid)
+        bad_level["proof_level"] = "IMPACT_DEMONSTRATED"
+        cases.append((bad_level, "impact proof level on weak oracle"))
         for payload, label in cases:
             ok, reason = verify_harness_payload(payload)
             self.assertFalse(ok, label)
@@ -111,11 +122,12 @@ class HarnessContractVerificationTests(unittest.TestCase):
     def test_plugin_rule_mismatch_fails_closed(self) -> None:
         with self.assertRaises(ToolError) as ctx:
             build_harness_contract(
-                {"impact_demonstrated": True, "cleanup": "sandbox_destroyed"},
+                {"impact_demonstrated": False, "proof_level": "REPRODUCED", "cleanup": "sandbox_destroyed"},
                 harness="sql_canary", url="http://127.0.0.1:8080/", control_url="",
                 finding_id="fnd_1", rule_id="AEGIS-XSS-001", canary="AEGISCANARY01",
-                impact_demonstrated=True, observations=["x"], requests_made=2,
-                control_result={"rows_control": 0}, impact_result="impact_demonstrated",
+                impact_demonstrated=False, observations=["x"], requests_made=2,
+                control_result={"rows_control": 0}, impact_result="no_impact",
+                proof_level="REPRODUCED",
             )
         self.assertEqual(ctx.exception.code, "PROOF_UNAVAILABLE")
         valid = self._valid_payload()
@@ -214,6 +226,8 @@ class HarnessRecordProofTests(ProofTestCase):
         self.assertIn("control", contract)
         self.assertIn("exploit", contract)
         self.assertIn("evidence_fields", contract)
+        self.assertTrue(contract["impact_capable"])
+        self.assertEqual(contract["max_proof_level"], "IMPACT_DEMONSTRATED")
 
 
 if __name__ == "__main__":

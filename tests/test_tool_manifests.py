@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from aegis.api_intake import parse_api_spec, register_api_intake_tool
+from aegis.coverage import scan_accounting, truncation_reasons
 from aegis.egress import EgressGuard
 from aegis.evidence import EvidenceStore
 from aegis.models import RoE
@@ -137,6 +138,66 @@ class ToolManifestTests(unittest.TestCase):
             with self.assertRaises(ToolError) as ctx2:
                 self.registry.execute("semgrep.scan", self.ctx, {"asset": "repo:local/test", "path": "../etc/passwd"})
         self.assertEqual(ctx2.exception.code, "MALFORMED_ACTION")
+
+    def test_execution_returns_parsed_output_and_records_clean_coverage(self):
+        line = json.dumps({
+            "template-id": "t-1",
+            "info": {"name": "Example", "severity": "medium"},
+            "matched-at": "http://127.0.0.1:8080/",
+            "type": "http",
+        })
+        fake = SimpleNamespace(exit_code=0, stdout=line + "\n", stderr="", timed_out=False, truncated=False,
+                               backend="unshare", network="loopback", cleanup="destroyed")
+        with mock.patch("aegis.tool_manifests._which", return_value="/usr/bin/nuclei"), \
+             mock.patch("aegis.tool_manifests._probe_version", return_value="nuclei 3.3.5\n"), \
+             mock.patch("aegis.tool_manifests._run_sandboxed", return_value=fake):
+            out = self.registry.execute("nuclei.scan", self.ctx, {
+                "asset": "repo:local/test", "url": "http://127.0.0.1:8080/",
+            })
+        self.assertEqual(out["parser_version"], "nuclei-jsonl-1")
+        parsed = out["parsed"]
+        self.assertEqual(parsed["status"], "ok")
+        self.assertTrue(parsed["coverage"]["complete"])
+        self.assertEqual(parsed["findings"][0]["proof_level"], "OBSERVED")
+        docs = scan_accounting(self.store, "eng_tools")
+        self.assertTrue(any("parser:nuclei.scan" in (d.get("engines") or {}) for d in docs))
+        self.assertEqual(truncation_reasons(docs), [])
+
+    def test_truncated_or_malformed_tool_output_marks_coverage_incomplete(self):
+        fake = SimpleNamespace(exit_code=0, stdout="{broken\n", stderr="", timed_out=False, truncated=True,
+                               backend="unshare", network="loopback", cleanup="destroyed")
+        with mock.patch("aegis.tool_manifests._which", return_value="/usr/bin/nuclei"), \
+             mock.patch("aegis.tool_manifests._probe_version", return_value="nuclei 3.3.5\n"), \
+             mock.patch("aegis.tool_manifests._run_sandboxed", return_value=fake):
+            out = self.registry.execute("nuclei.scan", self.ctx, {
+                "asset": "repo:local/test", "url": "http://127.0.0.1:8080/",
+            })
+        parsed = out["parsed"]
+        self.assertFalse(parsed["coverage"]["complete"])
+        self.assertTrue(out["truncated"])
+        reasons = truncation_reasons(scan_accounting(self.store, "eng_tools"))
+        self.assertTrue(any("nuclei.scan" in reason for reason in reasons))
+        self.assertTrue(any("parser:truncated" in reason for reason in reasons))
+
+    def test_parser_coverage_is_recorded_under_active_run_id(self):
+        ctx, ctx_tmp, store = _ctx(self.root)
+        try:
+            ctx.run_id = "run_actual"
+            fake = SimpleNamespace(exit_code=0, stdout="{broken\n", stderr="", timed_out=False, truncated=True,
+                                   backend="unshare", network="loopback", cleanup="destroyed")
+            with mock.patch("aegis.tool_manifests._which", return_value="/usr/bin/nuclei"), \
+                 mock.patch("aegis.tool_manifests._probe_version", return_value="nuclei 3.3.5\n"), \
+                 mock.patch("aegis.tool_manifests._run_sandboxed", return_value=fake):
+                self.registry.execute("nuclei.scan", ctx, {
+                    "asset": "repo:local/test", "url": "http://127.0.0.1:8080/",
+                })
+            run_docs = scan_accounting(store, "eng_tools", run_id="run_actual")
+            self.assertTrue(any("parser:nuclei.scan" in (d.get("engines") or {}) for d in run_docs))
+            self.assertTrue(any("parser:truncated" in reason for reason in truncation_reasons(run_docs)))
+            self.assertEqual(scan_accounting(store, "eng_tools", run_id="tool:nuclei.scan"), [])
+        finally:
+            store.close()
+            ctx_tmp.cleanup()
 
 
 class ApiIntakeTests(unittest.TestCase):

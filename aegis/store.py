@@ -13,7 +13,7 @@ import stat
 import sqlite3
 import threading
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from .models import (
     Action,
@@ -25,11 +25,118 @@ from .models import (
     utc_now,
 )
 
-_APPEND_ONLY_COLLECTIONS = frozenset({"decisions"})
+_APPEND_ONLY_COLLECTIONS = frozenset({"decisions", "audit_gaps"})
+AUDIT_GAP_COLLECTION = "audit_gaps"
+STORE_CAP_ATOMIC_CHANGE = "atomic_change"
+
+
+def _append_only_error(collection: str) -> str:
+    return "AUDIT_GAPS_APPEND_ONLY" if collection == "audit_gaps" else "DECISIONS_APPEND_ONLY"
+
+
+class AuditWriteError(RuntimeError):
+    """Raised when an event and its durable audit-gap marker both fail."""
+
+    code = "AUDIT_WRITE_FAILED"
+
+
+def record_audit_gap(
+    store: Any,
+    *,
+    tenant_id: str,
+    engagement_id: str,
+    source: str,
+    event_type: str,
+    payload: dict,
+    actor: Any,
+    error: Exception,
+    event_id: str = "",
+) -> str | None:
+    """Persist a durable marker for an event that could not be appended.
+
+    Returns the marker id, or ``None`` when the marker itself cannot be
+    written.  Callers must treat ``None`` as a fail-closed audit failure.
+    """
+    from .models import new_id, utc_now
+    from .redaction import redact_structure, redact_text
+
+    gap_id = new_id("auditgap")
+    try:
+        safe_error, _ = redact_text(f"{type(error).__name__}: {error}")
+        marker = {
+            "gap_id": gap_id,
+            "tenant_id": tenant_id,
+            "engagement_id": engagement_id,
+            "source": source,
+            "event_type": event_type,
+            "failed_event_id": event_id,
+            "payload": redact_structure(dict(payload or {})),
+            "actor": redact_structure(actor) if isinstance(actor, dict) else str(actor or ""),
+            "error": safe_error[:300],
+            "degraded": True,
+            "created_at": utc_now(),
+        }
+        store.put(
+            AUDIT_GAP_COLLECTION,
+            gap_id,
+            marker,
+            tenant_id=tenant_id,
+            engagement_id=engagement_id,
+        )
+    except Exception:
+        return None
+    return gap_id
+
+
+def append_event_with_audit_gap(store: Any, event: RunEvent | dict, *, source: str) -> str | None:
+    """Append an event, or persist a durable audit-gap marker on failure.
+
+    Returns ``None`` on success and the gap marker id when the event failed but
+    the marker was durably stored.  Raises :class:`AuditWriteError` when both
+    the event and the marker fail (fail closed, never silently drop an event).
+    """
+    data = event.to_dict() if isinstance(event, RunEvent) else dict(event)
+    try:
+        store.append_event(event)
+        return None
+    except Exception as exc:
+        gap_id = record_audit_gap(
+            store,
+            tenant_id=str(data.get("tenant_id") or ""),
+            engagement_id=str(data.get("engagement_id") or ""),
+            source=source,
+            event_type=str(data.get("type") or "unknown"),
+            payload=data.get("payload") if isinstance(data.get("payload"), dict) else {},
+            actor=data.get("actor"),
+            error=exc,
+            event_id=str(data.get("event_id") or ""),
+        )
+        if gap_id is None:
+            raise AuditWriteError(
+                f"event {data.get('type', 'unknown')} failed and audit-gap marker was not durably written"
+            ) from exc
+        return gap_id
+
+
+def audit_status(store: Any, *, tenant_id: str, engagement_id: str) -> dict:
+    """Return durable audit-gap state for one tenant/engagement scope."""
+    gaps = store.list(AUDIT_GAP_COLLECTION, tenant_id=tenant_id, engagement_id=engagement_id)
+    gap_docs = [doc for doc in gaps if isinstance(doc, dict)]
+    return {
+        "audit_degraded": bool(gap_docs),
+        "audit_gap_ids": [str(doc.get("gap_id") or "") for doc in gap_docs],
+        "audit_gaps": gap_docs,
+    }
 
 
 class Store:
     """Thread-safe SQLite document and event store."""
+
+    CAPABILITIES = frozenset({STORE_CAP_ATOMIC_CHANGE})
+
+    def capabilities(self) -> frozenset[str]:
+        """Advertise store guarantees callers may rely on."""
+        return self.CAPABILITIES
 
     def __init__(self, path: str | Path):
         self._lock = threading.RLock()
@@ -96,6 +203,18 @@ class Store:
                     BEGIN
                         SELECT RAISE(ABORT, 'events are append-only');
                     END;
+                CREATE TRIGGER IF NOT EXISTS audit_gaps_no_update
+                    BEFORE UPDATE ON documents
+                    WHEN OLD.collection = 'audit_gaps'
+                    BEGIN
+                        SELECT RAISE(ABORT, 'audit_gaps are append-only');
+                    END;
+                CREATE TRIGGER IF NOT EXISTS audit_gaps_no_delete
+                    BEFORE DELETE ON documents
+                    WHEN OLD.collection = 'audit_gaps'
+                    BEGIN
+                        SELECT RAISE(ABORT, 'audit_gaps are append-only');
+                    END;
                 """
             )
 
@@ -124,7 +243,7 @@ class Store:
                     (collection, obj_id),
                 ).fetchone()
                 if existing is not None:
-                    raise ValueError("DECISIONS_APPEND_ONLY")
+                    raise ValueError(_append_only_error(collection))
                 self._conn.execute(
                     "INSERT INTO documents (collection, obj_id, tenant_id, engagement_id, json, updated_at) "
                     "VALUES (?, ?, ?, ?, ?, ?)",
@@ -152,7 +271,7 @@ class Store:
 
     def delete(self, collection: str, obj_id: str) -> None:
         if collection in _APPEND_ONLY_COLLECTIONS:
-            raise ValueError("DECISIONS_APPEND_ONLY")
+            raise ValueError(_append_only_error(collection))
         with self._lock:
             self._conn.execute(
                 "DELETE FROM documents WHERE collection = ? AND obj_id = ?",
@@ -174,7 +293,7 @@ class Store:
         if not isinstance(collection, str) or not collection:
             raise ValueError("COLLECTION_REQUIRED")
         if collection in _APPEND_ONLY_COLLECTIONS:
-            raise ValueError("DECISIONS_APPEND_ONLY")
+            raise ValueError(_append_only_error(collection))
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:

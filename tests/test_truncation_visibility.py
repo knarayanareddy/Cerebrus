@@ -13,12 +13,12 @@ from aegis.coverage import CoverageLedger, scan_accounting, truncation_reasons
 from aegis.egress import EgressGuard
 from aegis.evidence import EvidenceStore
 from aegis.findings import FindingService
-from aegis.models import EXIT_CLEAN, EXIT_FINDINGS, EXIT_INCOMPLETE, RoE
+from aegis.models import EXIT_CLEAN, EXIT_FINDINGS, EXIT_INCOMPLETE, EXIT_POLICY, RoE
 from aegis.remediation import source_tree_digest
 from aegis.roe import approve_roe, generate_key
 from aegis.runner import _source_digest, _source_digest_with_details, run_scan
 from aegis.scope import ScopeMatcher
-from aegis.store import Store
+from aegis.store import Store, record_audit_gap
 from aegis.supervisor import Supervisor
 from aegis.tools import (
     MAX_SOURCE_LIST_ENTRIES,
@@ -449,6 +449,54 @@ class ManifestSchemaTests(_Workdir):
         self.assertEqual(_validate_schema(trunc_manifest, self._schema()), [])
         self.assertEqual(trunc.exit_code, EXIT_INCOMPLETE)
         self.assertTrue(trunc_manifest["truncation_reasons"])
+
+    def test_audit_degraded_manifest_validates_and_exits_incomplete(self) -> None:
+        (self.root / "clean.py").write_text("x = 1\n")
+        roe = _make_roe(self.key, "eng_schema_audit")
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+        gap_id = record_audit_gap(
+            store, tenant_id="default", engagement_id=roe.engagement_id, source="test",
+            event_type="goal.created", payload={"goal_id": "g1"}, actor="test",
+            error=RuntimeError("event store down"),
+        )
+        self.assertIsNotNone(gap_id)
+        out = self.base / "out-schema-audit"
+        result = run_scan(
+            roe=roe, signing_key=self.key, out_dir=str(out),
+            source_asset=SOURCE_ASSET, source_root=str(self.root), fail_on="high",
+            store=store,
+        )
+        manifest = json.loads((out / "run-manifest.json").read_text(encoding="utf-8"))
+        findings_doc = json.loads((out / "findings.json").read_text(encoding="utf-8"))
+        sarif = json.loads((out / "findings.sarif").read_text(encoding="utf-8"))
+        self.assertEqual(result.exit_code, EXIT_INCOMPLETE)
+        self.assertEqual(manifest["exit_code"], EXIT_INCOMPLETE)
+        self.assertTrue(manifest["audit_degraded"])
+        self.assertIn(gap_id, manifest["audit_gap_ids"])
+        self.assertEqual(manifest["audit_status_error"], "")
+        self.assertEqual(_validate_schema(manifest, self._schema()), [])
+        self.assertTrue(findings_doc["incomplete"])
+        self.assertEqual(findings_doc["exit_code"], EXIT_INCOMPLETE)
+        invocation = sarif["runs"][0]["invocations"][0]
+        self.assertFalse(invocation["executionSuccessful"])
+        self.assertEqual(invocation["exitCode"], EXIT_INCOMPLETE)
+
+    def test_denied_manifest_validates(self) -> None:
+        (self.root / "clean.py").write_text("x = 1\n")
+        roe = _make_roe(self.key, "eng_schema_denied")
+        out = self.base / "out-schema-denied"
+        denied = run_scan(
+            roe=roe, signing_key=None, out_dir=str(out),
+            source_asset=SOURCE_ASSET, source_root=str(self.root), fail_on="high",
+        )
+        manifest = json.loads((out / "run-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(denied.exit_code, EXIT_POLICY)
+        self.assertEqual(_validate_schema(manifest, self._schema()), [])
+        self.assertFalse(manifest["audit_degraded"])
+        self.assertEqual(manifest["audit_gap_ids"], [])
+        self.assertEqual(manifest["audit_gaps"], [])
+        self.assertEqual(manifest["audit_status_error"], "")
 
 
 if __name__ == "__main__":

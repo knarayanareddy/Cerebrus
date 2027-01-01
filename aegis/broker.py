@@ -348,6 +348,15 @@ class ActionBroker:
             except Exception:
                 return self._fail(action, decision, "AUDIT_WRITE_FAILED", trace)
 
+            run_id = ""
+            objective_id = getattr(action, "objective_id", "")
+            if objective_id and self.store is not None and hasattr(self.store, "get"):
+                try:
+                    objective_doc = self.store.get("objectives", objective_id)
+                    if isinstance(objective_doc, dict):
+                        run_id = str(objective_doc.get("run_id") or "")
+                except Exception:
+                    run_id = ""
             context = ToolContext(
                 roe=self.roe,
                 engagement_id=action.engagement_id,
@@ -356,6 +365,7 @@ class ActionBroker:
                 egress=self.egress,
                 tenant_id=action.tenant_id,
                 store=self.store,
+                run_id=run_id,
             )
             try:
                 output = self.registry.execute(action.tool, context, action.parameters)

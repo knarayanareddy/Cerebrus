@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
 import threading
@@ -402,6 +403,168 @@ class ActiveProbeTest(unittest.TestCase):
         with self.assertRaises(ToolError) as ctx4:
             self.registry.execute("http.active_probe", self.ctx, {"url": f"http://127.0.0.1:{self.port}/", "method": "POST"})
         self.assertEqual(ctx4.exception.code, "MALFORMED_ACTION")
+
+
+class PersistentSessionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(os.path.join(self.tmp.name, "sessions.db"))
+        self.evidence = EvidenceStore(os.path.join(self.tmp.name, "evidence"))
+        self.root = os.path.join(self.tmp.name, "asset")
+        os.makedirs(self.root)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_persistent_session_saves_state_and_survives_reconnect(self):
+        scripts = []
+
+        class _StateRunner:
+            def __init__(self, stdout):
+                self.stdout = stdout
+                self.calls = []
+
+            def _with_footer(self, argv):
+                import re
+                match = re.search(r"__AEGIS_FOOTER_[0-9a-f]+__", str(argv[2] if len(argv) > 2 else ""))
+                if not match:
+                    return self.stdout
+                return self.stdout.replace("__AEGIS_STATE__", match.group(0) + "\n__AEGIS_STATE__", 1)
+
+            def __call__(self, argv, **kwargs):
+                self.calls.append((argv, kwargs))
+                from types import SimpleNamespace
+                return SimpleNamespace(
+                    exit_code=0, stdout=self._with_footer(argv), stderr="", timed_out=False, truncated=False,
+                    duration_ms=1, backend="unshare", network=kwargs.get("network", "none"), cleanup="destroyed",
+                )
+
+        runner = _StateRunner(
+            "hello\n__AEGIS_STATE__:/work/sub\n__AEGIS_ENV__:LANG=C.UTF-8\n__AEGIS_PROMPT__\n"
+        )
+        manager = SessionManager(self.store, self.evidence, sandbox_runner=runner)
+        first = manager.persistent_terminal(
+            engagement_id="eng_p", tenant_id="tenant-a", asset="repo:x",
+            source_root=self.root, command="cd sub && pwd", actor="agent:t",
+        )
+        self.assertEqual(first["session_type"], "terminal_persistent")
+        self.assertEqual(first["pty_backend"], "sandbox-one-shot")
+        self.assertTrue(first["prompt_ready"])
+        self.assertEqual(first["cwd_rel"], "sub")
+        self.assertEqual(first["stdout"], "hello\n")
+        self.assertNotIn("__AEGIS_STATE__", first["stdout"])
+        self.assertEqual(runner.calls[0][0][:2], ["/bin/sh", "-c"])
+        self.assertEqual(runner.calls[0][1]["cwd"], self.root)
+        self.assertEqual(runner.calls[0][1]["network"], "none")
+        raw_doc = self.store.get("sessions", first["session_id"])
+        self.assertEqual(raw_doc["cwd_rel"], "sub")
+        self.assertEqual(raw_doc["env"].get("LANG"), "C.UTF-8")
+        # Reconnect with a fresh manager reads state from the store.
+        manager2 = SessionManager(self.store, self.evidence, sandbox_runner=runner)
+        second = manager2.persistent_terminal(
+            first["session_id"], engagement_id="eng_p", tenant_id="tenant-a", asset="repo:x",
+            source_root=self.root, command="ls", actor="agent:t",
+        )
+        self.assertEqual(second["cursor"], 2)
+        script = runner.calls[1][0][2]
+        self.assertIn("cd sub", script)
+        self.assertIn("export LANG=C.UTF-8", script)
+        history = manager2.history(first["session_id"], tenant_id="tenant-a", engagement_id="eng_p")
+        self.assertEqual(history["pty_backend"], "sandbox-one-shot")
+        self.assertEqual(history["cwd_rel"], "sub")
+        # Cancel blocks further commands.
+        manager2.cancel(first["session_id"])
+        with self.assertRaises(ToolError) as ctx:
+            manager2.persistent_terminal(
+                first["session_id"], engagement_id="eng_p", tenant_id="tenant-a", asset="repo:x",
+                source_root=self.root, command="ls", actor="agent:t",
+            )
+        self.assertEqual(ctx.exception.code, "SESSION_CANCELLED")
+
+    def test_persistent_session_fails_closed_without_sandbox_and_rejects_bad_input(self):
+        def unavailable(*args, **kwargs):
+            raise SandboxUnavailable("SANDBOX_UNAVAILABLE", "no sandbox")
+
+        manager = SessionManager(self.store, self.evidence, sandbox_runner=unavailable)
+        with self.assertRaises(ToolError) as ctx:
+            manager.persistent_terminal(
+                engagement_id="eng_p", tenant_id="tenant-a", asset="repo:x",
+                source_root=self.root, command="echo hi",
+            )
+        self.assertEqual(ctx.exception.code, "SANDBOX_UNAVAILABLE")
+        with self.assertRaises(ToolError) as ctx2:
+            manager.persistent_terminal(
+                engagement_id="eng_p", tenant_id="tenant-a", asset="repo:x",
+                source_root=self.root, command="   ",
+            )
+        self.assertEqual(ctx2.exception.code, "MALFORMED_ACTION")
+        with self.assertRaises(ToolError) as ctx3:
+            manager.persistent_terminal(
+                engagement_id="eng_p", tenant_id="tenant-a", asset="repo:x",
+                source_root=os.path.join(self.tmp.name, "missing"), command="echo hi",
+            )
+        self.assertEqual(ctx3.exception.code, "ASSET_ROOT_UNKNOWN")
+        self.assertEqual(self.store.list("sessions", tenant_id="tenant-a", engagement_id="eng_p"), [])
+
+    def test_persistent_session_redacts_output_and_caps_state(self):
+        class _LeakyRunner:
+            def __call__(self, argv, **kwargs):
+                from types import SimpleNamespace
+                return SimpleNamespace(
+                    exit_code=1,
+                    stdout="api_key=sk-supersecretvalue123456\n__AEGIS_STATE__:/etc/passwd\n__AEGIS_ENV__:EVIL=1\n__AEGIS_PROMPT__\n",
+                    stderr="", timed_out=False, truncated=False, duration_ms=1,
+                    backend="unshare", network="none", cleanup="destroyed",
+                )
+
+        manager = SessionManager(self.store, self.evidence, sandbox_runner=_LeakyRunner())
+        result = manager.persistent_terminal(
+            engagement_id="eng_p", tenant_id="tenant-a", asset="repo:x",
+            source_root=self.root, command="env",
+        )
+        self.assertNotIn("sk-supersecretvalue123456", result["stdout"])
+        self.assertEqual(result["cwd_rel"], ".")
+        self.assertNotIn("EVIL", self.store.get("sessions", result["session_id"])["env"])
+        self.assertEqual(result["exit_code"], 1)
+
+    def test_persistent_session_redacts_env_values_and_rejects_spoofed_markers(self):
+        import re
+
+        class _EnvSecretRunner:
+            def __call__(self, argv, **kwargs):
+                from types import SimpleNamespace
+                script = str(argv[2])
+                match = re.search(r"__AEGIS_FOOTER_[0-9a-f]+__", script)
+                footer = match.group(0) if match else "__AEGIS_FOOTER_missing__"
+                stdout = (
+                    "real-output\n"
+                    "__AEGIS_STATE__:/work/spoofed\n"
+                    "__AEGIS_ENV__:LANG=sk-spoofedsecret123456\n"
+                    + footer + "\n"
+                    "__AEGIS_STATE__:/work/trusted\n"
+                    "__AEGIS_ENV__:LANG=sk-envsecret123456789\n"
+                    "__AEGIS_PROMPT__\n"
+                )
+                return SimpleNamespace(
+                    exit_code=0, stdout=stdout, stderr="", timed_out=False, truncated=False,
+                    duration_ms=1, backend="unshare", network="none", cleanup="destroyed",
+                )
+
+        manager = SessionManager(self.store, self.evidence, sandbox_runner=_EnvSecretRunner())
+        result = manager.persistent_terminal(
+            engagement_id="eng_p", tenant_id="tenant-a", asset="repo:x",
+            source_root=self.root, command="env",
+        )
+        doc = self.store.get("sessions", result["session_id"])
+        serialized = json.dumps(doc) + json.dumps(result) + json.dumps(
+            manager.history(result["session_id"], tenant_id="tenant-a", engagement_id="eng_p")
+        )
+        self.assertNotIn("sk-envsecret123456789", serialized)
+        self.assertNotIn("sk-spoofedsecret123456", serialized)
+        self.assertEqual(doc["cwd_rel"], "trusted")
+        self.assertIn("real-output", result["stdout"])
+        self.assertNotIn("__AEGIS_STATE__", result["stdout"])
 
 
 if __name__ == "__main__":

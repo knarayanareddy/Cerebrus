@@ -6,6 +6,16 @@ adapters fail closed. No trust weakening. No change to `aegis/models.py` in this
 wave; if a change looks necessary, stop and report to the orchestrator (it
 needs an ADR).
 
+**V3 addendum (2026-12-31):** V3-01 tightened proof harness semantics under
+contract `aegis-proof-v2`. The current behavior is defined in
+`docs/ARCHITECTURE_V3_ADDENDUM.md`: `xss_canary`/`reflected_canary`/`sql_canary`
+cap at `REPRODUCED`, `auth_diff` caps at `CORROBORATED`, all four are
+`impact_capable=False`, and `record_proof()` rejects their impact claims. Only
+`proof.lab_demo` currently reaches `IMPACT_DEMONSTRATED`; class-specific
+browser-execution and two-identity IDOR impact oracles are deferred to
+V3-04/V3-06. V3-07 also adds fail-closed frontier store capabilities and
+append-only audit-gap markers (see the addendum).
+
 ## Shared rules
 
 - Work only on authorized lab/loopback targets. Every tool action still goes
@@ -14,7 +24,9 @@ needs an ADR).
   findings, approvals, scope, proof levels or trust flags. The trusted
   `FindingService.record_proof()` still requires two distinct proof actions,
   two actors, valid in-scope evidence, `impact_demonstrated: true`,
-  `cleanup: sandbox_destroyed`, and matching rule/asset/finding.
+  `cleanup: sandbox_destroyed`, and matching rule/asset/finding; under V3 only
+  an impact-capable proof plugin (currently pinned `proof.lab_demo`) may supply
+  `impact_demonstrated: true` (see `docs/ARCHITECTURE_V3_ADDENDUM.md`).
 - No secrets in findings, observations, reports, logs, prompts/audits or
   telemetry. Redact first. Do not print or commit keys/tokens.
 - Do not weaken trusted checks, tests, or honesty labels to close an item.
@@ -56,11 +68,20 @@ Requirements:
   fields. Keep existing `proof.lab_demo` behavior and `SUPPORTED_HARNESSES`
   (`xss_canary`, `sql_canary`, `reflected_canary`, `auth_diff`); unsupported
   classes still fail closed with `PROOF_UNAVAILABLE`.
+  **V3-01 update:** the registry now uses contract `aegis-proof-v2` with
+  `max_proof_level` and `impact_capable` metadata. The four harnesses are
+  non-impact-capable (`xss_canary`/`reflected_canary`/`sql_canary` cap at
+  `REPRODUCED`; `auth_diff` caps at `CORROBORATED`); `record_proof()` rejects
+  their impact claims, and only `proof.lab_demo` currently reaches
+  `IMPACT_DEMONSTRATED`. `aegis-proof-v1` payloads fail closed. Browser and
+  two-identity IDOR impact oracles are deferred to V3-04/V3-06.
 - Harness output/envelope must include the contract fields (`preconditions`,
   `control_result`, `impact_result`, `cleanup`, `artifact_hashes`) and
   `FindingService.record_proof()` must continue to reject anything with
   `cleanup != "sandbox_destroyed"` or missing/mismatched hashes. Do not weaken
-  the existing two-action/two-actor/rule/asset/finding checks.
+  the existing two-action/two-actor/rule/asset/finding checks. Under V3, weak
+  harness evidence is reproduction/corroboration only and cannot satisfy the
+  `IMPACT_DEMONSTRATED` upgrade.
 - Add AST-based static rules in new `aegis/static_analysis.py` and wire them into
   `scan_text` (stdlib `ast`, fail closed on syntax errors). Rules must not
   change the current lab fixture finding counts. Use new rule IDs

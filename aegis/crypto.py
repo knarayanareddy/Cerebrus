@@ -61,6 +61,9 @@ __all__ = [
     "is_encrypted",
     "load_signing_key",
     "native_available",
+    "require_native_crypto",
+    "crypto_mode",
+    "REQUIRE_NATIVE_CRYPTO_ENV",
     "save_signing_key",
 ]
 
@@ -75,6 +78,23 @@ ED25519_LABEL_NATIVE = "ed25519:v1:native"
 SUPPORTED_AEAD_LABELS = frozenset({AEAD_LABEL_LEGACY, AEAD_LABEL_V2_PURE, AEAD_LABEL_V2_NATIVE})
 SUPPORTED_ED25519_LABELS = frozenset({ED25519_LABEL_PURE, ED25519_LABEL_NATIVE})
 SUPPORTED_BACKENDS = ("auto", "pure", "native")
+# Production/worker images set this env var.  When enabled, auto selection must
+# use the native ``cryptography`` backend and the pure-Python backend is
+# refused for signing and AEAD.  It is trusted local configuration: job
+# payloads, model output and tool parameters cannot select the backend.
+REQUIRE_NATIVE_CRYPTO_ENV = "AEGIS_REQUIRE_NATIVE_CRYPTO"
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def crypto_mode() -> str:
+    """Return ``"production"`` when native crypto is required, else ``"development"``."""
+    value = os.environ.get(REQUIRE_NATIVE_CRYPTO_ENV, "").strip().lower()
+    return "production" if value in _TRUTHY else "development"
+
+
+def require_native_crypto() -> bool:
+    """True when the trusted local configuration requires the native backend."""
+    return crypto_mode() == "production"
 
 
 # ---------------------------------------------------------------------------
@@ -133,12 +153,25 @@ def native_available(kind: str | None = None) -> bool:
 
 
 def _resolve_backend(backend: str, kind: str) -> str:
-    """Resolve ``auto``/``pure``/``native`` for one primitive.  Fail closed."""
+    """Resolve ``auto``/``pure``/``native`` for one primitive.  Fail closed.
+
+    In production mode (``AEGIS_REQUIRE_NATIVE_CRYPTO=1``) the pure backend is
+    refused for signing and AEAD, and a missing native package fails closed
+    with ``NATIVE_BACKEND_REQUIRED``.  Explicit ``backend="pure"`` stays usable
+    only in development/test mode.
+    """
     if backend not in SUPPORTED_BACKENDS:
         raise CryptoError("UNKNOWN_BACKEND", str(backend))
+    production = require_native_crypto()
+    available = _load_native_ed25519() is not None if kind == "ed25519" else _load_native_aead() is not None
+    if production:
+        if backend == "pure":
+            raise CryptoError("PURE_BACKEND_FORBIDDEN", kind)
+        if not available:
+            raise CryptoError("NATIVE_BACKEND_REQUIRED", kind)
+        return "native"
     if backend == "pure":
         return "pure"
-    available = _load_native_ed25519() is not None if kind == "ed25519" else _load_native_aead() is not None
     if backend == "native":
         if not available:
             raise CryptoError("NATIVE_BACKEND_UNAVAILABLE", kind)
@@ -148,20 +181,35 @@ def _resolve_backend(backend: str, kind: str) -> str:
 
 def crypto_info() -> dict:
     """Report backend availability and versioned algorithm labels (no secrets)."""
-    ed_backend = _resolve_backend("auto", "ed25519")
-    aead_backend = _resolve_backend("auto", "aead")
+    mode = crypto_mode()
+    ed_native = _load_native_ed25519() is not None
+    aead_native = _load_native_aead() is not None
+    if mode == "production":
+        ed_backend = "native" if ed_native else "unavailable"
+        aead_backend = "native" if aead_native else "unavailable"
+    else:
+        ed_backend = "native" if ed_native else "pure"
+        aead_backend = "native" if aead_native else "pure"
+    def _label(backend: str, native_label: str, pure_label: str) -> str:
+        if backend == "native":
+            return native_label
+        if backend == "unavailable":
+            return "unavailable"
+        return pure_label
     return {
+        "mode": mode,
+        "require_native": mode == "production",
         "ed25519": {
             "active_backend": ed_backend,
-            "native_available": _load_native_ed25519() is not None,
-            "active_label": ED25519_LABEL_NATIVE if ed_backend == "native" else ED25519_LABEL_PURE,
+            "native_available": ed_native,
+            "active_label": _label(ed_backend, ED25519_LABEL_NATIVE, ED25519_LABEL_PURE),
             "labels": sorted(SUPPORTED_ED25519_LABELS),
             "wire_format": "ed25519:<hex>",
         },
         "aead": {
             "active_backend": aead_backend,
-            "native_available": _load_native_aead() is not None,
-            "active_label": AEAD_LABEL_V2_NATIVE if aead_backend == "native" else AEAD_LABEL_V2_PURE,
+            "native_available": aead_native,
+            "active_label": _label(aead_backend, AEAD_LABEL_V2_NATIVE, AEAD_LABEL_V2_PURE),
             "labels": sorted(SUPPORTED_AEAD_LABELS),
             "legacy_header": "AEGIS1",
             "versioned_header": "AEGIS2",
@@ -366,6 +414,13 @@ def ed25519_verify(public_key: bytes, message: bytes, signature: bytes, backend:
             # Explicit pure verification uses the pure path below; anything else
             # is an unknown backend and fails closed.
             if backend != "pure":
+                return False
+        # In production mode a missing native backend fails closed: do not fall
+        # back to the pure verifier.
+        if require_native_crypto():
+            if backend == "pure":
+                return False
+            if _load_native_ed25519() is None:
                 return False
         message = bytes(message)
         sig = bytes(signature)
@@ -617,6 +672,11 @@ def aead_encrypt(
     if algorithm is not None:
         if algorithm not in SUPPORTED_AEAD_LABELS:
             raise CryptoError("UNSUPPORTED_ALGORITHM", str(algorithm))
+        if require_native_crypto():
+            if algorithm != AEAD_LABEL_V2_NATIVE:
+                raise CryptoError("PURE_BACKEND_FORBIDDEN", "aead")
+            if _load_native_aead() is None:
+                raise CryptoError("NATIVE_BACKEND_REQUIRED", "aead")
         if algorithm == AEAD_LABEL_LEGACY:
             ciphertext, tag = _aead_seal_with_nonce(key, nonce, plaintext, aad)
             return AEAD_MAGIC + nonce + ciphertext + tag
@@ -653,6 +713,11 @@ def aead_decrypt(key: bytes, blob: bytes, aad: bytes = b"") -> bytes:
             raise CryptoError("DECRYPT_FAILED")
         raw = bytes(blob)
         label, nonce, ciphertext, tag = _parse_aead_blob(raw)
+        if require_native_crypto():
+            if _load_native_aead() is None:
+                raise CryptoError("NATIVE_BACKEND_REQUIRED", "aead")
+            if label != AEAD_LABEL_V2_NATIVE:
+                raise CryptoError("PURE_BACKEND_FORBIDDEN", "aead")
         if label == AEAD_LABEL_V2_NATIVE:
             # RFC 8439 ciphertext is backend-independent: prefer the native
             # open when present, otherwise verify with the pure implementation
@@ -797,7 +862,15 @@ class SigningKey:
         message = bytes(message)
         if self.scheme == HMAC_SCHEME:
             return HMAC_SCHEME + ":" + hmac.new(self.material, message, hashlib.sha256).hexdigest()
-        backend = "native" if self.algorithm == ED25519_LABEL_NATIVE else "pure"
+        if require_native_crypto():
+            # Production mode refuses pure-Python Ed25519 signing.  A key that
+            # was created with the pure label must be re-created or loaded with
+            # the native backend; callers may not silently downgrade.
+            if self.algorithm == ED25519_LABEL_PURE:
+                raise CryptoError("PURE_BACKEND_FORBIDDEN", "ed25519")
+            backend = "native"
+        else:
+            backend = "native" if self.algorithm == ED25519_LABEL_NATIVE else "pure"
         return ED25519_SCHEME + ":" + ed25519_sign(self.material, message, backend=backend).hex()
 
     def verify(self, message: bytes, signature: object) -> bool:

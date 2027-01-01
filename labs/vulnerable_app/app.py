@@ -19,8 +19,10 @@ import argparse
 import json
 import sqlite3
 import subprocess
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 DEBUG = True
 UNUSED_DEBUG_FLAG = "debug = true"  # harmless duplicate marker; see AEGIS-DEBUG-001
@@ -42,6 +44,18 @@ TEMPLATE = """<!doctype html>
 """
 
 NOTES = ["widget: a synthetic lab item", "gadget: another synthetic lab item"]
+
+# Synthetic identities and objects for reversible proof-class fixtures.  All
+# accounts share the same non-admin "member" role; the admin object must stay
+# unreadable to every member so negative controls can prove access checks work.
+LAB_ACCOUNTS = frozenset({"alice", "bob", "carol", "admin"})
+LAB_OBJECTS = {
+    "obj-alice-1": {"owner": "alice", "label": "synthetic alice object"},
+    "obj-bob-1": {"owner": "bob", "label": "synthetic bob object"},
+    "obj-carol-1": {"owner": "carol", "label": "synthetic carol object"},
+    "obj-private-1": {"owner": "admin", "label": "synthetic admin object"},
+}
+LAB_SSRF_EVENTS: list[str] = []
 
 
 def render_template_string(template: str, **values: str) -> str:
@@ -94,8 +108,103 @@ class LabHandler(BaseHTTPRequestHandler):
     def do_HEAD(self) -> None:  # noqa: N802
         self.do_GET()
 
+    def _session_user(self) -> str:
+        cookie = self.headers.get("Cookie") or ""
+        for part in cookie.split(";"):
+            name, sep, value = part.strip().partition("=")
+            if sep and name == "lab_session" and value in LAB_ACCOUNTS:
+                return value
+        return ""
+
+    def _json(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self._send(status, body, "application/json")
+
+    def _lab_object(self, parsed: object) -> bool:
+        path = getattr(parsed, "path", "")
+        object_id = unquote(path[len("/lab/objects/"):])
+        user = self._session_user()
+        if not user:
+            self._json(401, {"error": "unauthenticated"})
+            return True
+        obj = LAB_OBJECTS.get(object_id)
+        if obj is None:
+            self._json(404, {"error": "not_found"})
+            return True
+        # Vulnerable ownership check: same-role members can read each other's
+        # objects; only the admin-owned object is denied.  Deliberately wrong.
+        if obj["owner"] == "admin" and user != "admin":
+            self._json(403, {"error": "forbidden"})
+            return True
+        self._json(200, {"object_id": object_id, "owner": obj["owner"], "label": obj["label"]})
+        return True
+
+    def _lab_ssrf(self, parsed: object) -> bool:
+        path = getattr(parsed, "path", "")
+        query = parse_qs(getattr(parsed, "query", ""))
+        if path == "/lab/ssrf/callback":
+            token = query.get("token", [""])[0]
+            if token and len(token) <= 64:
+                LAB_SSRF_EVENTS.append(token)
+            self._json(200, {"recorded": bool(token)})
+            return True
+        if path == "/lab/ssrf/events":
+            token = query.get("token", [""])[0]
+            hits = sum(1 for item in LAB_SSRF_EVENTS if item == token)
+            self._json(200, {"hits": hits})
+            return True
+        if path == "/lab/ssrf/fetch":
+            target = query.get("url", [""])[0]
+            parts = urlsplit(target)
+            own_port = self.server.server_address[1]
+            # Fixture guard: fetch only loopback URLs on this lab server.
+            if (
+                parts.scheme != "http"
+                or parts.hostname not in ("127.0.0.1", "localhost")
+                or parts.port != own_port
+                or parts.path != "/lab/ssrf/callback"
+            ):
+                self._json(400, {"error": "blocked"})
+                return True
+            try:
+                req = urllib.request.Request(target, method="GET")
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    body = resp.read(4096).decode("utf-8", errors="replace")
+                    status = int(resp.status)
+            except urllib.error.HTTPError as exc:
+                status = int(exc.code)
+                body = ""
+            except Exception:
+                status = 0
+                body = ""
+            self._json(200, {"status": status, "body": body[:200]})
+            return True
+        return False
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path == "/lab/echo-json":
+            length = int(self.headers.get("Content-Length") or 0)
+            if length < 0 or length > 4096:
+                self._json(413, {"error": "too_large"})
+                return
+            raw = self.rfile.read(length) if length else b""
+            try:
+                received = json.loads(raw.decode("utf-8"))
+            except Exception:
+                self._json(400, {"error": "invalid_json"})
+                return
+            self._json(200, {"received": received})
+            return
+        self._send(404, b"not found", "text/plain; charset=utf-8")
+
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
+        if parsed.path.startswith("/lab/objects/"):
+            self._lab_object(parsed)
+            return
+        if self._lab_ssrf(parsed):
+            return
         if parsed.path == "/":
             q = parse_qs(parsed.query).get("q", [""])[0]
             body = make_page(q).encode("utf-8")
