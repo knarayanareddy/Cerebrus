@@ -71,7 +71,8 @@ jobs:
           grep " gvisor-x86_64.tar.bz2$" gvisor-SHA512SUMS | sha512sum -c -
           tar -xjf gvisor-x86_64.tar.bz2
           sudo install -m 0755 runsc /usr/local/bin/runsc
-          rm -f gvisor-x86_64.tar.bz2 gvisor-SHA512SUMS runsc
+          sudo cp -a gvisor-bin /usr/local/bin/gvisor-bin
+          rm -rf gvisor-x86_64.tar.bz2 gvisor-SHA512SUMS runsc gvisor-bin
           runsc --version
           podman system migrate || true
       - name: Build worker image and load it into rootless Podman
