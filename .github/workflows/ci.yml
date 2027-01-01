@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -34,9 +35,64 @@ jobs:
       - name: Run deterministic evaluation smoke
         run: python3 benchmarks/run_benchmark.py --out /tmp/aegis-benchmark.json
       - name: Install optional native crypto backend (test-only, pinned)
-        run: python3 -m pip install "cryptography==44.0.0"
+        run: python3 -m pip install "cryptography==51.0.1"
       - name: Run native crypto parity tests
         run: python3 -m unittest tests.test_crypto_native tests.test_crypto tests.test_ed25519 tests.test_evidence_encryption
+
+  sandbox-adversarial:
+    name: Linux sandbox adversarial
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - uses: actions/setup-python@f677139bbe7f9c59b41e40162b753c062f5d49a3  # v5.2.0
+        with:
+          python-version: "3.12"
+      - name: Enable unprivileged user namespaces for sandbox tests
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null \
+            || sudo sysctl -w kernel.unprivileged_userns_clone=1 2>/dev/null \
+            || true
+      - name: Verify real Linux sandbox preflight and adversarial tests
+        env:
+          AEGIS_REQUIRE_REAL_SANDBOX: "1"
+        run: |
+          python3 -m unittest tests.test_v4_runtime_hardening tests.test_sandbox_adversarial tests.test_sandbox tests.test_parser_isolation
+      - name: Install rootless Podman and gVisor
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman uidmap slirp4netns fuse-overlayfs bzip2
+          sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USER"
+          podman --version
+          GV_VERSION="release-20261231.0"
+          GV_URL="https://github.com/gvisor/gvisor/releases/download/${GV_VERSION}"
+          curl -fsSLo gvisor-x86_64.tar.bz2 "${GV_URL}/gvisor-x86_64.tar.bz2"
+          curl -fsSLo gvisor-SHA512SUMS "${GV_URL}/SHA512SUMS"
+          grep " gvisor-x86_64.tar.bz2$" gvisor-SHA512SUMS | sha512sum -c -
+          tar -xjf gvisor-x86_64.tar.bz2
+          sudo install -m 0755 runsc /usr/local/bin/runsc
+          rm -f gvisor-x86_64.tar.bz2 gvisor-SHA512SUMS runsc
+          runsc --version
+          podman system migrate || true
+      - name: Build worker image and load it into rootless Podman
+        run: |
+          docker build -f deploy/docker/worker.Dockerfile -t aegis-worker:ci .
+          docker save aegis-worker:ci | podman load
+          podman image exists aegis-worker:ci || podman tag localhost/aegis-worker:ci aegis-worker:ci
+          podman image exists aegis-worker:ci
+      - name: Run real rootless Podman sandbox preflight and adversarial check
+        env:
+          AEGIS_TEST_ROOTLESS_CONTAINER: "1"
+          AEGIS_TEST_SANDBOX_IMAGE: "aegis-worker:ci"
+        run: |
+          python3 -m unittest tests.test_sandbox_adversarial.RootlessContainerSandboxTests.test_rootless_podman_real
+      - name: Run real gVisor sandbox preflight and adversarial check
+        env:
+          AEGIS_TEST_ROOTLESS_CONTAINER: "1"
+          AEGIS_TEST_GVISOR_CONTAINER: "1"
+          AEGIS_TEST_SANDBOX_IMAGE: "aegis-worker:ci"
+        run: |
+          python3 -m unittest tests.test_sandbox_adversarial.RootlessContainerSandboxTests.test_rootless_gvisor_real
 
   postgres:
     name: PostgreSQL tests
@@ -196,14 +252,14 @@ jobs:
           docker build -f deploy/docker/console.Dockerfile -t aegis-console:ci .
       - name: Install pinned Trivy and scan images (HIGH/CRITICAL fail)
         env:
-          TRIVY_VERSION: "0.58.2"
+          TRIVY_VERSION: "0.77.0"
         run: |
-          curl -fsSLo trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          curl -fsSLo trivy.tar.gz.sha256 "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz.sha256"
-          sha256sum -c trivy.tar.gz.sha256
-          tar -xzf trivy.tar.gz trivy
+          curl -fsSLo "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -fsSLo trivy_checksums.txt "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_checksums.txt"
+          grep " trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz\$" trivy_checksums.txt | sha256sum -c -
+          tar -xzf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" trivy
           sudo install -m 0755 trivy /usr/local/bin/trivy
-          rm -f trivy trivy.tar.gz trivy.tar.gz.sha256
+          rm -f trivy "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" trivy_checksums.txt
           trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile /tmp/trivyignore aegis-controlplane:ci
           trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile /tmp/trivyignore aegis-worker:ci
           trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile /tmp/trivyignore aegis-console:ci
