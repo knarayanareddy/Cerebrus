@@ -240,7 +240,7 @@ def parse_nuclei_jsonl(text: str, *, asset: str = "", timed_out: bool = False,
                 snippet=" ".join(str(item) for item in extracted)[:400],
             )
         )
-        facts.append({"kind": "nuclei_match", "template_id": str(template_id)[:120],
+        facts.append({"kind": "nuclei_match", "template_id": _redact(str(template_id), 120),
                       "asset": target_asset, "matched_at": matched_at[:500]})
     if record_count == 0:
         reasons.append("nuclei:empty_output")
@@ -405,7 +405,7 @@ def parse_semgrep_json(text: str, *, asset: str = "", timed_out: bool = False,
                 snippet=str(extra.get("lines") or ""),
             )
         )
-        facts.append({"kind": "semgrep_match", "asset": _redact(target_asset, 300), "rule_id": check_id[:160],
+        facts.append({"kind": "semgrep_match", "asset": _redact(target_asset, 300), "rule_id": _redact(check_id, 160),
                       "file": safe_path, "line": line_no})
     if results and dropped == len(results):
         reasons.append(f"semgrep:malformed_records:{dropped}")

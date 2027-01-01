@@ -359,6 +359,42 @@ class BrowserSessionV2Tests(unittest.TestCase):
         doc = self.store.get("sessions", sid)
         self.assertNotIn("operator_control", doc)
 
+    def test_browser_action_audit_write_failure_is_not_swallowed(self):
+        class FaultyEventStore:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def get(self, collection, doc_id):
+                return self.inner.get(collection, doc_id)
+
+            def list(self, collection, **kwargs):
+                return self.inner.list(collection, **kwargs)
+
+            def put(self, collection, doc_id, doc, **kwargs):
+                if collection == "browser_events":
+                    raise RuntimeError("disk full")
+                return self.inner.put(collection, doc_id, doc, **kwargs)
+
+        runner = _FakeRunner(json.dumps({"text": "hello"}))
+        manager = self._manager(runner)
+        first = manager.browser(
+            engagement_id="eng_b", tenant_id="tenant-a", asset="repo:x", source_root=self.root,
+            url="http://127.0.0.1:8080/start", action="text",
+        )
+        sid = first["session_id"]
+        faulty = SessionManager(
+            FaultyEventStore(self.store), self.evidence, sandbox_runner=runner,
+            browser_driver="/usr/bin/fake-browser",
+        )
+        with self.assertRaises(ToolError) as ctx:
+            faulty.browser(
+                session_id=sid, engagement_id="eng_b", tenant_id="tenant-a", asset="repo:x",
+                source_root=self.root, url="http://127.0.0.1:8080/start", action="text",
+            )
+        self.assertEqual(ctx.exception.code, "AUDIT_WRITE_FAILED")
+        events = self.store.list("browser_events", engagement_id="eng_b")
+        self.assertEqual(len(events), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -56,11 +56,14 @@ POST_HARNESSES = frozenset({"json_body_canary"})
 # trusted layer require verified class evidence in addition to two actions/actors.
 IMPACT_HARNESSES = frozenset({"idor_two_account", "ssrf_callback"})
 ALL_HARNESSES = SUPPORTED_HARNESSES | POST_HARNESSES | IMPACT_HARNESSES
+IDOR_PRINCIPALS = frozenset({"alice", "bob", "carol"})
 IDOR_ORACLE_FIELDS = (
     "owner_principal",
     "requester_principal",
     "object_id",
     "origin",
+    "own_object_id",
+    "private_url",
     "own_object_status",
     "cross_object_status",
     "cross_object_owner",
@@ -70,6 +73,8 @@ IDOR_ORACLE_FIELDS = (
 SSRF_ORACLE_FIELDS = (
     "callback_token",
     "origin",
+    "callback_url",
+    "events_url",
     "callback_hits_before",
     "fetch_status",
     "callback_hits_after_fetch",
@@ -492,8 +497,33 @@ def _validate_impact_binding(
             return False, "PROOF_ORACLE_EVIDENCE_INVALID"
         if not control.path.startswith("/lab/objects/") or control.path == base.path:
             return False, "PROOF_ORACLE_EVIDENCE_INVALID"
+        private = parse_url(str(oracle.get("private_url") or ""))
+        if private is None or _origin_tuple(private.url) != base_origin:
+            return False, "PROOF_ORACLE_ORIGIN_MISMATCH"
+        if not private.path.startswith("/lab/objects/"):
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID"
+        own_object_id = oracle.get("own_object_id")
+        control_object_id = control.path[len("/lab/objects/"):]
+        private_object_id = private.path[len("/lab/objects/"):]
+        if (
+            not isinstance(own_object_id, str) or own_object_id != control_object_id
+            or private_object_id in (object_id, own_object_id)
+            or private.path == base.path or private.path == control.path
+        ):
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID"
     elif plugin.class_specific == "ssrf_callback":
         if base.path != "/lab/ssrf/fetch" or control.path != "/lab/ssrf/callback":
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID"
+        callback = parse_url(str(oracle.get("callback_url") or ""))
+        events = parse_url(str(oracle.get("events_url") or ""))
+        if callback is None or events is None:
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID"
+        if (_origin_tuple(callback.url) != base_origin
+                or _origin_tuple(events.url) != base_origin):
+            return False, "PROOF_ORACLE_ORIGIN_MISMATCH"
+        if (callback.url != control_url
+                or callback.path != "/lab/ssrf/callback"
+                or events.path != "/lab/ssrf/events"):
             return False, "PROOF_ORACLE_EVIDENCE_INVALID"
     return True, ""
 
@@ -515,13 +545,28 @@ def validate_oracle_evidence(
     if plugin.class_specific == "idor_two_account":
         owner = evidence.get("owner_principal")
         requester = evidence.get("requester_principal")
-        if not all(isinstance(v, str) and v for v in (owner, requester)) or owner == requester:
+        if (not all(isinstance(v, str) and v in IDOR_PRINCIPALS for v in (owner, requester))
+                or owner == requester):
             return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
         object_id = evidence.get("object_id")
         origin = evidence.get("origin")
         if not isinstance(object_id, str) or not re.match(r"^[A-Za-z0-9_.-]{1,64}$", object_id):
             return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
+        own_object_id = evidence.get("own_object_id")
+        if (not isinstance(own_object_id, str)
+                or not re.match(r"^[A-Za-z0-9_.-]{1,64}$", own_object_id)
+                or own_object_id == object_id):
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
+        private_url = evidence.get("private_url")
+        if not isinstance(private_url, str) or parse_url(private_url) is None:
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
         if not isinstance(origin, str) or not ORIGIN_RE.match(origin) or not _is_loopback_origin(origin):
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
+        if _origin_tuple(private_url) != _origin_tuple(origin):
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
+        private_path = parse_url(private_url).path
+        if (not private_path.startswith("/lab/objects/")
+                or private_path[len("/lab/objects/"):] in ("", object_id)):
             return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
         statuses: dict[str, int] = {}
         for key in ("own_object_status", "cross_object_status",
@@ -532,6 +577,8 @@ def validate_oracle_evidence(
             statuses[key] = value
         cross_owner = evidence.get("cross_object_owner")
         if not isinstance(cross_owner, str):
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
+        if cross_owner and cross_owner not in IDOR_PRINCIPALS:
             return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
         if impact and not cross_owner:
             return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
@@ -553,6 +600,19 @@ def validate_oracle_evidence(
             return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
         origin = evidence.get("origin")
         if not isinstance(origin, str) or not ORIGIN_RE.match(origin) or not _is_loopback_origin(origin):
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
+        callback_url = evidence.get("callback_url")
+        events_url = evidence.get("events_url")
+        if not isinstance(callback_url, str) or not isinstance(events_url, str):
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
+        callback = parse_url(callback_url)
+        events = parse_url(events_url)
+        if callback is None or events is None:
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
+        if (_origin_tuple(callback_url) != _origin_tuple(origin)
+                or _origin_tuple(events_url) != _origin_tuple(origin)):
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
+        if callback.path != "/lab/ssrf/callback" or events.path != "/lab/ssrf/events":
             return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
         for key in ("callback_hits_before", "fetch_status", "callback_hits_after_fetch",
                     "negative_fetch_status", "callback_hits_after_negative"):
@@ -968,8 +1028,10 @@ try:
             origin = _origin_of(probe_url)
             origins_ok = (origin != "" and _origin_of(control_url) == origin
                           and _origin_of(private_url) == origin)
+            control_object_id = urllib.parse.urlsplit(control_url).path[len("/lab/objects/"):]
             own_ok = (200 <= own_status < 300 and own_owner == requester
-                      and bool(own_object) and own_object != object_id)
+                      and bool(own_object) and own_object == control_object_id
+                      and own_object != object_id)
             cross_ok = (
                 200 <= cross_status < 300 and cross_owner == owner
                 and cross_owner != requester and cross_object == object_id
@@ -982,6 +1044,8 @@ try:
                 "requester_principal": requester,
                 "object_id": object_id,
                 "origin": origin,
+                "own_object_id": own_object,
+                "private_url": private_url,
                 "own_object_status": int(own_status),
                 "cross_object_status": int(cross_status),
                 "cross_object_owner": cross_owner,
@@ -1009,6 +1073,9 @@ try:
             origin = _origin_of(probe_url)
             origins_ok = (origin != "" and _origin_of(callback_url) == origin
                           and _origin_of(events_url) == origin)
+            paths_ok = (urllib.parse.urlsplit(probe_url).path == "/lab/ssrf/fetch"
+                        and urllib.parse.urlsplit(callback_url).path == "/lab/ssrf/callback"
+                        and urllib.parse.urlsplit(events_url).path == "/lab/ssrf/events")
             _ev0_status, ev0_body = _request(_append_query(events_url, "token", canary))
             hits_before = int(_json_body(ev0_body).get("hits") or 0)
             fetch_target = _append_query(probe_url, "url", _append_query(callback_url, "token", canary))
@@ -1021,13 +1088,15 @@ try:
             hits_after = int(_json_body(ev2_body).get("hits") or 0)
             result["requests_made"] = 5
             impact = (
-                origins_ok and hits_before == 0 and fetch_status == 200
+                origins_ok and paths_ok and hits_before == 0 and fetch_status == 200
                 and hits_after_fetch == hits_before + 1
                 and neg_status == 400 and hits_after == hits_after_fetch
             )
             result["oracle_evidence"] = {
                 "callback_token": canary,
                 "origin": origin,
+                "callback_url": callback_url,
+                "events_url": events_url,
                 "callback_hits_before": hits_before,
                 "fetch_status": int(fetch_status),
                 "callback_hits_after_fetch": hits_after_fetch,
@@ -1133,8 +1202,11 @@ def _proof_harness_tool(context: ToolContext, parameters: dict) -> dict:
         if not isinstance(object_id, str) or not re.match(r"^[A-Za-z0-9_.-]{1,64}$", object_id):
             raise ToolError("MALFORMED_ACTION", "idor_two_account requires object_id matching ^[A-Za-z0-9_.-]{1,64}$")
         for field, value in (("owner", owner), ("requester", requester), ("equal_privilege", equal_privilege)):
-            if not isinstance(value, str) or not re.match(r"^[A-Za-z0-9_-]{2,32}$", value):
-                raise ToolError("MALFORMED_ACTION", f"{field} must match ^[A-Za-z0-9_-]{{2,32}}$")
+            if not isinstance(value, str) or value not in IDOR_PRINCIPALS:
+                raise ToolError(
+                    "MALFORMED_ACTION",
+                    f"{field} must be a non-privileged fixture member (alice, bob or carol)",
+                )
         if len({owner, requester, equal_privilege}) != 3:
             raise ToolError("MALFORMED_ACTION", "idor_two_account principals must be distinct")
         control_url = _checked_loopback(raw_control, "control_url")
@@ -1144,8 +1216,10 @@ def _proof_harness_tool(context: ToolContext, parameters: dict) -> dict:
             raise ToolError("MALFORMED_TARGET", "url must address the declared idor object_id")
         if not parsed_checks["control_url"].path.startswith("/lab/objects/") or parsed_checks["control_url"].path == parsed.path:
             raise ToolError("MALFORMED_TARGET", "control_url must address a distinct own object on the lab")
-        if not parsed_checks["private_url"].path.startswith("/lab/objects/"):
-            raise ToolError("MALFORMED_TARGET", "private_url must address a lab object")
+        private_path = parsed_checks["private_url"].path
+        if (not private_path.startswith("/lab/objects/")
+                or private_path in (parsed.path, parsed_checks["control_url"].path)):
+            raise ToolError("MALFORMED_TARGET", "private_url must address a distinct lab object")
         for field in ("control_url", "private_url"):
             if _origin_key(parsed_checks[field]) != base_origin:
                 raise ToolError("PROOF_ORACLE_ORIGIN_MISMATCH", "idor URLs must share one loopback origin")
@@ -1159,6 +1233,12 @@ def _proof_harness_tool(context: ToolContext, parameters: dict) -> dict:
         base_origin = _origin_key(parsed)
         if _origin_key(parsed_checks["callback_url"]) != base_origin or _origin_key(parsed_checks["events_url"]) != base_origin:
             raise ToolError("PROOF_ORACLE_ORIGIN_MISMATCH", "ssrf URLs must share one loopback origin")
+        if parsed.path != "/lab/ssrf/fetch":
+            raise ToolError("MALFORMED_TARGET", "url must address the lab ssrf fetch path")
+        if parsed_checks["callback_url"].path != "/lab/ssrf/callback":
+            raise ToolError("MALFORMED_TARGET", "callback_url must address the lab ssrf callback path")
+        if parsed_checks["events_url"].path != "/lab/ssrf/events":
+            raise ToolError("MALFORMED_TARGET", "events_url must address the lab ssrf events path")
         control_url = callback_url
     canary = params.get("canary")
     if canary is None:
@@ -1183,6 +1263,21 @@ def _proof_harness_tool(context: ToolContext, parameters: dict) -> dict:
             f"harness {harness} is not allowed for rule {rule_id} class {vulnerability_class or 'unknown'}",
         )
     root = _asset_root(context, params["asset"])
+    if harness in IMPACT_HARNESSES:
+        from aegis.tools_active import lab_app_info
+        info = lab_app_info(root)
+        if info is None:
+            raise ToolError(
+                "PROOF_FIXTURE_UNPINNED",
+                "impact harnesses require the pinned bundled lab app under the asset root",
+            )
+        _app_rel, actual_sha256 = info
+        if actual_sha256 != PINNED_LAB_SHA256 or source_sha256 != actual_sha256:
+            raise ToolError(
+                "PROOF_FIXTURE_UNPINNED",
+                "impact harnesses require the measured pinned loopback lab fixture source",
+            )
+        source_sha256 = actual_sha256
     try:
         result = run_sandboxed(
             ["python3", "-I", "-S", "-B", "-c", _HARNESS_SCRIPT],

@@ -175,11 +175,15 @@ operations. Order is execution order, not just priority.
   rootless Podman/gVisor, AppArmor/SELinux, K8s seccomp enforcement, parser
   isolation into unprivileged sandboxes and container image builds were not
   verified here; `cryptography` is not installed locally so native paths skipped.
-- **Current state:** `aegis/crypto.py` uses optional `cryptography` with pure-Python
-  fallback; `aegis/sandbox.py` exposes seccomp and rootless/gVisor helpers but shipped
-  callers do not enable them; `aegis/tools.py`, `aegis/runner.py` and `aegis/agents.py`
-  run R0/R1 parsers in-process; `deploy/docker/worker.Dockerfile` and
-  `controlplane.Dockerfile` define production images; `tests/test_crypto_native.py`,
+- **Current state (after Wave 2 slices; still PARTIAL):** `aegis/crypto.py` uses
+  optional `cryptography` with pure-Python fallback and fails closed in production
+  mode without native crypto; `aegis/sandbox.py` exposes seccomp and
+  rootless/gVisor helpers, and the Wave 2 worker image sets
+  `AEGIS_SANDBOX_MODE=production` and `AEGIS_REQUIRE_NATIVE_CRYPTO=1` (CI builds
+  passed on `22186a82`; runtime image behaviour is unverified locally);
+  `aegis/tools.py`, `aegis/runner.py` and `aegis/agents.py` still run R0/R1
+  parsers in-process (parser isolation is not done); `deploy/docker/worker.Dockerfile`
+  and `controlplane.Dockerfile` define production images; `tests/test_crypto_native.py`,
   `tests/test_sandbox.py`, `tests/test_crypto.py` cover parts.
 - **Required work:**
   1. Require the native `cryptography` backend in production/worker images and fail
@@ -219,11 +223,15 @@ operations. Order is execution order, not just priority.
   actions while OPERATOR. **Capped:** positive TLS handshake path skipped locally
   (no `cryptography`), browser driver container/Playwright run, console live-view
   UI, WebSocket/download/upload capture and full E2E labs are not done/verified.
-- **Current state:** `aegis/proxy.py` is a loopback recording forward proxy that
-  explicitly refuses `CONNECT` (`PROXY_CONNECT_UNSUPPORTED`); `aegis/sessions.py`
-  requires an external `BROWSER_DRIVER` and returns `BROWSER_UNAVAILABLE` otherwise;
-  `deploy/docker/browser/{Dockerfile,browser_driver.py}` is a draft container
-  manifest; `deploy/docker/proxy/` exists but is unbuilt locally; `console/` shows
+- **Current state (after Wave 2 slices; still PARTIAL):** `aegis/proxy.py` is a
+  loopback recording forward proxy; Wave 2 adds `CONNECT` TLS MITM (default
+  `mitm`; `AEGIS_PROXY_CONNECT_MODE=refuse` disables it) that needs native
+  `cryptography` and fails closed without it (positive handshake unverified
+  locally); `aegis/sessions.py` supports browser sessions with an external
+  `BROWSER_DRIVER` and returns `BROWSER_UNAVAILABLE` otherwise, plus hand-off
+  digests and operator takeover/hand-back control records that block agent
+  browser actions; `deploy/docker/browser/{Dockerfile,browser_driver.py}` and
+  `deploy/docker/proxy/` are draft/unbuilt locally; `console/` shows
   receipts/sessions; tests `test_proxy.py`, `test_browser.py`, `test_sessions.py`.
 - **Required work:**
   1. Add a per-engagement ephemeral CA and TLS MITM `CONNECT` interception to
@@ -262,11 +270,17 @@ operations. Order is execution order, not just priority.
   `p/security-audit` and the local taint rule pack
   (`deploy/docker/tools/semgrep-rules/taint-rules.yml`) is an unwired draft with
   no digest (stdlib fallback only); multi-file LLM autofix remains unsupported.
-- **Current state:** `aegis/tool_manifests.py` enforces strict argv, pinned versions
-  and sandboxed execution but returns raw `stdout`/`stderr` with no normalized
-  findings/coverage; `aegis/static_analysis.py` has 4 Python AST rules; `aegis/tools.py`
-  has 9 line rules; `aegis/remediation.py` has narrow fixers; `deploy/docker/tools/*.json`
-  are metadata only; `aegis/specialists.py` holds specialist helpers.
+- **Current state (after Wave 2 slices; still PARTIAL):** `aegis/tool_manifests.py`
+  enforces strict argv, pinned versions and sandboxed execution; Wave 2 adds
+  versioned fail-closed parsers (`aegis/tool_parsers.py`) for Nuclei/sqlmap/
+  Semgrep/nmap with normalized findings/facts/assets/coverage, redaction and
+  stable dedup keys; the default Semgrep registry config is unpinned and the
+  local taint rule pack (`deploy/docker/tools/semgrep-rules/taint-rules.yml`) is
+  an unwired draft; real tool binaries/tool images are not run/verified
+  locally; `aegis/static_analysis.py` has Python AST rules; `aegis/tools.py` has
+  line rules; `aegis/remediation.py` has narrow fixers;
+  `deploy/docker/tools/*.json` are metadata only; `aegis/specialists.py` holds
+  specialist helpers.
 - **Required work:**
   1. Ship digest-pinned tool runtimes (Nuclei, sqlmap, Semgrep, nmap, plus
      katana/ffuf where scoped) in a dedicated sandbox image built in CI.
@@ -303,11 +317,16 @@ operations. Order is execution order, not just priority.
   daemon (each command is a one-shot sandbox namespace; files/processes do not
   survive), non-loopback/staging proof targets remain denied, SSRF callback is a
   loopback recorder not a netns listener.
-- **Current state:** `aegis/sessions.py` runs one-shot terminal/Python and
-  driver-backed browser sessions; `aegis/proof_harnesses.py` is loopback-only with
-  four GET-only harnesses and no request bodies/credentials/OOB callbacks;
-  `aegis/tools_active.py` has the pinned lab proof; `labs/vulnerable_app` is the only
-  lab fixture; tests `test_sessions.py`, `test_proof_harness.py`, `test_tools_active.py`.
+- **Current state (after Wave 2 slices; still PARTIAL):** `aegis/sessions.py`
+  runs one-shot terminal/Python and driver-backed browser sessions and persists
+  redacted cwd/allowlisted env across turns; `aegis/proof_harnesses.py` is
+  loopback-only: four non-impact reproduction/corroboration probes (including
+  bounded POST/JSON `json_body_canary`) plus Wave 2 impact-capable
+  `idor_two_account` and `ssrf_callback` on the pinned lab fixture only (no
+  PTY/tmux daemon, no non-loopback proof target and no real out-of-band
+  listener); `aegis/tools_active.py` has the pinned lab proof;
+  `labs/vulnerable_app` is the only lab fixture; tests `test_sessions.py`,
+  `test_proof_harness.py`, `test_tools_active.py`.
 - **Required work:**
   1. Add PTY/tmux-compatible persistent sessions with prompt detection, reconnect,
      per-engagement containers for `/tmp`, processes, sockets, credentials and history;
@@ -578,15 +597,21 @@ the final three critics confirm no required changes.
   passed in CI on the prior head `fb31356`; audit-gap reconciliation remains a
   documented cap. Fresh round-4 critics for Wave 1 were not run. The GitHub
   repository description update remains an open human-maintainer action.
-- **Wave 2 (V3-03/V3-04/V3-05/V3-06):** partial slices committed locally as
-  `68bf7b7d` over `9e82b147`, plus follow-up local commit `2130e47d`; **not
-  pushed and not CI-verified** (no GitHub git credentials in the workspace; see
-  `docs/reviews/v3-wave-2-round-1-fixes.md`). Round-1 Security, Correctness &
-  Assurance and Product critics all returned `CHANGES REQUIRED`; High/Medium
-  findings (S2-1..S2-5, AS2-1, AS2-2, PR2-1..PR2-3) and the low doc/code fixes
-  were applied in a follow-up local commit. Wave 2 is **not closed**; round-2
-  fresh critics are not run and all items are **PARTIAL** with the caps listed
-  above.
+- **Wave 2 (V3-03/V3-04/V3-05/V3-06):** partial slices implemented and pushed
+  on draft PR #8 as head `22186a82` (tree `4ac4c616`, equal to local
+  `3283e267`) over `9e82b147`; CI run `53135901640` (all 12 jobs) and Security
+  run `53135901648` passed. An earlier intermediate head `08aa0aeb` failed the
+  Trivy image scan; the final commit pins `cryptography==51.0.1` in the worker
+  and proxy images. Round-1 and round-2 Security, Correctness & Assurance and
+  Product critics all returned `CHANGES REQUIRED`; the round-1 and round-2
+  High/Medium findings were fixed after `22186a82` (round-2 fixes in local
+  `0276f1c9`; see `docs/reviews/v3-wave-2-round-2-fixes.md`). Round-3 fresh
+  critics on the fixed tree returned `NO FURTHER REQUIRED CHANGES` for Security
+  and Correctness & Assurance, and `CHANGES REQUIRED` for Product (PR2R3-1,
+  stale roadmap current-state bullets, fixed in this tree; see
+  `docs/reviews/v3-wave-2-round-3-fixes.md`). Wave 2 is **not closed**: a fresh
+  round-4 Product re-review is not run and all items are **PARTIAL** with the
+  caps listed above.
 - **Waves 3–4 (V3-08..V3-12):** **not started**.
 - Production readiness and "better than all four references" are **not
   established** and must not be claimed.

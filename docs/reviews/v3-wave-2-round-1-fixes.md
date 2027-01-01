@@ -101,8 +101,10 @@ Fixes applied in the follow-up local commit:
   draft with no digest in `deploy/docker/tools/README.md`, the rule file header
   and `docs/ROADMAP_V3.md` V3-05; parser provenance now reports
   `ruleset_version: unpinned` for the registry config.
-- **PR2-4 (Low):** worker image pins `cryptography==44.0.0` (matching the proxy)
-  and `psycopg[binary]==3.3.11`; image SBOM/provenance remains unbuilt.
+- **PR2-4 (Low):** worker and proxy images now pin `cryptography==51.0.1`
+  (superseding the earlier `44.0.0` pin, which failed the Trivy HIGH/CRITICAL
+  image scan) and the worker pins `psycopg[binary]==3.3.11`; image
+  SBOM/provenance remains unbuilt.
 - **PR2-5 (Low):** roadmap and panel trackers now cite `68bf7b7d` and the
   follow-up commit instead of calling Wave 2 uncommitted.
 - **PR2-6 (Low):** the `idor_two_account` typo above is corrected.
@@ -110,20 +112,25 @@ Fixes applied in the follow-up local commit:
 ## Critic loop status (honest)
 
 - Round-1 **Security**, **Correctness & Assurance** and **Product & Provenance**
-  critics all ran and returned `CHANGES REQUIRED`. High/Medium findings are
-  fixed in the follow-up commit; AS2-3 (Low) remains open by design note.
-- Wave 2 is **not closed**: fresh round-2 critics have not run. Wave 2 is **not
-  pushed and not CI-verified**: the workspace has no GitHub git credentials
-  (`git push` fails with no username; `gh` is absent). The compressed diff is
-  about 102 KB of base64; uploading it through the file-content integration API
-  was attempted but chunk copies were truncated or corrupt, so no push or
-  workflow run was completed and the temporary staging files were removed. The
-  remote branch `freebuff/production-roadmap` remains at `f57f59a4` (Wave 1
-  tree `9e82b147`).
+  critics all ran and returned `CHANGES REQUIRED`. High/Medium findings were
+  fixed; AS2-3 (Low) remains open by design note.
+- **Update 2027-01-01:** the Wave 2 content was pushed on draft PR #8 as head
+  `08aa0aeb` (tree `c864d9a3`), then as final head `22186a82` (tree
+  `4ac4c616`, equal to local `3283e267`) with `cryptography==51.0.1` in the
+  worker and proxy images after the Trivy image scan failed on `44.0.0`. On
+  `22186a82`, CI run `53135901640` (all 12 jobs) and Security run
+  `53135901648` passed.
+- Fresh round-2 Security, Correctness & Assurance and Product critics ran on
+  exact head `22186a82`; all three returned `CHANGES REQUIRED`. Their High and
+  Medium findings are fixed in the local tree after `22186a82`; see
+  `docs/reviews/v3-wave-2-round-2-fixes.md`. Wave 2 is **not closed**: round-3
+  fresh critics have not run, and the round-2 fixes are not yet pushed or
+  CI-run.
 - Local full Python suite on the pre-fix Wave 2 tree `68bf7b7d`: `Ran 1196
-  tests ... OK (skipped=15)`. Focused suites were rerun after the fixes.
+  tests ... OK (skipped=15)`. Focused suites were rerun after the round-1 and
+  round-2 fixes.
 - Not verified here: native `cryptography` paths (TLS MITM positive path and
   native production crypto are skipped without the package), Docker/Kind/
-  Compose builds, rootless/gVisor/AppArmor/SELinux, real Nuclei/sqlmap/Semgrep/
-  nmap binaries, browser driver container, console live view, PostgreSQL CI for
-  the Wave 2 tree.
+  Compose builds locally (CI on `22186a82` passed them), rootless/gVisor/
+  AppArmor/SELinux, real Nuclei/sqlmap/Semgrep/nmap binaries, browser driver
+  container, console live view.

@@ -210,6 +210,8 @@ class ProofClassOracleLogicTests(unittest.TestCase):
         self.assertEqual(evidence["owner_principal"], "alice")
         self.assertEqual(evidence["requester_principal"], "bob")
         self.assertEqual(evidence["object_id"], "obj-alice-1")
+        self.assertEqual(evidence["own_object_id"], "obj-bob-1")
+        self.assertEqual(evidence["private_url"], lab.base + "/lab/objects/obj-private-1")
         self.assertEqual(evidence["origin"], lab.base)
         self.assertEqual(evidence["own_object_status"], 200)
         self.assertEqual(evidence["cross_object_status"], 200)
@@ -260,6 +262,8 @@ class ProofClassOracleLogicTests(unittest.TestCase):
             "requester_principal": "alice",
             "object_id": "obj-alice-1",
             "origin": "http://127.0.0.1:8080",
+            "own_object_id": "obj-bob-1",
+            "private_url": "http://127.0.0.1:8080/lab/objects/obj-private-1",
             "own_object_status": 200,
             "cross_object_status": 200,
             "cross_object_owner": "alice",
@@ -285,6 +289,8 @@ class ProofClassOracleLogicTests(unittest.TestCase):
         self.assertEqual(set(evidence.keys()), set(SSRF_ORACLE_FIELDS))
         self.assertEqual(evidence["callback_token"], "AEGISSSRFCANARY01")
         self.assertEqual(evidence["origin"], lab.base)
+        self.assertEqual(evidence["callback_url"], lab.base + "/lab/ssrf/callback")
+        self.assertEqual(evidence["events_url"], lab.base + "/lab/ssrf/events")
         self.assertEqual(evidence["fetch_status"], 200)
         self.assertEqual(evidence["callback_hits_before"], 0)
         self.assertEqual(evidence["callback_hits_after_fetch"], 1)
@@ -334,6 +340,8 @@ class ProofClassContractVerificationTests(unittest.TestCase):
             "requester_principal": "bob",
             "object_id": "obj-alice-1",
             "origin": "http://127.0.0.1:8080",
+            "own_object_id": "obj-bob-1",
+            "private_url": "http://127.0.0.1:8080/lab/objects/obj-private-1",
             "own_object_status": 200,
             "cross_object_status": 200,
             "cross_object_owner": "alice",
@@ -457,10 +465,48 @@ class ProofClassContractVerificationTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "PROOF_ORACLE_EVIDENCE_INVALID")
 
+    def test_idor_payload_rejects_privileged_principal_and_private_url_binding(self) -> None:
+        base_evidence = self._idor_evidence()
+        for label, mutate in (
+            ("admin requester", lambda e: e.__setitem__("requester_principal", "admin")),
+            ("admin owner", lambda e: e.__setitem__("owner_principal", "admin")),
+            ("admin cross owner", lambda e: e.__setitem__("cross_object_owner", "admin")),
+            ("unknown principal", lambda e: e.__setitem__("requester_principal", "mallory")),
+            ("same private path as target", lambda e: e.__setitem__("private_url", e["origin"] + "/lab/objects/obj-alice-1")),
+            ("private origin mismatch", lambda e: e.__setitem__("private_url", "http://127.0.0.1:9090/lab/objects/obj-private-1")),
+            ("own object equals target", lambda e: e.__setitem__("own_object_id", "obj-alice-1")),
+        ):
+            evidence = copy.deepcopy(base_evidence)
+            mutate(evidence)
+            with self.assertRaises(ToolError) as ctx:
+                self._build_idor(evidence=evidence)
+            self.assertEqual(ctx.exception.code, "PROOF_ORACLE_EVIDENCE_INVALID", label)
+        # private_url equals control_url: own_object_id then equals the private id.
+        same_control = copy.deepcopy(base_evidence)
+        same_control["private_url"] = "http://127.0.0.1:8080/lab/objects/obj-bob-1"
+        same_control["own_object_id"] = "obj-bob-1"
+        with self.assertRaises(ToolError) as ctx_same:
+            self._build_idor(evidence=same_control)
+        self.assertEqual(ctx_same.exception.code, "PROOF_ORACLE_EVIDENCE_INVALID")
+        # Verified payload must reject the same mutations even with a valid hash.
+        payload = self._build_idor()
+        for label, mutate_payload in (
+            ("missing private_url", lambda p: p["oracle_evidence"].pop("private_url")),
+            ("wrong private_url path", lambda p: p["oracle_evidence"].__setitem__("private_url", "http://127.0.0.1:8080/lab/ssrf/events")),
+            ("missing own_object_id", lambda p: p["oracle_evidence"].pop("own_object_id")),
+        ):
+            broken = copy.deepcopy(payload)
+            mutate_payload(broken)
+            ok, reason = verify_harness_payload(broken)
+            self.assertFalse(ok, label)
+            self.assertTrue(reason, label)
+
     def test_ssrf_callback_payload_requires_matching_token_and_negative_control(self) -> None:
         evidence = {
             "callback_token": "AEGISSSRFCANARY01",
             "origin": "http://127.0.0.1:8080",
+            "callback_url": "http://127.0.0.1:8080/lab/ssrf/callback",
+            "events_url": "http://127.0.0.1:8080/lab/ssrf/events",
             "callback_hits_before": 0,
             "fetch_status": 200,
             "callback_hits_after_fetch": 1,
@@ -529,6 +575,35 @@ class ProofClassContractVerificationTests(unittest.TestCase):
         )
         self.assertFalse(ok)
         self.assertEqual(reason, "PROOF_ORACLE_EVIDENCE_UNPROVEN")
+        for label, mutate in (
+            ("missing callback_url", lambda e: e.pop("callback_url")),
+            ("missing events_url", lambda e: e.pop("events_url")),
+            ("wrong callback path", lambda e: e.__setitem__("callback_url", "http://127.0.0.1:8080/anything")),
+            ("wrong events path", lambda e: e.__setitem__("events_url", "http://127.0.0.1:8080/anything-else")),
+            ("events origin mismatch", lambda e: e.__setitem__("events_url", "http://127.0.0.1:9090/lab/ssrf/events")),
+        ):
+            bad = copy.deepcopy(evidence)
+            mutate(bad)
+            with self.assertRaises(ToolError) as ctx_bad:
+                build_harness_contract(
+                    {"cleanup": "sandbox_destroyed"},
+                    harness="ssrf_callback",
+                    url="http://127.0.0.1:8080/lab/ssrf/fetch",
+                    control_url="http://127.0.0.1:8080/lab/ssrf/callback",
+                    finding_id="fnd_ssrf", rule_id="AEGIS-SSRF-001",
+                    canary="AEGISSSRFCANARY01", impact_demonstrated=True,
+                    observations=["x"], requests_made=4,
+                    control_result={"fetch_status": 200}, impact_result="impact_demonstrated",
+                    proof_level="IMPACT_DEMONSTRATED", oracle_evidence=bad,
+                    source_sha256=PINNED_LAB_SHA256,
+                )
+            self.assertEqual(ctx_bad.exception.code, "PROOF_ORACLE_EVIDENCE_INVALID", label)
+        # Verified payload rejects a mutated events_url binding.
+        payload_events = copy.deepcopy(payload)
+        payload_events["oracle_evidence"]["events_url"] = "http://127.0.0.1:8080/wrong"
+        ok_ev, reason_ev = verify_harness_payload(payload_events)
+        self.assertFalse(ok_ev)
+        self.assertTrue(reason_ev)
 
     def test_pinned_lab_hash_matches_tools_active_constant(self) -> None:
         from aegis import tools_active
@@ -540,7 +615,9 @@ class ProofClassToolTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = os.path.join(self.tmp.name, "root")
         os.makedirs(self.root)
-        Path(self.root, "app.py").write_text("print('x')\n", encoding="utf-8")
+        # Impact harnesses now measure the pinned lab app hash from the asset root.
+        lab_app = Path(__file__).resolve().parents[1] / "labs" / "vulnerable_app" / "app.py"
+        Path(self.root, "app.py").write_bytes(lab_app.read_bytes())
         self.store = Store(os.path.join(self.tmp.name, "p.db"))
         self.evidence = EvidenceStore(os.path.join(self.tmp.name, "ev"))
         roe = RoE(
@@ -655,10 +732,16 @@ class ProofClassToolTests(unittest.TestCase):
             ({"private_url": "http://example.com/lab/objects/obj-private-1"}, "LAB_ONLY_TARGET"),
             ({"requester": "alice"}, "MALFORMED_ACTION"),
             ({"requester": ""}, "MALFORMED_ACTION"),
+            ({"requester": "admin"}, "MALFORMED_ACTION"),
+            ({"owner": "admin"}, "MALFORMED_ACTION"),
+            ({"equal_privilege": "admin"}, "MALFORMED_ACTION"),
+            ({"requester": "mallory"}, "MALFORMED_ACTION"),
             ({"control_url": "ftp://127.0.0.1/x"}, "MALFORMED_TARGET"),
             ({"source_sha256": ""}, "PROOF_FIXTURE_UNPINNED"),
             ({"object_id": "obj-bob-1"}, "MALFORMED_TARGET"),
             ({"private_url": "http://127.0.0.1:9090/lab/objects/obj-private-1"}, "PROOF_ORACLE_ORIGIN_MISMATCH"),
+            ({"private_url": "http://127.0.0.1:8080/lab/objects/obj-alice-1"}, "MALFORMED_TARGET"),
+            ({"private_url": "http://127.0.0.1:8080/lab/objects/obj-bob-1"}, "MALFORMED_TARGET"),
         ):
             with self.assertRaises(ToolError) as ctx:
                 self.registry.execute(PROOF_HARNESS_TOOL, self.ctx, dict(base, **overrides))
@@ -678,11 +761,43 @@ class ProofClassToolTests(unittest.TestCase):
         with self.assertRaises(ToolError) as ctx_origin:
             self.registry.execute(PROOF_HARNESS_TOOL, self.ctx, dict(ssrf, callback_url="http://127.0.0.1:9090/lab/ssrf/callback"))
         self.assertEqual(ctx_origin.exception.code, "PROOF_ORACLE_ORIGIN_MISMATCH")
+        with self.assertRaises(ToolError) as ctx_events:
+            self.registry.execute(PROOF_HARNESS_TOOL, self.ctx, dict(
+                ssrf, callback_url="http://127.0.0.1:8080/lab/ssrf/callback",
+                events_url="http://127.0.0.1:8080/anything-else",
+            ))
+        self.assertEqual(ctx_events.exception.code, "MALFORMED_TARGET")
+
+    def test_tool_rejects_unpinned_asset_root_for_impact_harness(self) -> None:
+        bad_root = os.path.join(self.tmp.name, "badroot")
+        os.makedirs(bad_root, exist_ok=True)
+        Path(bad_root, "app.py").write_text("print('x')\n", encoding="utf-8")
+        ctx = ToolContext(
+            roe=self.ctx.roe, engagement_id="eng_p",
+            asset_roots={"repo:local/test": bad_root},
+            evidence_store=self.evidence, egress=self.ctx.egress,
+            store=self.store,
+        )
+        params = {
+            "asset": "repo:local/test", "url": "http://127.0.0.1:8080/lab/objects/obj-alice-1",
+            "control_url": "http://127.0.0.1:8080/lab/objects/obj-bob-1",
+            "private_url": "http://127.0.0.1:8080/lab/objects/obj-private-1",
+            "owner": "alice", "requester": "bob", "equal_privilege": "carol",
+            "object_id": "obj-alice-1", "source_sha256": PINNED_LAB_SHA256,
+            "harness": "idor_two_account", "finding_id": "fnd_idor",
+            "canary": "AEGISIDORCANARY01",
+        }
+        with mock.patch("aegis.proof_harnesses.run_sandboxed", side_effect=AssertionError("must not run")):
+            with self.assertRaises(ToolError) as ctx_err:
+                self.registry.execute(PROOF_HARNESS_TOOL, ctx, params)
+        self.assertEqual(ctx_err.exception.code, "PROOF_FIXTURE_UNPINNED")
 
     def test_tool_impact_payload_from_valid_oracle_verifies(self) -> None:
         evidence = {
             "owner_principal": "alice", "requester_principal": "bob",
             "object_id": "obj-alice-1", "origin": "http://127.0.0.1:8080",
+            "own_object_id": "obj-bob-1",
+            "private_url": "http://127.0.0.1:8080/lab/objects/obj-private-1",
             "own_object_status": 200, "cross_object_status": 200, "cross_object_owner": "alice",
             "equal_privilege_denied_status": 403, "unauthenticated_status": 401,
         }
@@ -717,6 +832,8 @@ class ProofClassToolTests(unittest.TestCase):
         evidence = {
             "owner_principal": "alice", "requester_principal": "bob",
             "object_id": "obj-alice-1", "origin": "http://127.0.0.1:8080",
+            "own_object_id": "obj-bob-1",
+            "private_url": "http://127.0.0.1:8080/lab/objects/obj-private-1",
             "own_object_status": 200, "cross_object_status": 403, "cross_object_owner": "alice",
             "equal_privilege_denied_status": 403, "unauthenticated_status": 401,
         }
@@ -769,6 +886,8 @@ class ProofClassRecordProofTests(ProofTestCase):
             "requester_principal": "bob",
             "object_id": "obj-alice-1",
             "origin": "http://127.0.0.1:8080",
+            "own_object_id": "obj-bob-1",
+            "private_url": "http://127.0.0.1:8080/lab/objects/obj-private-1",
             "own_object_status": 200,
             "cross_object_status": 200,
             "cross_object_owner": "alice",
@@ -824,6 +943,8 @@ class ProofClassRecordProofTests(ProofTestCase):
         evidence = {
             "owner_principal": "alice", "requester_principal": "bob",
             "object_id": "obj-alice-1", "origin": "http://127.0.0.1:8080",
+            "own_object_id": "obj-bob-1",
+            "private_url": "http://127.0.0.1:8080/lab/objects/obj-private-1",
             "own_object_status": 200, "cross_object_status": 200,
             "cross_object_owner": "alice", "equal_privilege_denied_status": 403,
             "unauthenticated_status": 401,
@@ -851,7 +972,10 @@ class ProofClassRecordProofTests(ProofTestCase):
             ("http://example.com/lab/objects/obj-alice-1", control, evidence, "LAB_ONLY_TARGET"),
             (url, "http://127.0.0.1:9090/lab/objects/obj-bob-1", evidence, "PROOF_ORACLE_ORIGIN_MISMATCH"),
             ("http://127.0.0.1:8080/lab/objects/obj-other", control, evidence, "PROOF_ORACLE_EVIDENCE_INVALID"),
-            (url, control, dict(evidence, origin="http://127.0.0.1:9090"), "PROOF_ORACLE_ORIGIN_MISMATCH"),
+            (url, control, dict(
+                evidence, origin="http://127.0.0.1:9090",
+                private_url="http://127.0.0.1:9090/lab/objects/obj-private-1",
+            ), "PROOF_ORACLE_ORIGIN_MISMATCH"),
         ):
             with self.assertRaises(ToolError) as ctx2:
                 build_harness_contract(

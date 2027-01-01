@@ -718,8 +718,11 @@ class SessionManager:
                     tenant_id=tenant_id,
                     engagement_id=engagement_id,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                raise ToolError(
+                    "AUDIT_WRITE_FAILED",
+                    f"browser event audit write failed: {type(exc).__name__}",
+                ) from exc
         return {
             "session_id": doc["session_id"],
             "session_type": "browser",

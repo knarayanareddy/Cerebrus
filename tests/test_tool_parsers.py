@@ -271,6 +271,29 @@ class ParserFailureTests(unittest.TestCase):
 
 
 class ParserRedactionAndRobustnessTests(unittest.TestCase):
+    def test_nuclei_template_id_and_semgrep_check_id_facts_hide_secrets(self) -> None:
+        secret = "sk-real-secret-value-1234567890"
+        nuclei = json.dumps({
+            "template-id": "tpl-" + secret,
+            "info": {"name": "test", "severity": "low"},
+            "matched-at": "http://127.0.0.1:8080/",
+        })
+        nuclei_doc = parse_nuclei_jsonl(nuclei)
+        self.assertNotIn(secret, json.dumps(nuclei_doc))
+        self.assertIn("[REDACTED", json.dumps(nuclei_doc["facts"]))
+        semgrep = json.dumps({
+            "results": [{
+                "check_id": "rule." + secret,
+                "path": "app.py",
+                "start": {"line": 1},
+                "extra": {"message": "matched"},
+            }],
+            "errors": [],
+        })
+        semgrep_doc = parse_semgrep_json(semgrep)
+        self.assertNotIn(secret, json.dumps(semgrep_doc))
+        self.assertIn("[REDACTED", json.dumps(semgrep_doc["facts"]))
+
     def test_sqlmap_and_semgrep_redact_location_and_facts(self) -> None:
         secret = "sk-real-secret-value-1234567890"
         sqlmap = json.dumps([{
