@@ -104,14 +104,16 @@ class _PgCase(unittest.TestCase):
 class PgDocumentTests(_PgCase):
     def test_fresh_schema_applies_versioned_migrations_and_audit_guard(self):
         import psycopg
+        from psycopg.conninfo import make_conninfo
         from aegis.pgstore import _ENSURED
 
-        schema = "aegis_mig_" + new_id("s").replace("_", "").lower()
+        dbname = "aegis_mig_" + new_id("d").lower().replace("-", "_")[:30]
         with psycopg.connect(self.dsn, autocommit=True) as conn:
-            conn.execute(f"CREATE SCHEMA {schema}")
-        self.addCleanup(self._drop_schema, schema)
-        _ENSURED.discard(self.dsn)
-        fresh = PostgresStore(self.dsn, connect_kwargs={"options": f"-c search_path={schema},public"})
+            conn.execute(f'CREATE DATABASE "{dbname}"')
+        self.addCleanup(self._drop_database, dbname)
+        fresh_dsn = make_conninfo(self.dsn, dbname=dbname)
+        _ENSURED.discard(fresh_dsn)
+        fresh = PostgresStore(fresh_dsn)
         self.addCleanup(fresh.close)
         versions = {
             row[0]
@@ -120,14 +122,13 @@ class PgDocumentTests(_PgCase):
         for required in ("0001", "0002", "0003", "0004"):
             self.assertIn(required, versions)
         for table in ("planner_goals", "planner_intents", "planner_facts", "users"):
-            row = fresh._conn.execute("SELECT to_regclass(%s)", (f"{schema}.{table}",)).fetchone()
+            row = fresh._conn.execute("SELECT to_regclass(%s)", (table,)).fetchone()
             self.assertIsNotNone(row and row[0], table)
         columns = {
             row[0]
             for row in fresh._conn.execute(
                 "SELECT column_name FROM information_schema.columns "
-                "WHERE table_schema = %s AND table_name = 'users'",
-                (schema,),
+                "WHERE table_schema = 'public' AND table_name = 'users'"
             ).fetchall()
         }
         self.assertIn("mfa_enabled", columns)
@@ -135,17 +136,16 @@ class PgDocumentTests(_PgCase):
         trigger = fresh._conn.execute(
             "SELECT tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
             "JOIN pg_namespace n ON n.oid = c.relnamespace "
-            "WHERE n.nspname = %s AND c.relname = 'documents' AND t.tgname = 'audit_gaps_immutable'",
-            (schema,),
+            "WHERE n.nspname = 'public' AND c.relname = 'documents' AND t.tgname = 'audit_gaps_immutable'"
         ).fetchone()
         self.assertIsNotNone(trigger)
 
-    def _drop_schema(self, schema: str) -> None:
+    def _drop_database(self, dbname: str) -> None:
         import psycopg
 
         try:
             with psycopg.connect(self.dsn, autocommit=True) as conn:
-                conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+                conn.execute(f'DROP DATABASE IF EXISTS "{dbname}" WITH (FORCE)')
         except Exception:
             pass
 

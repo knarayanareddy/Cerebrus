@@ -1645,7 +1645,7 @@ class PgFenceTests(unittest.TestCase):
                 versions = [r[0] for r in upgraded._conn.execute(
                     "SELECT version FROM schema_migrations ORDER BY version"
                 ).fetchall()]
-                self.assertEqual(versions, ["0001", "0002"])
+                self.assertEqual(versions, ["0001", "0002", "0003", "0004"])
                 cols = {r[0] for r in upgraded._conn.execute(
                     "SELECT column_name FROM information_schema.columns "
                     "WHERE table_name = 'jobs'"

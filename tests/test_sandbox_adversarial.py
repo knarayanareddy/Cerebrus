@@ -529,6 +529,7 @@ class BackendSelectionTests(unittest.TestCase):
     def test_probe_requires_seccomp_filter_mode(self) -> None:
         self.assertIn("Seccomp:", sandbox._ISOLATION_PROBE_CODE)
         self.assertIn("seccomp == 2", sandbox._ISOLATION_PROBE_CODE)
+        self.assertIn("b'/tmp'", sandbox._ISOLATION_PROBE_CODE)
         if not _real_sandbox_available():
             _skip_or_fail_real(self, "real unshare/seccomp sandbox unavailable on this host")
         code = (

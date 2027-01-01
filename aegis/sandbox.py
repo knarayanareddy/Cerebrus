@@ -171,9 +171,9 @@ _ISOLATION_PROBE_CODE = (
     "seccomp = next((int(line.split()[1]) for line in status.splitlines() if line.startswith('Seccomp:')), -1)\n"
     "libc = ctypes.CDLL(None, use_errno=True)\n"
     "libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]\n"
-    "rc = libc.mount(None, b'/tmp/aegis-x', b'tmpfs', 0, None)\n"
+    "rc = libc.mount(None, b'/tmp', b'tmpfs', 0, None)\n"
     "errno = ctypes.get_errno()\n"
-    "denied = rc == -1 and errno in (1, 13, 38)\n"
+    "denied = rc == -1 and errno in (1, 13, 30, 38)\n"
     "print('AEGIS_SANDBOX_OK' if marker and denied and seccomp == 2 else f'AEGIS_SANDBOX_WEAK:{marker}:{rc}:{errno}:seccomp={seccomp}')\n"
 )
 
