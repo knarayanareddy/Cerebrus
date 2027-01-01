@@ -386,6 +386,12 @@ class SandboxTest(unittest.TestCase):
         )
         self.assertIn("--runtime", gvisor)
         self.assertEqual(gvisor[gvisor.index("--runtime") + 1], "runsc")
+        absolute = sandbox.build_rootless_command(
+            ["true"], image="aegis-worker:test", cwd=self.tmp, network="none",
+            host_workdir=copy_dir, gvisor=True, seccomp_profile=profile,
+            gvisor_runtime="/usr/local/bin/runsc",
+        )
+        self.assertEqual(absolute[absolute.index("--runtime") + 1], "/usr/local/bin/runsc")
         with self.assertRaises(SandboxUnavailable) as ctx:
             sandbox.build_rootless_command(
                 ["true"], image="aegis-worker:test", cwd=self.tmp, network="loopback",

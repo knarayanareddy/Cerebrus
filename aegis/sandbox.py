@@ -1375,6 +1375,7 @@ def build_rootless_command(
     max_pids: int = 64,
     container_name: str | None = None,
     seccomp_profile: str | Path | None = None,
+    gvisor_runtime: str | None = None,
 ) -> list[str]:
     """Build a rootless ``podman run`` command, optionally under gVisor.
 
@@ -1418,7 +1419,8 @@ def build_rootless_command(
     if container_name:
         cmd.extend(["--name", container_name])
     if gvisor:
-        cmd.extend(["--runtime", "runsc"])
+        runtime = str(gvisor_runtime or "runsc")
+        cmd.extend(["--runtime", runtime])
     cmd.extend([
         "-v", f"{workdir}:/work:{mode}",
         "-w", "/work",
@@ -1462,7 +1464,8 @@ def run_rootless_sandboxed(
         )
     if network != "none":
         raise ValueError("network must be 'none' or 'loopback'")
-    if gvisor and not shutil.which("runsc"):
+    runsc_path = shutil.which("runsc") if gvisor else None
+    if gvisor and not runsc_path:
         raise SandboxUnavailable("GVISOR_UNAVAILABLE", "runsc binary not found")
     podman = shutil.which("podman")
     if not podman:
@@ -1493,6 +1496,7 @@ def run_rootless_sandboxed(
             max_pids=max_pids,
             container_name=container_name,
             seccomp_profile=profile_path,
+            gvisor_runtime=runsc_path,
         )
         started = time.monotonic()
         proc = subprocess.Popen(

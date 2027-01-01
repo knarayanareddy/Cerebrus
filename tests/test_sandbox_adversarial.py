@@ -387,7 +387,7 @@ class BackendSelectionTests(unittest.TestCase):
         self.assertEqual(result.backend, "rootless-gvisor")
         self.assertEqual(result.seccomp, sandbox.SECCOMP_PROFILE)
         args = capture.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(args[args.index("--runtime") + 1], "runsc")
+        self.assertEqual(args[args.index("--runtime") + 1], str(self.tmp / "bin" / "runsc"))
 
     def test_rootless_read_only_uses_readable_disposable_copy(self) -> None:
         work = self.tmp / "private-work"
