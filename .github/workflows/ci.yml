@@ -65,7 +65,7 @@ jobs:
           sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USER"
           podman --version
           GV_VERSION="release-20261231.0"
-          GV_URL="https://github.com/gvisor/gvisor/releases/download/${GV_VERSION}"
+          GV_URL="https://github.com/gvisor/gvisor/releases/download/release-20261231.0"
           curl -fsSLo gvisor-x86_64.tar.bz2 "${GV_URL}/gvisor-x86_64.tar.bz2"
           curl -fsSLo gvisor-SHA512SUMS "${GV_URL}/SHA512SUMS"
           grep " gvisor-x86_64.tar.bz2$" gvisor-SHA512SUMS | sha512sum -c -
@@ -123,7 +123,20 @@ jobs:
       - name: Install PostgreSQL test client
         run: python3 -m pip install "psycopg[binary]==3.3.11"
       - name: Run PostgreSQL store, outbox, fencing and memory tests
-        run: python3 -m unittest tests.test_pgstore tests.test_outbox tests.test_memory tests.test_job_fence
+        run: |
+          set -o pipefail
+          mkdir -p ci-artifacts
+          python3 -m unittest tests.test_pgstore tests.test_outbox tests.test_memory tests.test_job_fence 2>&1 | tee ci-artifacts/postgres-tests.log
+          printf '{"check":"postgres","status":"passed","head_sha":"%s"}\n' "$GITHUB_SHA" > ci-artifacts/postgres-summary.json
+      - name: Upload PostgreSQL test artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: postgres-tests
+          path: |
+            ci-artifacts/postgres-tests.log
+            ci-artifacts/postgres-summary.json
+          if-no-files-found: error
+          retention-days: 7
 
   go:
     name: Go control plane
@@ -251,19 +264,32 @@ jobs:
           docker build -f deploy/docker/controlplane.Dockerfile -t aegis-controlplane:ci .
           docker build -f deploy/docker/worker.Dockerfile -t aegis-worker:ci .
           docker build -f deploy/docker/console.Dockerfile -t aegis-console:ci .
+          mkdir -p ci-artifacts
+          docker image inspect aegis-controlplane:ci aegis-worker:ci aegis-console:ci > ci-artifacts/images.json
       - name: Install pinned Trivy and scan images (HIGH/CRITICAL fail)
         env:
           TRIVY_VERSION: "0.77.0"
         run: |
-          curl -fsSLo "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          curl -fsSLo trivy_checksums.txt "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_checksums.txt"
-          grep " trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz\$" trivy_checksums.txt | sha256sum -c -
-          tar -xzf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" trivy
+          set -o pipefail
+          mkdir -p ci-artifacts
+          curl -fsSLo "trivy_0.77.0_Linux-64bit.tar.gz" "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz"
+          curl -fsSLo trivy_checksums.txt "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_checksums.txt"
+          grep " trivy_0.77.0_Linux-64bit.tar.gz\$" trivy_checksums.txt | sha256sum -c -
+          tar -xzf "trivy_0.77.0_Linux-64bit.tar.gz" trivy
           sudo install -m 0755 trivy /usr/local/bin/trivy
-          rm -f trivy "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" trivy_checksums.txt
-          trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile /tmp/trivyignore aegis-controlplane:ci
-          trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile /tmp/trivyignore aegis-worker:ci
-          trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile /tmp/trivyignore aegis-console:ci
+          rm -f trivy "trivy_0.77.0_Linux-64bit.tar.gz" trivy_checksums.txt
+          trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile /tmp/trivyignore aegis-controlplane:ci 2>&1 | tee ci-artifacts/image-scan.log
+          trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile /tmp/trivyignore aegis-worker:ci 2>&1 | tee -a ci-artifacts/image-scan.log
+          trivy image --severity HIGH,CRITICAL --exit-code 1 --ignorefile /tmp/trivyignore aegis-console:ci 2>&1 | tee -a ci-artifacts/image-scan.log
+      - name: Upload Docker image check artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: docker-images
+          path: |
+            ci-artifacts/images.json
+            ci-artifacts/image-scan.log
+          if-no-files-found: error
+          retention-days: 7
 
   compose-smoke:
     name: Compose smoke
@@ -285,7 +311,17 @@ jobs:
           npm ci
           npm run build
       - name: Build the stack and run the Compose smoke from an empty workspace
-        run: python3 scripts/compose_smoke.py --timeout 300
+        run: |
+          set -o pipefail
+          mkdir -p ci-artifacts
+          python3 scripts/compose_smoke.py --timeout 300 | tee ci-artifacts/compose-smoke.json
+      - name: Upload Compose smoke artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: compose-smoke
+          path: ci-artifacts/compose-smoke.json
+          if-no-files-found: error
+          retention-days: 7
 
   kind:
     name: Kind smoke
@@ -319,7 +355,17 @@ jobs:
           sudo install -m 0755 kubectl /usr/local/bin/kubectl
           rm -f kubectl kubectl.sha256
       - name: Deploy Kubernetes manifests to kind and probe /healthz
-        run: python3 scripts/kind_smoke.py --timeout 300
+        run: |
+          set -o pipefail
+          mkdir -p ci-artifacts
+          python3 scripts/kind_smoke.py --timeout 300 | tee ci-artifacts/kind-smoke.json
+      - name: Upload Kind smoke artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: kind-smoke
+          path: ci-artifacts/kind-smoke.json
+          if-no-files-found: error
+          retention-days: 7
 
   e2e:
     name: Console Playwright E2E
