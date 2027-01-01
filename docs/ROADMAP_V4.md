@@ -208,15 +208,24 @@ operations and external proof. Order is execution order.
   fails closed. Real Linux unshare+seccomp adversarial tests run locally and
   in CI job `sandbox-adversarial`; container backends receive an explicit OCI
   `aegis-seccomp-v1` profile (blocked escape syscalls and denied clone
-  namespace flags), and gVisor adds `--runtime-flag ignore-cgroups` with a
-  guest RLIMIT_AS/CPU/NPROC/FSIZE wrapper. CI run `53199565577` on `aa3e2e96`
-  passed all 12 jobs, including `sandbox-adversarial` (real rootless Podman
-  check 1 test OK, 18.775s; real gVisor check 1 test OK, 9.625s) and the
-  Compose/Kind/image jobs. Host AppArmor/SELinux is an explicit documented
-  scope decision with owner and CI gate in `deploy/security/README.md`.
-  Rootless Podman/gVisor/Docker/K8s execution was not run in this VM; live
-  container evidence is CI-only. V4-03 CI evidence gate is met; round-5 critic
-  review is in progress.
+  namespace flags). Rootless Podman uses cgroup aggregate limits; gVisor adds
+  `--runtime-flag ignore-cgroups` (rootless cgroups unavailable in CI) with a
+  guest wrapper capping processes at <=4 and splitting `max_memory_mb` across
+  per-process RLIMIT_AS (sum <= `max_memory_mb`) plus per-process
+  RLIMIT_CPU/NPROC/FSIZE and the external wall-clock timeout (Sentry host
+  overhead is outside guest rlimits). CI run `53204128134` on code head
+  `3cf0b041` (remote `cbe1b8d4`) passed all 12 jobs, including
+  `sandbox-adversarial` (preflight 64 tests OK, 2 skipped; real rootless Podman
+  check 1 test OK, 20.354s; real gVisor check 1 test OK, 12.404s; both include
+  fork/process-cap checks) and Compose/Kind/image jobs; earlier run `53199565577`
+  on `aa3e2e96` passed the same checks before the fork tests (Podman 18.775s,
+  gVisor 9.625s). Host AppArmor/SELinux is an explicit documented scope
+  decision with owner and CI gate in `deploy/security/README.md`. Rootless
+  Podman/gVisor/Docker/K8s execution was not run in this VM; live container
+  evidence is CI-only. V4-03 CI evidence gate is met; round-5 Security,
+  Assurance and Product critics ran on `f9952df7` and all High/Medium findings
+  are fixed in `3cf0b041`, recorded in
+  `docs/reviews/v4-wave-1-round-5-fixes.md`.
 - **Required work:**
   1. Make production/release paths hard-fail without native `cryptography`
      (worker, control-plane-adjacent jobs, CLI release profile) and keep pure
@@ -669,8 +678,9 @@ overall V4 roadmap is complete only when all acceptance checks pass with
 recorded evidence and the final three critics confirm no required changes.
 Production readiness and "better than all four references" are **not claimed**
 until V4-13 evidence exists; current status (2027-01-01): roadmap created,
-critic rounds 1, 2, 3 and 4 ran (`docs/reviews/v4-wave-1-round-{1,2,3,4}-{security,assurance,product}.md`),
-and fix rounds 3 and 4 are applied; round-5 review is in progress. V4-01 docs/claims updated. V4-02 implemented:
+critic rounds 1, 2, 3, 4 and 5 ran (`docs/reviews/v4-wave-1-round-{1,2,3,4,5}-{security,assurance,product}.md`),
+and fix rounds 3, 4 and 5 are applied; round-5 fixes are recorded in
+`docs/reviews/v4-wave-1-round-5-fixes.md`. V4-01 docs/claims updated. V4-02 implemented:
 static-only `code.scan` matches (including a taint rule returned in the same
 action/evidence artifact) stay `CORROBORATED`/`RULE_RECONFIRMED` in `TRIAGE`,
 never `VALIDATED`/`REPRODUCED`; only independent dynamic evidence from a
@@ -682,22 +692,29 @@ network hardening, sandboxed R0/R1 `code.scan` and sandboxed remediation scanner
 are implemented; rootless/container runner, AppArmor/SELinux and Linux CI
 adversarial proof are recorded: rootless Podman/gVisor backends use an
 explicit OCI `aegis-seccomp-v1` profile, readable disposable work copies and
-cleanup, with a guest rlimit wrapper for gVisor; local real Linux unshare
-adversarial tests pass, and CI run `53199565577` on `aa3e2e96` passed all 12
-jobs including real rootless Podman (1 test OK) and gVisor (1 test OK) checks
-and Compose/Kind image jobs. AppArmor/SELinux is documented in
+cleanup, with an aggregate-bounded guest rlimit wrapper for gVisor; local real
+Linux unshare adversarial tests pass, and CI run `53204128134` on code head
+`3cf0b041` passed all 12 jobs including real rootless Podman (1 test OK,
+20.354s) and gVisor (1 test OK, 12.404s) checks with fork/process-cap tests,
+Compose/Kind/image jobs and the PostgreSQL job (101 tests OK). Earlier run
+`53199565577` on `aa3e2e96` passed all 12 jobs before the fork tests. AppArmor/SELinux is documented in
 `deploy/security/README.md` with owner and CI gate. Rootless
 Podman/gVisor/Docker/K8s live results remain unverified in this local VM but
-are recorded from CI; V4-03 CI evidence gate is met and round-5 critic review
-is in progress.
+are recorded from CI; V4-03 CI evidence gate is met, round-5 critics ran and
+all High/Medium findings are fixed (`docs/reviews/v4-wave-1-round-5-fixes.md`).
 V4-04 strict versioned migration discovery and a
-fresh-PostgreSQL test are added; fresh-DB/CI verification is pending (PG tests
-skipped in this VM). V4-05 docs/evidence ledger is partially updated. Round-3 fixes make changed-source static retest hits fail closed (`STATIC_HIT_REMAINS`)
+fresh-PostgreSQL test are added; CI run `53204128134` passed the PostgreSQL job
+(101 tests OK, including the fresh-schema versioned-migration test), while PG
+tests are skipped/unverified in this local VM and V4-04 remains open for the
+remaining Wave 2 acceptance work. V4-05 docs/evidence ledger is partially updated. Round-3 fixes make changed-source static retest hits fail closed (`STATIC_HIT_REMAINS`)
 and add sandbox timeout/crash regression tests. Round-4 fixes addressed host
 interpreter paths, container work copies, cleanup, seccomp verification and CI
-image loading; round-5 fixes add the explicit OCI seccomp profile and gVisor
-guest rlimits, with CI run `53199565577` passing on `aa3e2e96`. Wave 1 awaits
-fresh round-5 critic review; V4-04 was started
+image loading; round-5 fixes add the explicit OCI seccomp profile, bounded
+gVisor guest process/memory rlimits and fork tests, with CI run `53204128134`
+passing on code head `3cf0b041`. Round-5 Security, Assurance and Product critics
+returned CHANGES REQUIRED; all Medium findings were fixed (see
+`docs/reviews/v4-wave-1-round-5-fixes.md`) and Wave 1 remains under review for
+any follow-up; V4-04 was started
 in parallel under the non-overlapping Wave 2 data exception in
 `docs/EXPERTS_V4.md` §4 and does not close Wave 2. Production readiness and a
 "better than all four" claim are still not established.

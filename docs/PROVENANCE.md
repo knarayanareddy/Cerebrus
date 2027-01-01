@@ -39,8 +39,9 @@ tree `ae8faad1` at head `1f3d3b64` (local `b4b80d18`) passed CI run
 Documentation-only commits keep Wave 2 code unchanged; later V4 commits modify
 code and are not covered by that historical CI snapshot (see `docs/ROADMAP_V4.md`
 and V4 review records); the branch's current head and its runs are in branch
-history (`git ls-remote origin refs/heads/freebuff/production-roadmap` and
-GitHub Actions).
+history (`git ls-remote origin refs/heads/freebuff/186f5358ba4d2835c4843a04`
+for the current V4 branch and its GitHub Actions runs; historical Wave 2 base
+branch `freebuff/production-roadmap` is not the current head).
 Local VM Docker/kind/Playwright, native crypto/positive TLS MITM, real tool
 binaries/browser driver and live provider/GitHub/Neo4j checks are not the
 verification record; see `README.md`, `docs/RELEASE.md`, `docs/EVALUATION.md` and
