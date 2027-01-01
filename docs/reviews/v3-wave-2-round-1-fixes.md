@@ -118,19 +118,20 @@ Fixes applied in the follow-up local commit:
   `08aa0aeb` (tree `c864d9a3`), then as final head `22186a82` (tree
   `4ac4c616`, equal to local `3283e267`) with `cryptography==51.0.1` in the
   worker and proxy images after the Trivy image scan failed on `44.0.0`. On
-  `22186a82`, CI run `53135901640` (all 12 jobs) and Security run
-  `53135901648` passed.
+  `22186a82`, CI run `53135901640` (all 11 jobs; corrected from an earlier
+  "12 jobs" wording) and Security run `53135901648` passed.
 - Fresh round-2 Security, Correctness & Assurance and Product critics ran on
   exact head `22186a82`; all three returned `CHANGES REQUIRED`. Their High and
-  Medium findings are fixed in the local tree after `22186a82`; see
-  `docs/reviews/v3-wave-2-round-2-fixes.md`. Wave 2 is **not closed**: round-3
-  fresh critics have not run, and the round-2 fixes are not yet pushed or
-  CI-run.
+  Medium findings were fixed in `0276f1c9`; see
+  `docs/reviews/v3-wave-2-round-2-fixes.md`. **Update 2027-01-01:** the fixed
+  tree was pushed as head `429d044e` (tree `d735512e`, local `e53ea7e2`); CI
+  run `53142113525` (all 11 jobs) and Security run `53142113545` passed. Wave 2
+  is **not closed**: see the round-4 records.
 - Local full Python suite on the pre-fix Wave 2 tree `68bf7b7d`: `Ran 1196
   tests ... OK (skipped=15)`. Focused suites were rerun after the round-1 and
   round-2 fixes.
 - Not verified here: native `cryptography` paths (TLS MITM positive path and
   native production crypto are skipped without the package), Docker/Kind/
-  Compose builds locally (CI on `22186a82` passed them), rootless/gVisor/
+  Compose builds locally (CI on `22186a82` and `429d044e` passed them), rootless/gVisor/
   AppArmor/SELinux, real Nuclei/sqlmap/Semgrep/nmap binaries, browser driver
   container, console live view.

@@ -10,9 +10,14 @@ Date: 2027-01-01. Scope: fixes for the fresh round-2 reviews on pushed head
 
 Round-2 Security, Correctness & Assurance and Product & Provenance critics ran
 as fresh independent agents on the exact pushed head. CI run `53135901640`
-(all 12 jobs) and Security run `53135901648` passed on that head. All High and
-Medium findings below are fixed in the local tree after `22186a82`; these
-fixes are not yet pushed or CI-run.
+(all 11 jobs; corrected from an earlier "12 jobs" wording) and Security run
+`53135901648` passed on that head. All High and Medium findings below were
+fixed in the local tree after `22186a82`.
+
+**Update 2027-01-01:** the fixed tree was pushed as head `429d044e` (tree
+`d735512e`, local `e53ea7e2`); CI run `53142113525` (all 11 jobs) and Security
+run `53142113545` passed. Round-3 and round-4 critics then ran; see
+`docs/reviews/v3-wave-2-round-3-*.md` and `v3-wave-2-round-4-*.md`.
 
 ## Fixes applied
 
@@ -88,8 +93,9 @@ fixes are not yet pushed or CI-run.
   (tree `4ac4c616`, local `3283e267`), CI run `53135901640`, Security run
   `53135901648`, the `cryptography==51.0.1` pin and the Trivy failure on the
   earlier `44.0.0` pin on intermediate head `08aa0aeb`. They keep Wave 2
-  partial/not closed and state that the round-2 fixes are local after
-  `22186a82` and not yet pushed or CI-run.
+  partial/not closed and stated that the round-2 fixes were local after
+  `22186a82`; those fixes were later pushed as head `429d044e` with CI run
+  `53142113525` and Security run `53142113545` passing.
 - **PR2R2-3 (Low) local test wording:** `README.md` now separates the pre-fix
   local full-suite run (`68bf7b7d`, 1196 tests OK, 15 skipped) from post-fix
   focused local suites and the CI full-suite evidence on `22186a82`.
@@ -124,7 +130,8 @@ fixes are not yet pushed or CI-run.
   CONNECT TLS handshake) remain skipped in this VM.
 - Docker/Compose/Kind/Playwright/PostgreSQL/Go/console jobs were not re-run
   locally for the round-2 fixes; they passed in CI on `22186a82` before these
-  fixes. The fixed local tree is not yet pushed or CI-run.
+  fixes and in CI run `53142113525` (all 11 jobs) on pushed head `429d044e`.
+  Security run `53142113545` passed on `429d044e`.
 - Real Nuclei/sqlmap/Semgrep/nmap binaries and the Semgrep draft rule pack
   were not executed; parser tests use golden/fake outputs.
 - Browser driver container, console live view, live LLM/GitHub/Neo4j adapters.
@@ -132,4 +139,5 @@ fixes are not yet pushed or CI-run.
   `record_proof` run against a live loopback lab was not run locally; proof
   tests still mock `run_sandboxed` for tool paths and run `_HARNESS_SCRIPT`
   directly against the loopback lab.
-- Wave 2 is not closed: round-3 fresh critics have not run.
+- Wave 2 is not closed: round-3 and round-4 critics ran (see the round-4
+  records); a fresh Product re-review after the round-4 doc fix has not run.

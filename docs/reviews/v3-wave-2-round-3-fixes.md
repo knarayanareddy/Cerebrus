@@ -25,10 +25,16 @@ base `9e82b147`):
   and no non-loopback/OOB target. Each bullet is marked "after Wave 2 slices;
   still PARTIAL" so it cannot exceed the recorded status.
 
+**Update 2027-01-01:** the round-3 fix tree was pushed as head `429d044e`
+(tree `d735512e`, local `e53ea7e2`); CI run `53142113525` and Security run
+`53142113545` passed on that head. PR2R3-2 (Low) is now closed by the README,
+ROADMAP and EXPERTS updates for head `429d044e`.
+
 ## Low notes (optional, not fixed)
 
-- PR2R3-2 (Low): README/trackers will carry the pushed head, CI/Security run
-  IDs and local full-suite result after the push and checks complete.
+- PR2R3-2 (Low): README/trackers now record pushed head `429d044e` (tree
+  `d735512e`, local `e53ea7e2`), CI run `53142113525` (all 11 jobs), Security
+  run `53142113545` and the full local suite result.
 - Security round-3 optional Lows: direct `validate_oracle_evidence` does not
   check `private_url` against `own_object_id` (the full trusted binding does);
   browser audit failure raises after session/evidence persistence; residual
@@ -51,7 +57,11 @@ base `9e82b147`):
 - Native `cryptography` paths (production native signing/AEAD and positive
   CONNECT TLS handshake) remain skipped in this VM.
 - Docker/Compose/Kind/Playwright/PostgreSQL/Go/console jobs are not rerun
-  locally; CI on `22186a82` passed them before the round-2 and round-3 fixes.
+  locally; they passed in CI run `53142113525` (all 11 jobs) on pushed head
+  `429d044e`; Security run `53142113545` passed on that head.
 - Real Nuclei/sqlmap/Semgrep/nmap binaries, the Semgrep draft rule pack,
   browser driver container, console live view and live external adapters.
-- Round-4 fresh Product re-review and wave closure have not run.
+- Round-4 critics ran after this push: Security and Correctness & Assurance
+  returned `NO FURTHER REQUIRED CHANGES`, Product returned `CHANGES REQUIRED`
+  (PR2R4-1, provenance text updated in the round-4 fix record); wave closure
+  has not run.

@@ -180,7 +180,8 @@ operations. Order is execution order, not just priority.
   mode without native crypto; `aegis/sandbox.py` exposes seccomp and
   rootless/gVisor helpers, and the Wave 2 worker image sets
   `AEGIS_SANDBOX_MODE=production` and `AEGIS_REQUIRE_NATIVE_CRYPTO=1` (CI builds
-  passed on `22186a82`; runtime image behaviour is unverified locally);
+  passed on current pushed head `429d044e` (and earlier `22186a82`); runtime
+  image behaviour is unverified locally);
   `aegis/tools.py`, `aegis/runner.py` and `aegis/agents.py` still run R0/R1
   parsers in-process (parser isolation is not done); `deploy/docker/worker.Dockerfile`
   and `controlplane.Dockerfile` define production images; `tests/test_crypto_native.py`,
@@ -598,20 +599,23 @@ the final three critics confirm no required changes.
   documented cap. Fresh round-4 critics for Wave 1 were not run. The GitHub
   repository description update remains an open human-maintainer action.
 - **Wave 2 (V3-03/V3-04/V3-05/V3-06):** partial slices implemented and pushed
-  on draft PR #8 as head `22186a82` (tree `4ac4c616`, equal to local
-  `3283e267`) over `9e82b147`; CI run `53135901640` (all 12 jobs) and Security
-  run `53135901648` passed. An earlier intermediate head `08aa0aeb` failed the
-  Trivy image scan; the final commit pins `cryptography==51.0.1` in the worker
-  and proxy images. Round-1 and round-2 Security, Correctness & Assurance and
-  Product critics all returned `CHANGES REQUIRED`; the round-1 and round-2
-  High/Medium findings were fixed after `22186a82` (round-2 fixes in local
-  `0276f1c9`; see `docs/reviews/v3-wave-2-round-2-fixes.md`). Round-3 fresh
-  critics on the fixed tree returned `NO FURTHER REQUIRED CHANGES` for Security
-  and Correctness & Assurance, and `CHANGES REQUIRED` for Product (PR2R3-1,
-  stale roadmap current-state bullets, fixed in this tree; see
-  `docs/reviews/v3-wave-2-round-3-fixes.md`). Wave 2 is **not closed**: a fresh
-  round-4 Product re-review is not run and all items are **PARTIAL** with the
-  caps listed above.
+  on draft PR #8 as head `429d044e` (tree `d735512e`, equal to local
+  `e53ea7e2`) over `9e82b147`; CI run `53142113525` (all 11 jobs) and Security
+  run `53142113545` passed. Earlier head `22186a82` passed CI `53135901640` and
+  Security `53135901648`; intermediate head `08aa0aeb` failed the Trivy image
+  scan before the worker and proxy images pinned `cryptography==51.0.1`.
+  Round-1 and round-2 Security, Correctness & Assurance and Product critics
+  all returned `CHANGES REQUIRED`; their High/Medium findings were fixed
+  (round-2 fixes in `0276f1c9`; see `docs/reviews/v3-wave-2-round-2-fixes.md`).
+  Round-3 Security and Correctness & Assurance returned `NO FURTHER REQUIRED
+  CHANGES`, and Product returned `CHANGES REQUIRED` (PR2R3-1 fixed in
+  `e53ea7e2`). Round-4 Security and Correctness & Assurance returned `NO
+  FURTHER REQUIRED CHANGES`, and Product returned `CHANGES REQUIRED` (PR2R4-1
+  fixed in the local documentation tree after `429d044e`; see
+  `docs/reviews/v3-wave-2-round-4-fixes.md`). The local full Python suite on
+  `0276f1c9` ran 1203 tests OK (15 skipped). Wave 2 is **not closed**: a fresh
+  Product re-review after the round-4 doc fix is not run and all items are
+  **PARTIAL** with the caps listed above.
 - **Waves 3–4 (V3-08..V3-12):** **not started**.
 - Production readiness and "better than all four references" are **not
   established** and must not be claimed.
