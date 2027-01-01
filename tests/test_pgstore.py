@@ -115,13 +115,26 @@ class PgDocumentTests(_PgCase):
         _ENSURED.discard(fresh_dsn)
         fresh = PostgresStore(fresh_dsn)
         self.addCleanup(fresh.close)
-        versions = {
+        expected_versions = ["0001", "0002", "0003", "0004"]
+        versions = [
             row[0]
-            for row in fresh._conn.execute("SELECT version FROM schema_migrations").fetchall()
-        }
-        for required in ("0001", "0002", "0003", "0004"):
-            self.assertIn(required, versions)
-        for table in ("planner_goals", "planner_intents", "planner_facts", "users"):
+            for row in fresh._conn.execute(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            ).fetchall()
+        ]
+        self.assertEqual(versions, expected_versions)
+        tables = (
+            "planner_goals",
+            "planner_intents",
+            "planner_facts",
+            "planner_evidence_links",
+            "asset_anchors",
+            "embedding_versions",
+            "proxy_receipts",
+            "browser_events",
+            "users",
+        )
+        for table in tables:
             row = fresh._conn.execute("SELECT to_regclass(%s)", (table,)).fetchone()
             self.assertIsNotNone(row and row[0], table)
         columns = {
@@ -133,12 +146,39 @@ class PgDocumentTests(_PgCase):
         }
         self.assertIn("mfa_enabled", columns)
         self.assertIn("mfa_secret", columns)
-        trigger = fresh._conn.execute(
+        self.assertIn("mfa_last_step", columns)
+        trigger_sql = (
             "SELECT tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
             "JOIN pg_namespace n ON n.oid = c.relnamespace "
             "WHERE n.nspname = 'public' AND c.relname = 'documents' AND t.tgname = 'audit_gaps_immutable'"
-        ).fetchone()
+        )
+        trigger = fresh._conn.execute(trigger_sql).fetchone()
         self.assertIsNotNone(trigger)
+
+        # Re-run the full 0001..0005 chain on the same fresh database.
+        _ENSURED.discard(fresh_dsn)
+        rerun = PostgresStore(fresh_dsn)
+        self.addCleanup(rerun.close)
+        rerun_versions = [
+            row[0]
+            for row in rerun._conn.execute(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            ).fetchall()
+        ]
+        self.assertEqual(rerun_versions, expected_versions)
+        for table in tables:
+            row = rerun._conn.execute("SELECT to_regclass(%s)", (table,)).fetchone()
+            self.assertIsNotNone(row and row[0], table)
+        rerun_columns = {
+            row[0]
+            for row in rerun._conn.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = 'users'"
+            ).fetchall()
+        }
+        self.assertTrue({"mfa_enabled", "mfa_secret", "mfa_last_step"}.issubset(rerun_columns))
+        rerun_trigger = rerun._conn.execute(trigger_sql).fetchone()
+        self.assertIsNotNone(rerun_trigger)
 
     def _drop_database(self, dbname: str) -> None:
         import psycopg
