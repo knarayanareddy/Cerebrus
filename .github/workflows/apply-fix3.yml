@@ -1,6 +1,9 @@
 name: Apply probe and PostgreSQL test fixes
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - freebuff/186f5358ba4d2835c4843a04
 permissions:
   contents: write
 jobs:
