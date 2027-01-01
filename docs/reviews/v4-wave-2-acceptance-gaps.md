@@ -25,14 +25,21 @@ does not close V4-04 or Wave 2.
   the versions, tables, MFA columns and trigger. CI run `53207588696` on head
   `bfb17f02` passed the PostgreSQL job `164768781223`: `Ran 101 tests in
   2.138s`, `OK`.
-- **CI matrix (V4-04 item 3, partial):** CI run `53204128134` passed all 12
-  `ci.yml` jobs on code head `3cf0b041` (tree `cbe1b8d4`), including PostgreSQL
-  (`101 tests`, `OK`), Compose, Kind, images and Playwright. Local VM tests skip
+- **CI matrix (V4-04 item 3, partial; G2 artifacts closed 2027-01-01):**
+  CI run `53209291255` on head `d7aaec57` passed all 12 `ci.yml` jobs and
+  published `postgres-tests` (`18429357016`), `compose-smoke` (`18429730738`),
+  `kind-smoke` (`18428849928`) and `docker-images` (`18428853267`). Security run
+  `53209291302` on the same head passed all 4 jobs and published
+  `security-secret-scan` (`18428424339`), `security-dependency-scan`
+  (`18429124345`), `security-image-scan` (`18429601543`) and
+  `security-fuzz-long` (`18428114461`). Earlier CI run `53204128134` passed all
+  12 jobs on code head `3cf0b041`. Local VM tests skip
   PostgreSQL/Podman/runsc/Docker/K8s and remain explicitly unverified locally.
 - **Fix record:** Round-5 fixes and evidence are in
   `docs/reviews/v4-wave-1-round-5-fixes.md`. Remote branch head at the time of
-  this update is `bfb17f02` (test change `97fffaf7`; temporary test workflow
-  removed in `bfb17f02`).
+  this update is `d7aaec57` (artifact workflow changes `310c2df1` and
+  `b71a7441`, artifact tests `85573b0e`; temporary test workflow removed in
+  `d7aaec57`).
 
 ## Concrete gaps before V4-04 can close
 
@@ -50,21 +57,31 @@ checks.
 on head `bfb17f02` passed PostgreSQL job `164768781223` (`Ran 101 tests in
 2.138s`, `OK`). Test change is in commit `97fffaf7`. No further G1 work remains.
 
-### G2 — CI success artifacts are not published
+### G2 — Closed (2027-01-01): CI success artifacts are published
 
-`.github/workflows/ci.yml` uploads only `playwright-report` on failure (lines
-356-359). There are no upload-artifact steps for PostgreSQL, Compose, Kind,
-images, Python or Security results. V4-04 required work item 4 and acceptance
-check 2 ask for recorded run IDs **and artifacts**; V4-05 owns the wider
-evidence ledger and artifact publication.
+`ci.yml` now captures and uploads deterministic artifacts for PostgreSQL,
+Compose, Kind and Docker image checks. `security.yml` uploads artifacts for
+secret, dependency, container-image and long-fuzz checks. Every upload uses
+`if-no-files-found: error` and 7-day retention. `tests/test_release_artifacts.py`
+asserts the required artifact names and fail-closed upload settings.
 
-**Next action:** add deterministic CI artifact uploads (machine-readable JSON
-and logs, with `if-no-files-found: error` or explicit expected files) for
-PostgreSQL, Compose, Kind, images/Playwright and security jobs; then record the
-artifact names/links in this record and in the V4-05 ledger. Until then the
-V4-04 artifact part of acceptance is not met, even though run `53204128134`
-recorded job pass results. The security workflow run ID/evidence for the
-implementation head is also not recorded here; record it or label it unverified.
+**Evidence:** head `d7aaec57`. CI run
+[53209291255](https://github.com/knarayanareddy/Cerebrus/actions/runs/53209291255)
+completed with success for all 12 jobs. Security run
+[53209291302](https://github.com/knarayanareddy/Cerebrus/actions/runs/53209291302)
+completed with success for all 4 jobs. Artifact links (GitHub REST metadata;
+add `/zip` to download; expire 2027-01-08):
+
+- `postgres-tests` (`18429357016`, 408 B): <https://api.github.com/repos/knarayanareddy/Cerebrus/actions/artifacts/18429357016>
+- `compose-smoke` (`18429730738`, 215 B): <https://api.github.com/repos/knarayanareddy/Cerebrus/actions/artifacts/18429730738>
+- `kind-smoke` (`18428849928`, 285 B): <https://api.github.com/repos/knarayanareddy/Cerebrus/actions/artifacts/18428849928>
+- `docker-images` (`18428853267`, 5007 B): <https://api.github.com/repos/knarayanareddy/Cerebrus/actions/artifacts/18428853267>
+- `security-secret-scan` (`18428424339`, 400 B): <https://api.github.com/repos/knarayanareddy/Cerebrus/actions/artifacts/18428424339>
+- `security-dependency-scan` (`18429124345`, 525 B): <https://api.github.com/repos/knarayanareddy/Cerebrus/actions/artifacts/18429124345>
+- `security-image-scan` (`18429601543`, 5208 B): <https://api.github.com/repos/knarayanareddy/Cerebrus/actions/artifacts/18429601543>
+- `security-fuzz-long` (`18428114461`, 1555 B): <https://api.github.com/repos/knarayanareddy/Cerebrus/actions/artifacts/18428114461>
+
+No further G2 work remains.
 
 ### G3 — Full-stack and Go integration smoke scripts pin `0001_init.sql`
 
@@ -99,11 +116,11 @@ historical and current statuses, and live adapter jobs remain opt-in. V4-04
 evidence needs to land in the V4-05 ledger with pinned upstream SHAs and
 explicit "not verified" labels.
 
-**Next action:** after G1-G4, update the V4-05 evidence ledger and docs with
-run IDs, artifact links, pinned SHAs and local-VM "not verified" labels. Run
+**Next action:** G1 and G2 are closed; finish G3-G4, update the remaining V4-05
+ledger rows and docs with pinned SHAs and local-VM "not verified" labels. Run
 fresh Wave 2 critics only after these items and any review fixes are recorded.
 
 ## Cap status
 
-V4-04 remains open; Wave 2 remains open; V4-05 is partially updated. No
-production-ready or reference-parity claim is made.
+V4-04 remains open for G3-G5; Wave 2 remains open; V4-05 is partially updated.
+No production-ready or reference-parity claim is made.
