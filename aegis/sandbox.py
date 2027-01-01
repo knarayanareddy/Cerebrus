@@ -1418,6 +1418,11 @@ def build_rootless_command(
         "--memory", f"{int(max_memory_mb)}m",
         "--cpus", "1",
         "--ulimit", f"cpu={int(max_cpu_seconds)}:{int(max_cpu_seconds)}",
+        # gVisor with --ignore-cgroups drops cgroup limits; enforce memory,
+        # process count and file size as guest rlimits as well.
+        "--ulimit", f"as={int(max_memory_mb) * 1024 * 1024}:{int(max_memory_mb) * 1024 * 1024}",
+        "--ulimit", f"nproc={int(max_pids)}:{int(max_pids)}",
+        "--ulimit", f"fsize={16 * 1024 * 1024}:{16 * 1024 * 1024}",
         "--user", "65534:65534",
     ])
     if container_name:
