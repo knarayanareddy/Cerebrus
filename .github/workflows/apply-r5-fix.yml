@@ -1,0 +1,32 @@
+name: Apply round5 fix patch
+on:
+  push:
+    branches:
+      - freebuff/186f5358ba4d2835c4843a04
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apply:
+    if: github.event.head_commit.message == 'Add apply r5 fix workflow'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: freebuff/186f5358ba4d2835c4843a04
+          fetch-depth: 0
+      - name: Apply fix patch and push
+        run: |
+          set -euo pipefail
+          cat .github/r5fix.b64.aa .github/r5fix.b64.ab > /tmp/r5fix.patch.gz
+          echo "0247b64bb8269a6dfe8bdae5ec6b80b6da0f6da4cbce3be47a86583fdcbb7f74  /tmp/r5fix.patch.gz" | sha256sum -c -
+          gunzip -c /tmp/r5fix.patch.gz > /tmp/r5fix.patch
+          git apply /tmp/r5fix.patch
+          git diff --check
+          git rm .github/r5fix.b64.aa .github/r5fix.b64.ab
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add aegis/sandbox.py tests/test_sandbox.py tests/test_sandbox_adversarial.py
+          git diff --cached --quiet && { echo "no changes"; exit 1; }
+          git commit -m "Bound gVisor guest limits and add fork tests"
+          git push origin HEAD:freebuff/186f5358ba4d2835c4843a04
