@@ -11,7 +11,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 RUN apk upgrade --no-cache \
     && apk add --no-cache ca-certificates git \
-    && pip install --no-cache-dir "psycopg[binary]>=3.2,<4" \
+    && pip install --no-cache-dir "psycopg[binary]==3.3.11" "cryptography==44.0.0" \
     && addgroup -S -g 10001 aegis \
     && adduser -S -D -H -u 10001 -G aegis -h /nonexistent -s /sbin/nologin aegis
 
@@ -26,7 +26,14 @@ EXPOSE 8080
 
 # The operator key path and DSN come from the environment. The key file must be
 # mode 0600 inside the pod/container and readable only by uid 10001.
+# Production hardening: native ``cryptography`` is installed above and required
+# (pure-Python signing/AEAD fails closed), and the sandbox runs in production
+# mode (namespace sandbox + seccomp profile, no rlimit-only fallback).
+# NOTE: this Dockerfile was not built in the development VM; the native wheel
+# install and seccomp behaviour are verified only when the image is built in CI.
 ENV AEGIS_KEY_PATH=/run/secrets/operator.key \
-    AEGIS_OUT_ROOT=/data/runs
+    AEGIS_OUT_ROOT=/data/runs \
+    AEGIS_REQUIRE_NATIVE_CRYPTO=1 \
+    AEGIS_SANDBOX_MODE=production
 
 CMD ["sh", "-c", "exec python -m aegis.worker --dsn \"$AEGIS_DATABASE_URL\" --key \"$AEGIS_KEY_PATH\" --out-root \"$AEGIS_OUT_ROOT\" --encrypt-evidence"]

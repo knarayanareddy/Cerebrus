@@ -103,8 +103,8 @@ with:
 
 | Wave | Items | Status | Last review record |
 |---|---|---|---|
-| 1 | V3-01, V3-02, V3-07 | In progress — round 2 fixes applied; round-3 review pending; implementation head `fb31356` CI/Security passed (V3-01 partial/capped; GitHub description human action open) | `docs/reviews/v3-wave-1-round-2-{security,assurance,product}.md` |
-| 2 | V3-03, V3-04, V3-05, V3-06 | Not started | — |
+| 1 | V3-01, V3-02, V3-07 | Round-3 fixes pushed as content-identical head `f57f59a4` (tree of `9e82b147`); CI 53026607773 / Security 53026607802 passed; round-3 product verdict `NO FURTHER REQUIRED CHANGES`, security/assurance findings fixed; round-4 fresh critics not run (V3-01 partial/capped; GitHub description human action open) | `docs/reviews/v3-wave-1-round-3-{security,assurance,product}.md`, `docs/reviews/v3-wave-1-round-3-fixes.md` |
+| 2 | V3-03, V3-04, V3-05, V3-06 | In progress (committed locally at `68bf7b7d` and follow-up `2130e47d` over `9e82b147`; not pushed/CI-verified, see `docs/reviews/v3-wave-2-round-1-fixes.md`) — partial slices implemented; round-1 Security, Correctness & Assurance and Product critics all returned `CHANGES REQUIRED`; High/Medium findings fixed in a follow-up local commit; round-2 fresh critics not run; wave not closed | `docs/reviews/v3-wave-2-round-1-{security,assurance,product}.md`, `docs/reviews/v3-wave-2-round-1-fixes.md` |
 | 3 | V3-08, V3-09 | Not started | — |
 | 4 | V3-10, V3-11, V3-12 | Not started | — |
 

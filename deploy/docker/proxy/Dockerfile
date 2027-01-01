@@ -16,6 +16,9 @@ RUN useradd --create-home --uid 10002 aegis \
 
 COPY --chown=aegis:aegis aegis /opt/aegis/aegis
 COPY --chown=aegis:aegis deploy/docker/proxy/proxy_entry.py /opt/aegis/proxy_entry.py
+# Optional adapter required for CONNECT TLS MITM (ephemeral CA + leaf certs).
+# Without it CONNECT fails closed with MITM_CRYPTO_UNAVAILABLE.
+RUN pip install --no-cache-dir cryptography==44.0.0
 
 USER aegis
 WORKDIR /opt/aegis

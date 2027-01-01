@@ -297,3 +297,36 @@ See `docs/ARCHITECTURE_V3_ADDENDUM.md` for the binding V3 Wave 1 contract.
   append-only markers until an append-only acknowledgement feature is added.
   This permanent-degradation behavior is a documented cap, not a clean scope
   claim.
+
+## V3 Wave 2 production-mode settings (unverified in the local VM)
+
+These settings were added by the partial V3 Wave 2 runtime slice. The worker,
+proxy and browser images were **not built or run in this VM**; the positive
+native-crypto and TLS MITM paths were **not run** because `cryptography` is not
+installed here. Treat all of them as unverified until CI builds the images.
+
+- `AEGIS_REQUIRE_NATIVE_CRYPTO=1` (worker image only): signing and AEAD refuse
+  the pure-Python backend and fail closed when native `cryptography` is absent
+  (`PURE_BACKEND_FORBIDDEN` / `MITM_CRYPTO_UNAVAILABLE`). The default CLI scan
+  does not set this variable and keeps the lazy pure-Python fallback.
+- `AEGIS_SANDBOX_MODE=production` (worker image only): the sandbox forces the
+  `aegis-seccomp-v1` profile and forbids `allow_insecure`/`rlimit-only`
+  fallback; it fails closed when namespaces or seccomp install are unavailable.
+  `development` keeps the previous explicit opt-in behavior.
+- `AEGIS_PROXY_CONNECT_MODE=mitm|refuse` (proxy; default `mitm`): `mitm`
+  terminates `CONNECT` with an ephemeral CA and fails closed when
+  `cryptography` is absent; `refuse` restores `PROXY_CONNECT_UNSUPPORTED`.
+- `AEGIS_PROXY_CA_PEM_PATH` (proxy): where the public ephemeral CA PEM is
+  written. Import that PEM into the browser/operator trust store before using
+  `CONNECT` interception; remove it when the proxy stops. Never import the CA
+  private key (it stays in memory only).
+- **Encryption-at-rest compatibility (AS2-5 cap):** in production mode only
+  `aegis-aead-v2-native` blobs decrypt. Legacy `AEGIS1` and
+  `aegis-aead-v2-pure` blobs are refused with `PURE_BACKEND_FORBIDDEN`; no
+  migration helper exists yet. Re-encrypt or rekey stored evidence with the
+  native backend before enabling `AEGIS_REQUIRE_NATIVE_CRYPTO=1` on an
+  existing deployment.
+- **Semgrep provenance (PR2-3 cap):** the default `semgrep.scan` argv uses the
+  registry config `p/security-audit`, which is an unpinned external input. The
+  local file `deploy/docker/tools/semgrep-rules/taint-rules.yml` is an
+  unexecuted draft rule pack and is not wired to any runtime argv or digest.

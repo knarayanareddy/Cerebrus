@@ -61,6 +61,7 @@ class ToolContext:
     egress: Any  # EgressGuard
     tenant_id: str = "default"
     store: Any = None  # optional session/audit store for v1.0 session tools
+    run_id: str = ""  # active run id for coverage accounting when invoked inside a run
 
 
 # ---------------------------------------------------------------------------

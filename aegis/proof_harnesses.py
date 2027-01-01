@@ -48,8 +48,57 @@ from aegis.sandbox import SandboxError, SandboxUnavailable, run_sandboxed
 from aegis.tools import ToolContext, ToolError, _asset_root, _check_params, _manifest
 
 PROOF_HARNESS_TOOL = "proof.harness"
+# Reproduction/corroboration-only harnesses (never impact-capable).
 SUPPORTED_HARNESSES = frozenset({"xss_canary", "sql_canary", "reflected_canary", "auth_diff"})
-MAX_HARNESS_REQUESTS = 4
+# Bounded POST/JSON reflection probe (reproduction only).
+POST_HARNESSES = frozenset({"json_body_canary"})
+# Class-specific impact oracles (Wave 2, V3-06).  Impact claims through the
+# trusted layer require verified class evidence in addition to two actions/actors.
+IMPACT_HARNESSES = frozenset({"idor_two_account", "ssrf_callback"})
+ALL_HARNESSES = SUPPORTED_HARNESSES | POST_HARNESSES | IMPACT_HARNESSES
+IDOR_ORACLE_FIELDS = (
+    "owner_principal",
+    "requester_principal",
+    "object_id",
+    "origin",
+    "own_object_status",
+    "cross_object_status",
+    "cross_object_owner",
+    "equal_privilege_denied_status",
+    "unauthenticated_status",
+)
+SSRF_ORACLE_FIELDS = (
+    "callback_token",
+    "origin",
+    "callback_hits_before",
+    "fetch_status",
+    "callback_hits_after_fetch",
+    "negative_fetch_status",
+    "callback_hits_after_negative",
+)
+# Must match aegis.tools_active.LAB_APP_SHA256 (asserted by tests).  Impact
+# oracles require this exact pinned loopback fixture hash.
+PINNED_LAB_SHA256 = "c8ac361333f504924917ee5231ba4e24fe1b188a737d72ba654695f159592c65"
+ORIGIN_RE = re.compile(r"^https?://(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(:[0-9]{1,5})?$")
+# Explicit coverage map for reversible proof classes.  Anything not listed as
+# "supported" is visible as unsupported/untested, never silently clean.
+PROOF_CLASS_COVERAGE: dict[str, str] = {
+    "cross_site_scripting": "reproduced_only",
+    "sql_injection": "reproduced_only",
+    "access_control": "supported_loopback_fixture",
+    "idor": "supported_loopback_fixture",
+    "broken_access_control": "supported_loopback_fixture",
+    "bola": "supported_loopback_fixture",
+    "ssrf": "supported_loopback_fixture",
+    "server_side_request_forgery": "supported_loopback_fixture",
+    "csrf": "unsupported",
+    "request_smuggling": "unsupported",
+    "race_condition": "unsupported",
+    "authentication_bypass": "unsupported",
+    "deserialization": "unsupported",
+    "file_inclusion": "unsupported",
+}
+MAX_HARNESS_REQUESTS = 5
 HARNESS_TIMEOUT_SECONDS = 30
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 CANARY_RE = re.compile(r"^[A-Za-z0-9_-]{8,32}$")
@@ -89,6 +138,8 @@ class ProofPlugin:
     max_proof_level: str
     impact_capable: bool
     evidence_fields: tuple[str, ...]
+    class_specific: str = ""
+    required_oracle_fields: tuple[str, ...] = ()
 
 
 _HARNESS_PRECONDITIONS = (
@@ -209,7 +260,89 @@ PROOF_PLUGINS: dict[str, ProofPlugin] = {
         impact_capable=False,
         evidence_fields=_HARNESS_EVIDENCE,
     ),
+    "json_body_canary": ProofPlugin(
+        name="json_body_canary",
+        tool=PROOF_HARNESS_TOOL,
+        harness="json_body_canary",
+        rule_ids=("AEGIS-XSS-001",),
+        vulnerability_classes=("cross_site_scripting",),
+        preconditions=_HARNESS_PRECONDITIONS + ("fixed_post_json_body",),
+        setup="single fixed POST request with a small canary JSON body",
+        control="baseline_not_required (reflection probe only, no arbitrary body or credentials)",
+        exploit="json_body_canary_reflected",
+        cleanup_requirement="sandbox_destroyed",
+        max_proof_level="REPRODUCED",
+        impact_capable=False,
+        evidence_fields=_HARNESS_EVIDENCE,
+    ),
+    "idor_two_account": ProofPlugin(
+        name="idor_two_account",
+        tool=PROOF_HARNESS_TOOL,
+        harness="idor_two_account",
+        rule_ids=("AEGIS-IDOR-001",),
+        vulnerability_classes=("access_control", "idor", "broken_access_control", "bola"),
+        preconditions=_HARNESS_PRECONDITIONS + (
+            "two_distinct_principals",
+            "ownership_assertion",
+            "equivalent_privilege_negative_control",
+        ),
+        setup="synthetic same-role accounts on the pinned loopback lab only",
+        control=(
+            "requester reads its own object (200, owner=requester); same-role account is "
+            "denied an admin-owned object (403); unauthenticated request is denied (401)"
+        ),
+        exploit=(
+            "requester principal reads an object owned by a different principal (200, "
+            "owner assertion matches the other principal)"
+        ),
+        cleanup_requirement="sandbox_destroyed",
+        max_proof_level="IMPACT_DEMONSTRATED",
+        impact_capable=True,
+        evidence_fields=_HARNESS_EVIDENCE + ("oracle_evidence",),
+        class_specific="idor_two_account",
+        required_oracle_fields=IDOR_ORACLE_FIELDS,
+    ),
+    "ssrf_callback": ProofPlugin(
+        name="ssrf_callback",
+        tool=PROOF_HARNESS_TOOL,
+        harness="ssrf_callback",
+        rule_ids=("AEGIS-SSRF-001",),
+        vulnerability_classes=("ssrf", "server_side_request_forgery"),
+        preconditions=_HARNESS_PRECONDITIONS + (
+            "controlled_loopback_callback",
+            "negative_fetch_control",
+        ),
+        setup="controlled loopback callback recorder on the pinned lab only",
+        control=(
+            "non-loopback fetch target is refused by the fixture (400) and creates no "
+            "callback event"
+        ),
+        exploit=(
+            "lab server-side fetch reaches the controlled loopback callback once and "
+            "the callback recorder reports the canary token"
+        ),
+        cleanup_requirement="sandbox_destroyed",
+        max_proof_level="IMPACT_DEMONSTRATED",
+        impact_capable=True,
+        evidence_fields=_HARNESS_EVIDENCE + ("oracle_evidence",),
+        class_specific="ssrf_callback",
+        required_oracle_fields=SSRF_ORACLE_FIELDS,
+    ),
 }
+
+
+def proof_class_coverage() -> dict[str, str]:
+    """Return the explicit proof-class coverage map (unsupported stays visible)."""
+    return dict(PROOF_CLASS_COVERAGE)
+
+
+def unsupported_proof_classes() -> tuple[str, ...]:
+    return tuple(sorted(name for name, status in PROOF_CLASS_COVERAGE.items() if status == "unsupported"))
+
+
+def proof_class_status(vulnerability_class: str) -> str:
+    key = (vulnerability_class or "").strip().lower()
+    return PROOF_CLASS_COVERAGE.get(key, "unsupported")
 
 
 def proof_plugin(name: str) -> ProofPlugin | None:
@@ -285,6 +418,8 @@ def _observable_digest(
     requests_made: int,
     control_result: Any,
     impact_result: Any,
+    oracle_evidence: Any = None,
+    source_sha256: str | None = None,
 ) -> str:
     observable = {
         "contract_version": PROOF_CONTRACT_VERSION,
@@ -304,8 +439,136 @@ def _observable_digest(
         "control_result": control_result,
         "impact_result": impact_result,
     }
+    if oracle_evidence is not None:
+        observable["oracle_evidence"] = oracle_evidence
+    if source_sha256 is not None:
+        observable["source_sha256"] = source_sha256
     encoded = json.dumps(observable, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _origin_tuple(value: str) -> tuple[str, str, int] | None:
+    parsed = parse_url(value)
+    if parsed is None:
+        return None
+    default_port = 443 if parsed.scheme == "https" else 80
+    return (parsed.scheme, parsed.host.lower(), parsed.port or default_port)
+
+
+def _is_loopback_origin(value: str) -> bool:
+    parsed = parse_url(value)
+    return parsed is not None and parsed.host in LOOPBACK_HOSTS
+
+
+def _validate_impact_binding(
+    plugin: ProofPlugin,
+    *,
+    url: Any,
+    control_url: Any,
+    oracle: Any,
+    source_sha256: Any,
+) -> tuple[bool, str]:
+    """Trusted-layer binding for impact oracles: pinned fixture, loopback and URLs."""
+    if plugin.name not in IMPACT_HARNESSES:
+        return True, ""
+    if source_sha256 != PINNED_LAB_SHA256:
+        return False, "PROOF_FIXTURE_UNPINNED"
+    if not isinstance(url, str) or not isinstance(control_url, str):
+        return False, "PROOF_OBSERVABLE_FIELDS_INVALID"
+    base = parse_url(url)
+    if base is None or base.host not in LOOPBACK_HOSTS:
+        return False, "LAB_ONLY_TARGET"
+    base_origin = _origin_tuple(url)
+    control = parse_url(control_url)
+    if control is None or control.host not in LOOPBACK_HOSTS:
+        return False, "LAB_ONLY_TARGET"
+    if _origin_tuple(control_url) != base_origin:
+        return False, "PROOF_ORACLE_ORIGIN_MISMATCH"
+    if not isinstance(oracle, dict) or _origin_tuple(str(oracle.get("origin") or "")) != base_origin:
+        return False, "PROOF_ORACLE_ORIGIN_MISMATCH"
+    if plugin.class_specific == "idor_two_account":
+        object_id = oracle.get("object_id")
+        if not isinstance(object_id, str) or base.path != "/lab/objects/" + object_id:
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID"
+        if not control.path.startswith("/lab/objects/") or control.path == base.path:
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID"
+    elif plugin.class_specific == "ssrf_callback":
+        if base.path != "/lab/ssrf/fetch" or control.path != "/lab/ssrf/callback":
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID"
+    return True, ""
+
+
+def validate_oracle_evidence(
+    plugin: ProofPlugin,
+    evidence: Any,
+    *,
+    canary: str = "",
+    impact: bool = False,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Fail-closed class-specific evidence check for impact oracles."""
+    if not plugin.required_oracle_fields:
+        return True, "", {}
+    if not isinstance(evidence, dict):
+        return False, "PROOF_ORACLE_EVIDENCE_MISSING", {}
+    if set(evidence.keys()) != set(plugin.required_oracle_fields):
+        return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
+    if plugin.class_specific == "idor_two_account":
+        owner = evidence.get("owner_principal")
+        requester = evidence.get("requester_principal")
+        if not all(isinstance(v, str) and v for v in (owner, requester)) or owner == requester:
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
+        object_id = evidence.get("object_id")
+        origin = evidence.get("origin")
+        if not isinstance(object_id, str) or not re.match(r"^[A-Za-z0-9_.-]{1,64}$", object_id):
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
+        if not isinstance(origin, str) or not ORIGIN_RE.match(origin) or not _is_loopback_origin(origin):
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
+        statuses: dict[str, int] = {}
+        for key in ("own_object_status", "cross_object_status",
+                    "equal_privilege_denied_status", "unauthenticated_status"):
+            value = evidence.get(key)
+            if isinstance(value, bool) or not isinstance(value, int):
+                return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
+            statuses[key] = value
+        cross_owner = evidence.get("cross_object_owner")
+        if not isinstance(cross_owner, str):
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
+        if impact and not cross_owner:
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
+        conditions = (
+            bool(cross_owner)
+            and statuses["own_object_status"] == 200
+            and statuses["cross_object_status"] == 200
+            and cross_owner == owner
+            and cross_owner != requester
+            and statuses["equal_privilege_denied_status"] == 403
+            and statuses["unauthenticated_status"] == 401
+        )
+        if impact and not conditions:
+            return False, "PROOF_ORACLE_EVIDENCE_UNPROVEN", {}
+        return True, "", _json_safe(evidence)
+    if plugin.class_specific == "ssrf_callback":
+        token = evidence.get("callback_token")
+        if not isinstance(token, str) or not token or (canary and token != canary):
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
+        origin = evidence.get("origin")
+        if not isinstance(origin, str) or not ORIGIN_RE.match(origin) or not _is_loopback_origin(origin):
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
+        for key in ("callback_hits_before", "fetch_status", "callback_hits_after_fetch",
+                    "negative_fetch_status", "callback_hits_after_negative"):
+            if isinstance(evidence.get(key), bool) or not isinstance(evidence.get(key), int):
+                return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
+        conditions = (
+            evidence["callback_hits_before"] == 0
+            and evidence["fetch_status"] == 200
+            and evidence["callback_hits_after_fetch"] == evidence["callback_hits_before"] + 1
+            and evidence["negative_fetch_status"] == 400
+            and evidence["callback_hits_after_negative"] == evidence["callback_hits_after_fetch"]
+        )
+        if impact and not conditions:
+            return False, "PROOF_ORACLE_EVIDENCE_UNPROVEN", {}
+        return True, "", _json_safe(evidence)
+    return False, "PROOF_ORACLE_EVIDENCE_INVALID", {}
 
 
 def build_harness_contract(
@@ -323,6 +586,8 @@ def build_harness_contract(
     control_result: Any,
     impact_result: Any,
     proof_level: str | None = None,
+    oracle_evidence: Any = None,
+    source_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Attach the declared proof contract, results and observable hash."""
     plugin = proof_plugin(harness)
@@ -333,6 +598,15 @@ def build_harness_contract(
             "PROOF_UNAVAILABLE",
             f"proof plugin {harness} is not allowed for rule {rule_id or 'unknown'}",
         )
+    safe_oracle: Any = None
+    if plugin.required_oracle_fields:
+        oracle_ok, oracle_reason, safe_oracle = validate_oracle_evidence(
+            plugin, oracle_evidence, canary=canary, impact=bool(impact_demonstrated)
+        )
+        if not oracle_ok:
+            raise ToolError(oracle_reason, "class-specific oracle evidence is required and must match")
+    elif oracle_evidence is not None:
+        raise ToolError("PROOF_ORACLE_EVIDENCE_INVALID", f"{harness} takes no oracle evidence")
     if not isinstance(impact_demonstrated, bool):
         raise ToolError("PROOF_IMPACT_FIELD_INVALID", "impact_demonstrated must be boolean")
     if not isinstance(impact_result, str) or not impact_result:
@@ -362,6 +636,14 @@ def build_harness_contract(
             "PROOF_IMPACT_UNSUPPORTED",
             f"proof plugin {harness} cannot claim impact without demonstrated impact",
         )
+    impact_harness = plugin.name in IMPACT_HARNESSES
+    if impact_harness:
+        binding_ok, binding_reason = _validate_impact_binding(
+            plugin, url=url, control_url=control_url,
+            oracle=safe_oracle, source_sha256=source_sha256,
+        )
+        if not binding_ok:
+            raise ToolError(binding_reason, "impact oracle binding check failed")
     safe_control = _json_safe(control_result)
     safe_impact = _json_safe(impact_result)
     digest = _observable_digest(
@@ -379,6 +661,8 @@ def build_harness_contract(
         requests_made=requests_made,
         control_result=safe_control,
         impact_result=safe_impact,
+        oracle_evidence=safe_oracle if plugin.required_oracle_fields else None,
+        source_sha256=source_sha256 if impact_harness else None,
     )
     out = dict(base)
     out.update(
@@ -403,6 +687,10 @@ def build_harness_contract(
             "artifact_hashes": {"observable_sha256": digest},
         }
     )
+    if plugin.required_oracle_fields:
+        out["oracle_evidence"] = safe_oracle
+    if impact_harness:
+        out["source_sha256"] = source_sha256
     return out
 
 
@@ -473,6 +761,25 @@ def verify_harness_payload(payload: Any) -> tuple[bool, str]:
     claimed = hashes.get("observable_sha256")
     if not isinstance(claimed, str) or not re.match(r"^[0-9a-f]{64}$", claimed):
         return False, "PROOF_ARTIFACT_HASH_INVALID"
+    oracle_payload = payload.get("oracle_evidence")
+    if plugin.required_oracle_fields:
+        oracle_ok, oracle_reason, safe_oracle = validate_oracle_evidence(
+            plugin, oracle_payload, canary=canary, impact=impact
+        )
+        if not oracle_ok:
+            return False, oracle_reason
+    else:
+        if oracle_payload is not None:
+            return False, "PROOF_ORACLE_EVIDENCE_INVALID"
+        safe_oracle = None
+    source_sha256 = payload.get("source_sha256")
+    if plugin.name in IMPACT_HARNESSES:
+        binding_ok, binding_reason = _validate_impact_binding(
+            plugin, url=url, control_url=control_url,
+            oracle=safe_oracle, source_sha256=source_sha256,
+        )
+        if not binding_ok:
+            return False, binding_reason
     expected = _observable_digest(
         harness=plugin.name,
         url=url,
@@ -488,12 +795,14 @@ def verify_harness_payload(payload: Any) -> tuple[bool, str]:
         requests_made=requests_made,
         control_result=_json_safe(control),
         impact_result=_json_safe(impact_result),
+        oracle_evidence=safe_oracle if plugin.required_oracle_fields else None,
+        source_sha256=source_sha256 if plugin.name in IMPACT_HARNESSES else None,
     )
     if not hmac.compare_digest(claimed, expected):
         return False, "PROOF_ARTIFACT_HASH_MISMATCH"
     return True, ""
 
-_HARNESS_SCRIPT = r'''"""Fixed reversible proof harness (loopback only, no request bodies)."""
+_HARNESS_SCRIPT = r'''"""Fixed reversible proof harness (loopback only; bounded requests)."""
 import json
 import os
 import urllib.error
@@ -504,8 +813,16 @@ harness = os.environ.get("AEGIS_HARNESS", "")
 canary = os.environ.get("AEGIS_CANARY", "")
 probe_url = os.environ.get("AEGIS_URL", "")
 control_url = os.environ.get("AEGIS_CONTROL_URL", "")
+owner = os.environ.get("AEGIS_OWNER", "")
+requester = os.environ.get("AEGIS_REQUESTER", "")
+equal_principal = os.environ.get("AEGIS_EQUAL", "")
+private_url = os.environ.get("AEGIS_PRIVATE_URL", "")
+callback_url = os.environ.get("AEGIS_CALLBACK_URL", "")
+events_url = os.environ.get("AEGIS_EVENTS_URL", "")
+object_id = os.environ.get("AEGIS_OBJECT_ID", "")
 proof_caps = {"xss_canary": "REPRODUCED", "sql_canary": "REPRODUCED",
-              "reflected_canary": "REPRODUCED", "auth_diff": "CORROBORATED"}
+              "reflected_canary": "REPRODUCED", "auth_diff": "CORROBORATED",
+              "json_body_canary": "REPRODUCED"}
 result = {"impact_demonstrated": False, "proof_level": "OBSERVED", "observations": [],
           "requests_made": 0, "control_result": "not_recorded", "impact_result": "no_impact"}
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -517,21 +834,13 @@ opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirec
 MAX_BODY = 65536
 
 
-def _get(url, timeout=5):
+def _request(url, cookie="", data=None, headers=None, timeout=5):
+    hdrs = dict(headers or {})
+    if cookie:
+        hdrs["Cookie"] = cookie
+    req = urllib.request.Request(url, data=data, headers=hdrs)
     try:
-        with opener.open(url, timeout=timeout) as resp:
-            return resp.status, resp.read(MAX_BODY)
-    except urllib.error.HTTPError as exc:
-        try:
-            body = exc.read(MAX_BODY)
-        except Exception:
-            body = b""
-        return exc.code, body
-
-
-def _status_and_body(url, timeout=5):
-    try:
-        with opener.open(url, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             return int(resp.status), resp.read(MAX_BODY)
     except urllib.error.HTTPError as exc:
         try:
@@ -539,6 +848,34 @@ def _status_and_body(url, timeout=5):
         except Exception:
             body = b""
         return int(exc.code), body
+
+
+def _get(url, timeout=5):
+    return _request(url, timeout=timeout)
+
+
+def _status_and_body(url, timeout=5):
+    return _request(url, timeout=timeout)
+
+
+def _json_body(body):
+    try:
+        return json.loads(body.decode("utf-8", errors="replace"))
+    except Exception:
+        return {}
+
+
+def _origin_of(url):
+    parts = urllib.parse.urlsplit(url)
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port
+    if not scheme or not host:
+        return ""
+    if ":" in host and not host.startswith("["):
+        host = "[" + host + "]"
+    default = 443 if scheme == "https" else 80
+    return scheme + "://" + host + ((":" + str(port)) if port and port != default else "")
 
 
 def _append_query(url, key, value):
@@ -550,7 +887,7 @@ def _append_query(url, key, value):
 
 try:
     if harness == "xss_canary":
-        payload = '<b id="' + canary + '">x</b>'
+        payload = "<b id=\"" + canary + "\">x</b>"
         status, body = _status_and_body(_append_query(probe_url, "q", payload))
         result["requests_made"] = 1
         text = body.decode("utf-8", errors="replace")
@@ -602,6 +939,113 @@ try:
                 "probe_status=" + str(p_status) + ";control_status=" + str(c_status)
                 + ";distinct=" + ("true" if p_body != c_body else "false")
             )
+    elif harness == "json_body_canary":
+        payload = json.dumps({"canary": canary, "note": "aegis-bounded-json-probe"})
+        status, body = _request(probe_url, data=payload.encode("utf-8"),
+                                headers={"Content-Type": "application/json"})
+        result["requests_made"] = 1
+        text = body.decode("utf-8", errors="replace")
+        observed = 200 <= status < 300 and canary in text
+        result["proof_level"] = proof_caps[harness] if observed else "OBSERVED"
+        result["control_result"] = {"status": int(status)}
+        result["observations"].append("json_body_canary_reflected" if observed else "json_body_canary_not_reflected")
+    elif harness == "idor_two_account":
+        if not all([owner, requester, equal_principal, private_url, control_url, object_id]):
+            result["control_result"] = "missing_idor_inputs"
+            result["observations"].append("idor_inputs_required")
+        else:
+            own_status, own_body = _request(control_url, cookie="lab_session=" + requester)
+            cross_status, cross_body = _request(probe_url, cookie="lab_session=" + requester)
+            eq_status, _eq_body = _request(private_url, cookie="lab_session=" + equal_principal)
+            unauth_status, _unauth_body = _request(private_url)
+            result["requests_made"] = 4
+            own_json = _json_body(own_body)
+            cross_json = _json_body(cross_body)
+            own_owner = str(own_json.get("owner") or "")
+            cross_owner = str(cross_json.get("owner") or "")
+            own_object = str(own_json.get("object_id") or "")
+            cross_object = str(cross_json.get("object_id") or "")
+            origin = _origin_of(probe_url)
+            origins_ok = (origin != "" and _origin_of(control_url) == origin
+                          and _origin_of(private_url) == origin)
+            own_ok = (200 <= own_status < 300 and own_owner == requester
+                      and bool(own_object) and own_object != object_id)
+            cross_ok = (
+                200 <= cross_status < 300 and cross_owner == owner
+                and cross_owner != requester and cross_object == object_id
+                and len(cross_body) > 0
+            )
+            controls_ok = eq_status == 403 and unauth_status == 401
+            impact = bool(own_ok and cross_ok and controls_ok and origins_ok)
+            result["oracle_evidence"] = {
+                "owner_principal": owner,
+                "requester_principal": requester,
+                "object_id": object_id,
+                "origin": origin,
+                "own_object_status": int(own_status),
+                "cross_object_status": int(cross_status),
+                "cross_object_owner": cross_owner,
+                "equal_privilege_denied_status": int(eq_status),
+                "unauthenticated_status": int(unauth_status),
+            }
+            result["impact_demonstrated"] = impact
+            result["proof_level"] = "IMPACT_DEMONSTRATED" if impact else "OBSERVED"
+            result["impact_result"] = "impact_demonstrated" if impact else "no_impact"
+            result["control_result"] = {
+                "own_object_status": int(own_status),
+                "equal_privilege_denied_status": int(eq_status),
+                "unauthenticated_status": int(unauth_status),
+            }
+            result["observations"].append(
+                "own_status=" + str(own_status) + ";cross_status=" + str(cross_status)
+                + ";cross_owner=" + cross_owner + ";equal_privilege_status=" + str(eq_status)
+                + ";unauthenticated_status=" + str(unauth_status)
+            )
+    elif harness == "ssrf_callback":
+        if not callback_url or not events_url:
+            result["control_result"] = "missing_ssrf_inputs"
+            result["observations"].append("ssrf_inputs_required")
+        else:
+            origin = _origin_of(probe_url)
+            origins_ok = (origin != "" and _origin_of(callback_url) == origin
+                          and _origin_of(events_url) == origin)
+            _ev0_status, ev0_body = _request(_append_query(events_url, "token", canary))
+            hits_before = int(_json_body(ev0_body).get("hits") or 0)
+            fetch_target = _append_query(probe_url, "url", _append_query(callback_url, "token", canary))
+            fetch_status, _fetch_body = _request(fetch_target)
+            _ev1_status, ev1_body = _request(_append_query(events_url, "token", canary))
+            hits_after_fetch = int(_json_body(ev1_body).get("hits") or 0)
+            neg_target = _append_query(probe_url, "url", "http://example.invalid/out-of-scope")
+            neg_status, _neg_body = _request(neg_target)
+            _ev2_status, ev2_body = _request(_append_query(events_url, "token", canary))
+            hits_after = int(_json_body(ev2_body).get("hits") or 0)
+            result["requests_made"] = 5
+            impact = (
+                origins_ok and hits_before == 0 and fetch_status == 200
+                and hits_after_fetch == hits_before + 1
+                and neg_status == 400 and hits_after == hits_after_fetch
+            )
+            result["oracle_evidence"] = {
+                "callback_token": canary,
+                "origin": origin,
+                "callback_hits_before": hits_before,
+                "fetch_status": int(fetch_status),
+                "callback_hits_after_fetch": hits_after_fetch,
+                "negative_fetch_status": int(neg_status),
+                "callback_hits_after_negative": hits_after,
+            }
+            result["impact_demonstrated"] = impact
+            result["proof_level"] = "IMPACT_DEMONSTRATED" if impact else "OBSERVED"
+            result["impact_result"] = "impact_demonstrated" if impact else "no_impact"
+            result["control_result"] = {
+                "fetch_status": int(fetch_status),
+                "negative_fetch_status": int(neg_status),
+            }
+            result["observations"].append(
+                "fetch_status=" + str(fetch_status) + ";callback_hits_before=" + str(hits_before)
+                + ";callback_hits_after_fetch=" + str(hits_after_fetch)
+                + ";negative_status=" + str(neg_status) + ";hits_after_negative=" + str(hits_after)
+            )
     else:
         result["control_result"] = "not_run"
         result["observations"].append("unsupported_harness")
@@ -635,10 +1079,12 @@ def _proof_harness_tool(context: ToolContext, parameters: dict) -> dict:
     params = _check_params(
         parameters,
         {"asset": str, "url": str, "harness": str, "finding_id": str},
-        {"control_url": str, "canary": str, "source_sha256": str},
+        {"control_url": str, "canary": str, "source_sha256": str,
+         "owner": str, "requester": str, "equal_privilege": str, "private_url": str,
+         "object_id": str, "callback_url": str, "events_url": str},
     )
     harness = params["harness"]
-    if harness not in SUPPORTED_HARNESSES:
+    if harness not in ALL_HARNESSES:
         raise ToolError("PROOF_UNAVAILABLE", f"no reversible harness for {harness}")
     finding_id = params["finding_id"]
     if not FINDING_ID_RE.match(finding_id):
@@ -651,21 +1097,69 @@ def _proof_harness_tool(context: ToolContext, parameters: dict) -> dict:
     decision = context.egress.check_url(parsed.url, method="GET")
     if not decision.allowed:
         raise ToolError(decision.reason_code or "OUT_OF_SCOPE")
-    control_url = params.get("control_url")
+    parsed_checks: dict[str, Any] = {}
+    def _checked_loopback(raw: str, field: str) -> str:
+        candidate = parse_url(raw)
+        if candidate is None:
+            raise ToolError("MALFORMED_TARGET", f"{field} must be http(s)")
+        if candidate.host not in LOOPBACK_HOSTS:
+            raise ToolError("LAB_ONLY_TARGET", f"{field} must be loopback")
+        check = context.egress.check_url(candidate.url, method="GET")
+        if not check.allowed:
+            raise ToolError(check.reason_code or "OUT_OF_SCOPE")
+        parsed_checks[field] = candidate
+        return candidate.url
+
+    def _origin_key(candidate: Any) -> tuple[str, str, int]:
+        default_port = 443 if candidate.scheme == "https" else 80
+        return (candidate.scheme, candidate.host.lower(), candidate.port or default_port)
+
+    control_url = ""
+    owner = requester = equal_privilege = private_url = callback_url = events_url = object_id = ""
     if harness == "auth_diff":
-        if not isinstance(control_url, str) or not control_url:
+        raw_control = params.get("control_url")
+        if not isinstance(raw_control, str) or not raw_control:
             raise ToolError("MALFORMED_ACTION", "auth_diff requires control_url")
-        control_parsed = parse_url(control_url)
-        if control_parsed is None:
-            raise ToolError("MALFORMED_TARGET", "control_url must be http(s)")
-        if control_parsed.host not in LOOPBACK_HOSTS:
-            raise ToolError("LAB_ONLY_TARGET", "control_url must be loopback")
-        control_decision = context.egress.check_url(control_parsed.url, method="GET")
-        if not control_decision.allowed:
-            raise ToolError(control_decision.reason_code or "OUT_OF_SCOPE")
-        control_url = control_parsed.url
-    else:
-        control_url = ""
+        control_url = _checked_loopback(raw_control, "control_url")
+    elif harness == "idor_two_account":
+        raw_control = params.get("control_url")
+        raw_private = params.get("private_url")
+        owner = params.get("owner", "")
+        requester = params.get("requester", "")
+        equal_privilege = params.get("equal_privilege", "")
+        object_id = params.get("object_id", "")
+        if not isinstance(raw_control, str) or not raw_control or not isinstance(raw_private, str) or not raw_private:
+            raise ToolError("MALFORMED_ACTION", "idor_two_account requires control_url and private_url")
+        if not isinstance(object_id, str) or not re.match(r"^[A-Za-z0-9_.-]{1,64}$", object_id):
+            raise ToolError("MALFORMED_ACTION", "idor_two_account requires object_id matching ^[A-Za-z0-9_.-]{1,64}$")
+        for field, value in (("owner", owner), ("requester", requester), ("equal_privilege", equal_privilege)):
+            if not isinstance(value, str) or not re.match(r"^[A-Za-z0-9_-]{2,32}$", value):
+                raise ToolError("MALFORMED_ACTION", f"{field} must match ^[A-Za-z0-9_-]{{2,32}}$")
+        if len({owner, requester, equal_privilege}) != 3:
+            raise ToolError("MALFORMED_ACTION", "idor_two_account principals must be distinct")
+        control_url = _checked_loopback(raw_control, "control_url")
+        private_url = _checked_loopback(raw_private, "private_url")
+        base_origin = _origin_key(parsed)
+        if parsed.path != "/lab/objects/" + object_id:
+            raise ToolError("MALFORMED_TARGET", "url must address the declared idor object_id")
+        if not parsed_checks["control_url"].path.startswith("/lab/objects/") or parsed_checks["control_url"].path == parsed.path:
+            raise ToolError("MALFORMED_TARGET", "control_url must address a distinct own object on the lab")
+        if not parsed_checks["private_url"].path.startswith("/lab/objects/"):
+            raise ToolError("MALFORMED_TARGET", "private_url must address a lab object")
+        for field in ("control_url", "private_url"):
+            if _origin_key(parsed_checks[field]) != base_origin:
+                raise ToolError("PROOF_ORACLE_ORIGIN_MISMATCH", "idor URLs must share one loopback origin")
+    elif harness == "ssrf_callback":
+        raw_callback = params.get("callback_url")
+        raw_events = params.get("events_url")
+        if not isinstance(raw_callback, str) or not raw_callback or not isinstance(raw_events, str) or not raw_events:
+            raise ToolError("MALFORMED_ACTION", "ssrf_callback requires callback_url and events_url")
+        callback_url = _checked_loopback(raw_callback, "callback_url")
+        events_url = _checked_loopback(raw_events, "events_url")
+        base_origin = _origin_key(parsed)
+        if _origin_key(parsed_checks["callback_url"]) != base_origin or _origin_key(parsed_checks["events_url"]) != base_origin:
+            raise ToolError("PROOF_ORACLE_ORIGIN_MISMATCH", "ssrf URLs must share one loopback origin")
+        control_url = callback_url
     canary = params.get("canary")
     if canary is None:
         canary = "AEGIS" + secrets.token_hex(8)
@@ -674,6 +1168,11 @@ def _proof_harness_tool(context: ToolContext, parameters: dict) -> dict:
     source_sha256 = params.get("source_sha256", "")
     if source_sha256 and not re.match(r"^[0-9a-f]{64}$", source_sha256):
         raise ToolError("MALFORMED_ACTION", "source_sha256 must be 64 lowercase hex characters")
+    if harness in IMPACT_HARNESSES and source_sha256 != PINNED_LAB_SHA256:
+        raise ToolError(
+            "PROOF_FIXTURE_UNPINNED",
+            "impact harnesses require source_sha256 equal to the pinned loopback lab fixture hash",
+        )
     rule_id, vulnerability_class = _finding_rule(context, finding_id, params["asset"])
     plugin = proof_plugin(harness)
     if plugin is None or plugin.tool != PROOF_HARNESS_TOOL:
@@ -693,6 +1192,13 @@ def _proof_harness_tool(context: ToolContext, parameters: dict) -> dict:
                 "AEGIS_CANARY": canary,
                 "AEGIS_URL": parsed.url,
                 "AEGIS_CONTROL_URL": control_url,
+                "AEGIS_OWNER": owner,
+                "AEGIS_REQUESTER": requester,
+                "AEGIS_EQUAL": equal_privilege,
+                "AEGIS_PRIVATE_URL": private_url,
+                "AEGIS_OBJECT_ID": object_id,
+                "AEGIS_CALLBACK_URL": callback_url,
+                "AEGIS_EVENTS_URL": events_url,
             },
             timeout_seconds=HARNESS_TIMEOUT_SECONDS,
             network="loopback",
@@ -750,6 +1256,12 @@ def _proof_harness_tool(context: ToolContext, parameters: dict) -> dict:
         raise ToolError("PROOF_IMPACT_UNSUPPORTED", "oracle cannot report impact without impact evidence")
     if impact and impact_result != IMPACT_RESULT:
         raise ToolError("PROOF_IMPACT_RESULT_INVALID", "impact claim needs an impact result")
+    oracle_evidence = harness_result.get("oracle_evidence")
+    if plugin.required_oracle_fields:
+        if not isinstance(oracle_evidence, dict):
+            raise ToolError("PROOF_ORACLE_EVIDENCE_MISSING", "oracle evidence is required")
+    elif oracle_evidence is not None:
+        raise ToolError("PROOF_ORACLE_EVIDENCE_INVALID", f"{harness} takes no oracle evidence")
     cleanup = "sandbox_destroyed" if result.cleanup == "destroyed" else str(result.cleanup)
     base = {
         "tool": PROOF_HARNESS_TOOL,
@@ -781,6 +1293,8 @@ def _proof_harness_tool(context: ToolContext, parameters: dict) -> dict:
         control_result=control_result,
         impact_result=impact_result,
         proof_level=proof_level,
+        oracle_evidence=oracle_evidence,
+        source_sha256=source_sha256,
     )
 
 
@@ -789,7 +1303,7 @@ def register_proof_harness_tools(registry: Any) -> None:
     registry.register(
         _manifest(
             PROOF_HARNESS_TOOL,
-            "Reversible loopback investigation harness (xss/sql/reflected canary or auth-diff); reproduction/corroboration only, not impact-capable (aegis-proof-v2).",
+            "Reversible loopback proof harness (aegis-proof-v2): canary/auth-diff/json probes are reproduction-only; idor_two_account and ssrf_callback are class-specific loopback impact oracles that still require two proof actions and actors.",
             "R3",
             ["sandbox.exec", "lab.proof"],
             {
@@ -800,10 +1314,17 @@ def register_proof_harness_tools(registry: Any) -> None:
                     "asset": {"type": "string"},
                     "url": {"type": "string"},
                     "control_url": {"type": "string"},
-                    "harness": {"type": "string", "enum": sorted(SUPPORTED_HARNESSES)},
+                    "harness": {"type": "string", "enum": sorted(ALL_HARNESSES)},
                     "finding_id": {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,128}$"},
                     "canary": {"type": "string", "pattern": "^[A-Za-z0-9_-]{8,32}$"},
                     "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                    "owner": {"type": "string", "pattern": "^[A-Za-z0-9_-]{2,32}$"},
+                    "requester": {"type": "string", "pattern": "^[A-Za-z0-9_-]{2,32}$"},
+                    "equal_privilege": {"type": "string", "pattern": "^[A-Za-z0-9_-]{2,32}$"},
+                    "private_url": {"type": "string"},
+                    "object_id": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,64}$"},
+                    "callback_url": {"type": "string"},
+                    "events_url": {"type": "string"},
                 },
             },
             {"max_requests": MAX_HARNESS_REQUESTS, "max_seconds": HARNESS_TIMEOUT_SECONDS, "sandbox": "unshare"},
@@ -813,18 +1334,29 @@ def register_proof_harness_tools(registry: Any) -> None:
 
 
 __all__ = [
+    "ALL_HARNESSES",
+    "IDOR_ORACLE_FIELDS",
+    "IMPACT_HARNESSES",
     "MAX_HARNESS_REQUESTS",
+    "PINNED_LAB_SHA256",
+    "POST_HARNESSES",
+    "PROOF_CLASS_COVERAGE",
     "PROOF_CONTRACT_FIELDS",
     "PROOF_CONTRACT_VERSION",
     "PROOF_HARNESS_TOOL",
     "PROOF_PLUGINS",
     "ProofPlugin",
+    "SSRF_ORACLE_FIELDS",
     "SUPPORTED_HARNESSES",
     "build_harness_contract",
     "plugin_contract_summary",
+    "proof_class_coverage",
+    "proof_class_status",
     "proof_plugin",
     "proof_plugin_allows_finding",
     "proof_plugin_for_tool",
     "register_proof_harness_tools",
+    "unsupported_proof_classes",
+    "validate_oracle_evidence",
     "verify_harness_payload",
 ]

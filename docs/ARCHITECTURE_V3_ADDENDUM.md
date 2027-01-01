@@ -22,18 +22,23 @@ Current harness capabilities:
 | `proof.harness` `reflected_canary` | `REPRODUCED` | no | In-band token reflection; not an OOB callback or execution |
 | `proof.harness` `sql_canary` | `REPRODUCED` | no | Injected-vs-control row difference |
 | `proof.harness` `auth_diff` | `CORROBORATED` | no | Probe/control status difference; not two-principal ownership impact |
+| `proof.harness` `idor_two_account` (V3-06, Wave 2) | `IMPACT_DEMONSTRATED` | yes (pinned loopback lab only) | Two-principal own/cross/equal-privilege/unauthenticated object checks with pinned fixture hash, same-origin URLs and declared `object_id`; trusted layer re-checks pin, loopback origin, paths and digest |
+| `proof.harness` `ssrf_callback` (V3-06, Wave 2) | `IMPACT_DEMONSTRATED` | yes (pinned loopback lab only) | Zero-baseline callback ledger, one increment after fetch, negative control leaves count unchanged; trusted layer re-checks pin, loopback origin, paths and digest |
+| `proof.harness` `json_body_canary` (V3-06, Wave 2) | `REPRODUCED` | no | JSON body marker reflection only, not execution |
 
 Rules:
 
 - Reflection-only and simple auth/status-difference harnesses never reach
   `IMPACT_DEMONSTRATED`. `FindingService.record_proof()` re-verifies the
   contract/plugin/class and rejects any weak-harness impact claim.
-- `IMPACT_DEMONSTRATED` requires a class-specific impact oracle:
-  browser execution with a benign marker, or two-identity IDOR with ownership
-  assertions and equivalent-privilege negative controls. Those impact oracles
-  are **not implemented in Wave 1** and are deferred to V3-04 (browser runtime)
-  and V3-06 (two-account proof classes); until then `proof.harness` impact
-  claims fail closed.
+- `IMPACT_DEMONSTRATED` requires a class-specific impact oracle. Wave 1 had
+  none for `proof.harness`; Wave 2 adds two bounded loopback oracles
+  (`idor_two_account` and `ssrf_callback`) that require the pinned lab fixture
+  hash (`PINNED_LAB_SHA256` == `LAB_APP_SHA256`), a loopback origin shared by
+  the declared URLs and oracle evidence, correct lab paths/object ids, and the
+  existing two-action/two-actor/strong-approval checks. The browser-execution
+  impact oracle is **still not implemented** (V3-04 cap). Weak harnesses keep
+  `impact_capable=False` and fail closed.
 - `aegis-proof-v1` and versionless payloads fail closed with
   `PROOF_CONTRACT_VERSION_INVALID`; they are not silently re-verified under v2.
 - Existing two-action, two-actor, independence, cleanup, rule/asset/finding and
@@ -104,6 +109,24 @@ Rules:
   reconciliation in the incident record and preserve the append-only markers
   until a later append-only acknowledgement feature is added. This is a
   documented operational cap, not a claim that the scope is clean.
+
+## 3a. Production-mode crypto and sandbox boundary (Wave 2)
+
+- `AEGIS_REQUIRE_NATIVE_CRYPTO=1` refuses pure-Python signing/AEAD and reports
+  `active_backend`/label as `unavailable` when native `cryptography` is absent.
+  In this mode only `aegis-aead-v2-native` blobs decrypt; legacy `AEGIS1` and
+  `aegis-aead-v2-pure` blobs are refused (`PURE_BACKEND_FORBIDDEN`). No
+  migration helper exists yet (AS2-5 cap); re-encrypt stored evidence with the
+  native backend before enabling the flag.
+- `AEGIS_SANDBOX_MODE=production` forces the `aegis-seccomp-v1` profile and
+  forbids insecure fallback; unavailable namespaces or seccomp fail closed.
+  Rootless/gVisor, K8s seccomp enforcement and image builds remain unverified.
+- `AEGIS_PROXY_CONNECT_MODE=mitm|refuse` controls `CONNECT` handling; the MITM
+  path needs native `cryptography` and fails closed without it. Positive TLS
+  MITM handshake tests skip when `cryptography` is absent.
+- Tool-parser coverage is recorded under the active run id from `ToolContext`
+  (resolved by the broker from the action objective); `tool:<name>` remains
+  only a non-run fallback.
 
 ## 4. Verification references
 

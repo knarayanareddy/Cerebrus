@@ -62,6 +62,39 @@ UNSHARE_BIN = "unshare"
 HELPER_SETUP_EXIT = 97
 HELPER_SETUP_MARKER = "AEGIS_SANDBOX_SETUP_ERROR:"
 SECCOMP_PROFILE = "aegis-seccomp-v1"
+# Trusted local deployment mode.  ``AEGIS_SANDBOX_MODE=production`` (set by the
+# worker image and Kubernetes manifests) forces the namespace sandbox plus the
+# built-in seccomp profile and forbids the insecure rlimit-only fallback.
+# Development mode (the default when unset) keeps the historical defaults so
+# direct callers can request ``seccomp=True`` or the explicit ``allow_insecure``
+# fallback.  Neither value is read from job payloads, tool parameters or model
+# output.
+SANDBOX_MODE_ENV = "AEGIS_SANDBOX_MODE"
+SANDBOX_MODES = ("production", "development")
+
+
+def sandbox_mode() -> str:
+    """Return the trusted local sandbox mode; unknown values fail closed."""
+    value = os.environ.get(SANDBOX_MODE_ENV, "").strip().lower()
+    if not value:
+        return "development"
+    if value not in SANDBOX_MODES:
+        raise SandboxUnavailable("SANDBOX_MODE_INVALID", value)
+    return value
+
+
+def isolation_policy() -> dict:
+    """Report the effective sandbox policy (no secrets)."""
+    try:
+        mode = sandbox_mode()
+    except SandboxUnavailable:
+        return {"mode": "invalid", "seccomp_required": True, "insecure_fallback_allowed": False}
+    production = mode == "production"
+    return {
+        "mode": mode,
+        "seccomp_required": production,
+        "insecure_fallback_allowed": not production,
+    }
 # Blocked syscall numbers per architecture for the built-in profile.  The list
 # mirrors the privileged/escape-relevant syscalls used by the threat model.
 _SECCOMP_BLOCKED: dict[str, tuple[int, ...]] = {
@@ -157,6 +190,7 @@ class SandboxResult:
     truncated: bool
     cleanup: str
     seccomp: str = "disabled"
+    isolation_mode: str = "development"
 
     def to_dict(self) -> dict:
         return {
@@ -170,6 +204,7 @@ class SandboxResult:
             "truncated": self.truncated,
             "cleanup": self.cleanup,
             "seccomp": self.seccomp,
+            "isolation_mode": self.isolation_mode,
         }
 
 
@@ -723,7 +758,7 @@ def run_sandboxed(
     max_cpu_seconds: int = 30,
     max_pids: int = 64,
     allow_insecure: bool = False,
-    seccomp: bool = False,
+    seccomp: bool | None = None,
 ) -> SandboxResult:
     """Run ``argv`` inside a Linux namespace sandbox.
 
@@ -732,7 +767,22 @@ def run_sandboxed(
     rlimits runs and the result is labelled ``backend="rlimit-only"``).
     ``seccomp=True`` requests the built-in filter: it fails closed when
     unavailable and ``allow_insecure`` never bypasses a requested filter.
+
+    ``seccomp=None`` (the default) resolves from trusted local mode
+    (``AEGIS_SANDBOX_MODE``): production forces the seccomp profile and forbids
+    ``allow_insecure``; development keeps the filter off unless requested.
     """
+    mode = sandbox_mode()
+    production = mode == "production"
+    if production:
+        if allow_insecure:
+            raise SandboxUnavailable(
+                "SANDBOX_INSECURE_FORBIDDEN",
+                "production mode forbids the rlimit-only fallback",
+            )
+        seccomp_requested = True
+    else:
+        seccomp_requested = bool(seccomp)
     if not isinstance(argv, (list, tuple)) or not argv or not all(isinstance(a, str) and a for a in argv):
         raise ValueError("argv must be a non-empty list of strings")
     if network not in ("none", "loopback"):
@@ -748,13 +798,13 @@ def run_sandboxed(
         raise ValueError("max_output_bytes must be positive")
     clean_env = _base_env(env)
     argv_list = list(argv)
-    if seccomp and not seccomp_available():
+    if seccomp_requested and not seccomp_available():
         raise SandboxUnavailable(
             "SECCOMP_UNAVAILABLE",
             "seccomp-bpf profile is not available for this host or architecture",
         )
     try:
-        return _run_unshare_sandbox(
+        result = _run_unshare_sandbox(
             argv_list,
             cwd=cwd_resolved,
             env=clean_env,
@@ -766,14 +816,16 @@ def run_sandboxed(
             max_memory_mb=int(max_memory_mb),
             max_cpu_seconds=int(max_cpu_seconds),
             max_pids=int(max_pids),
-            seccomp=bool(seccomp),
+            seccomp=bool(seccomp_requested),
         )
+        result.isolation_mode = mode
+        return result
     except SandboxError:
         raise
     except SandboxUnavailable:
-        if not allow_insecure or seccomp:
+        if production or not allow_insecure or seccomp_requested:
             raise
-        return _run_insecure_fallback(
+        result = _run_insecure_fallback(
             argv_list,
             cwd=cwd_resolved,
             env=clean_env,
@@ -785,6 +837,8 @@ def run_sandboxed(
             max_cpu_seconds=int(max_cpu_seconds),
             max_pids=int(max_pids),
         )
+        result.isolation_mode = mode
+        return result
 
 
 def probe_sandbox() -> dict:
@@ -1123,15 +1177,19 @@ def run_rootless_sandboxed(
 
 
 __all__ = [
+    "SANDBOX_MODE_ENV",
+    "SANDBOX_MODES",
     "SECCOMP_PROFILE",
     "SandboxError",
     "SandboxResult",
     "SandboxUnavailable",
     "build_docker_command",
     "build_rootless_command",
+    "isolation_policy",
     "probe_sandbox",
     "run_docker_sandboxed",
     "run_rootless_sandboxed",
     "run_sandboxed",
+    "sandbox_mode",
     "seccomp_available",
 ]

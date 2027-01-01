@@ -149,7 +149,10 @@ operations. Order is execution order, not just priority.
   `52950928832`). Current implementation head `fb31356` (draft PR #8) passed CI
   run [53009034862](https://github.com/knarayanareddy/Cerebrus/actions/runs/53009034862)
   (all 11 jobs including PostgreSQL, Docker, Compose, Kind, Playwright E2E) and
-  Security run [53009034779](https://github.com/knarayanareddy/Cerebrus/actions/runs/53009034779);
+  Security run [53009034779](https://github.com/knarayanareddy/Cerebrus/actions/runs/53009034779). Round-3 fix tree
+  `9e82b147` (pushed as content-identical head `f57f59a4`, draft PR #8) passed CI
+  run [53026607773](https://github.com/knarayanareddy/Cerebrus/actions/runs/53026607773)
+  (all 11 jobs) and Security run [53026607802](https://github.com/knarayanareddy/Cerebrus/actions/runs/53026607802);
   see `docs/reviews/v3-wave-1-ci-verification.md`. Docs updated: `README.md`,
   `docs/EVALUATION.md`, `docs/RELEASE.md`, `docs/UPSTREAM_MAPPING.md`,
   `docs/PROVENANCE.md`. **Open manual action:** GitHub repository description.
@@ -164,6 +167,14 @@ operations. Order is execution order, not just priority.
 #### V3-03 — Make hardened runtime and constant-time crypto the production default
 - **Sources:** A `R-06`, `F-05`; B `RM-03`, `CF-GAP-05`.
 - **Priority:** P0.
+- **Wave 2 status (2026-12-31): PARTIAL.** Production crypto mode
+  (`AEGIS_REQUIRE_NATIVE_CRYPTO=1`) fails closed without native `cryptography`;
+  production sandbox mode forces `aegis-seccomp-v1`, forbids insecure fallback,
+  and fails closed when seccomp is unavailable; worker Dockerfile/K8s config set
+  both modes; Linux seccomp ptrace/mount blocking tested in this VM. **Capped:**
+  rootless Podman/gVisor, AppArmor/SELinux, K8s seccomp enforcement, parser
+  isolation into unprivileged sandboxes and container image builds were not
+  verified here; `cryptography` is not installed locally so native paths skipped.
 - **Current state:** `aegis/crypto.py` uses optional `cryptography` with pure-Python
   fallback; `aegis/sandbox.py` exposes seccomp and rootless/gVisor helpers but shipped
   callers do not enable them; `aegis/tools.py`, `aegis/runner.py` and `aegis/agents.py`
@@ -200,6 +211,14 @@ operations. Order is execution order, not just priority.
 #### V3-04 — Ship the browser + TLS traffic investigation loop
 - **Sources:** A `R-04`, `F-04`; B `RM-02`, `CF-GAP-02`.
 - **Priority:** P0.
+- **Wave 2 status (2026-12-31): PARTIAL.** `RecordingProxy` gained ephemeral-CA
+  TLS MITM `CONNECT` interception (lazy `cryptography`, fail closed when absent),
+  per-inner-request origin/Host/pinned-IP/scope/method/redirect re-checks, tunnel
+  timeout and malformed-framing rejection; browser `handoff_auth` stores only
+  digests/single-use token and `takeover`/`handback` records + blocks agent
+  actions while OPERATOR. **Capped:** positive TLS handshake path skipped locally
+  (no `cryptography`), browser driver container/Playwright run, console live-view
+  UI, WebSocket/download/upload capture and full E2E labs are not done/verified.
 - **Current state:** `aegis/proxy.py` is a loopback recording forward proxy that
   explicitly refuses `CONNECT` (`PROXY_CONNECT_UNSUPPORTED`); `aegis/sessions.py`
   requires an external `BROWSER_DRIVER` and returns `BROWSER_UNAVAILABLE` otherwise;
@@ -233,6 +252,16 @@ operations. Order is execution order, not just priority.
 #### V3-05 — Turn tool wrappers into verified integrations; add Semgrep/taint and gated autofix
 - **Sources:** A `R-05`, `F-08`; B `RM-05`, `RM-06`, `CF-GAP-01`, `CF-GAP-03`.
 - **Priority:** P1.
+- **Wave 2 status (2026-12-31): PARTIAL.** Versioned fail-closed parsers
+  (`aegis-tool-parser-v1`, `aegis/tool_parsers.py`) for Nuclei/sqlmap/Semgrep/nmap
+  with golden/malformed/truncated fixtures, stable dedup keys, provenance and
+  incomplete-coverage recording; stdlib intra-procedural Python taint rules
+  (`aegis/taint_analysis.py`) added to default code audit; autofix regression
+  gates hardened by tests. **Capped:** no real tool binaries or tool container
+  images built/run; the Semgrep default argv uses the unpinned registry config
+  `p/security-audit` and the local taint rule pack
+  (`deploy/docker/tools/semgrep-rules/taint-rules.yml`) is an unwired draft with
+  no digest (stdlib fallback only); multi-file LLM autofix remains unsupported.
 - **Current state:** `aegis/tool_manifests.py` enforces strict argv, pinned versions
   and sandboxed execution but returns raw `stdout`/`stderr` with no normalized
   findings/coverage; `aegis/static_analysis.py` has 4 Python AST rules; `aegis/tools.py`
@@ -265,6 +294,15 @@ operations. Order is execution order, not just priority.
 #### V3-06 — Persistent isolated sessions and broader reversible proof classes
 - **Sources:** A `R-08`, `R-09`, `F-04`, `F-05`; B `RM-05`, `CF-GAP-03`.
 - **Priority:** P1.
+- **Wave 2 status (2026-12-31): PARTIAL.** Persistent shell sessions persist
+  redacted cwd/allowlisted env across turns/reconnects with per-run footer nonce
+  marker parsing, cancellation and cleanup labels; two-account IDOR, SSRF callback
+  and POST/JSON probe harnesses added on the pinned loopback lab only, with
+  pinned fixture hash, same-origin/object binding and explicit proof-class
+  coverage (unsupported classes stay visible). **Capped:** no true PTY/tmux
+  daemon (each command is a one-shot sandbox namespace; files/processes do not
+  survive), non-loopback/staging proof targets remain denied, SSRF callback is a
+  loopback recorder not a netns listener.
 - **Current state:** `aegis/sessions.py` runs one-shot terminal/Python and
   driver-backed browser sessions; `aegis/proof_harnesses.py` is loopback-only with
   four GET-only harnesses and no request bodies/credentials/OOB callbacks;
@@ -529,15 +567,26 @@ an explicit cap with residual risks. A cap is not "production ready". The overal
 roadmap is complete only when all acceptance checks pass with recorded evidence and
 the final three critics confirm no required changes.
 
-**Honest current status (2026-12-31):** V3 roadmap is created; Wave 1
-(V3-01/V3-02/V3-07) is in progress after fresh-critic rounds 1–2 and fixes;
-round-3 review is pending. V3-01 is **PARTIAL / CAPPED** (weak-oracle
-downgrade/versioning/fail-closed done; class-specific browser/IDOR impact oracles
-deferred to V3-04/V3-06). V3-02 records base `b0c8565` evidence separately from
-current-head CI run 53009034862 and Security run 53009034779 on implementation
-head `fb31356` (both success); the GitHub repository description update remains an
-open human-maintainer action. V3-07 is implemented and locally tested for SQLite;
-PostgreSQL concurrency/append-only/fence tests passed in the PostgreSQL CI job on
-`fb31356` but were skipped locally; audit-gap reconciliation remains a documented
-cap. Production readiness and "better than all four references" are not
-established and must not be claimed.
+**Honest current status (2026-12-31):** V3 roadmap is created.
+
+- **Wave 1 (V3-01/V3-02/V3-07):** round-3 runner/audit fixes are in
+  `9e82b147`, pushed as content-identical head `f57f59a4` (draft PR #8). CI run
+  53026607773 (all 11 jobs) and Security run 53026607802 passed on that tree.
+  V3-01 remains **PARTIAL / CAPPED** (class-specific impact oracles now exist
+  only as bounded loopback fixtures in Wave 2; browser-execution impact oracle
+  is still not implemented). V3-07 PostgreSQL concurrency/append-only/fence tests
+  passed in CI on the prior head `fb31356`; audit-gap reconciliation remains a
+  documented cap. Fresh round-4 critics for Wave 1 were not run. The GitHub
+  repository description update remains an open human-maintainer action.
+- **Wave 2 (V3-03/V3-04/V3-05/V3-06):** partial slices committed locally as
+  `68bf7b7d` over `9e82b147`, plus follow-up local commit `2130e47d`; **not
+  pushed and not CI-verified** (no GitHub git credentials in the workspace; see
+  `docs/reviews/v3-wave-2-round-1-fixes.md`). Round-1 Security, Correctness &
+  Assurance and Product critics all returned `CHANGES REQUIRED`; High/Medium
+  findings (S2-1..S2-5, AS2-1, AS2-2, PR2-1..PR2-3) and the low doc/code fixes
+  were applied in a follow-up local commit. Wave 2 is **not closed**; round-2
+  fresh critics are not run and all items are **PARTIAL** with the caps listed
+  above.
+- **Waves 3–4 (V3-08..V3-12):** **not started**.
+- Production readiness and "better than all four references" are **not
+  established** and must not be claimed.
