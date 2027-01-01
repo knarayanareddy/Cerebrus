@@ -269,16 +269,17 @@ operations and external proof. Order is execution order.
   `0005_audit_gaps_append_only.sql` guard; missing directories and unknown
   unversioned numeric migrations fail closed. Go applies sorted `*.sql` files
   from the migration path. A fresh-database test in `tests/test_pgstore.py`
-  covers versions `0001`..`0004`, planner/identity objects and the audit-gap
-  trigger. CI run `53204128134` passed all 12 `ci.yml` jobs on code head
-  `3cf0b041` (PostgreSQL 101 tests OK, plus Compose, Kind, images and
-  Playwright); local VM PostgreSQL tests remain skipped/unverified. **V4-04
-  remains open.** Remaining acceptance work and concrete gaps are recorded in
-  `docs/reviews/v4-wave-2-acceptance-gaps.md`: fresh-schema full-chain idempotent
-  rerun and object assertions (G1), CI success artifact publication and
-  security run evidence (G2), smoke scripts still pinning `0001_init.sql` (G3),
-  Python/Go migration parity assertion (G4), and V4-05 ledger/artifact links
-  (G5).
+  covers versions `0001`..`0004`, all `0003` tables, all MFA columns, the
+  audit-gap trigger and an idempotent second `PostgresStore` rerun on the same
+  fresh database. CI run `53207588696` passed the PostgreSQL job (`101 tests`,
+  `OK`) on head `bfb17f02` after the G1 extension. CI run `53204128134` passed
+  all 12 `ci.yml` jobs on code head `3cf0b041` (PostgreSQL 101 tests OK, plus
+  Compose, Kind, images and Playwright); local VM PostgreSQL tests remain
+  skipped/unverified. **V4-04 remains open.** G1 is closed; remaining gaps in
+  `docs/reviews/v4-wave-2-acceptance-gaps.md` are CI success artifact
+  publication and security run evidence (G2), smoke scripts still pinning
+  `0001_init.sql` (G3), Python/Go migration parity assertion (G4), and V4-05
+  ledger/artifact links (G5).
 - **Required work:**
   1. Replace the hardcoded Python migration tuple with sorted discovery of all
      `migrations/*.sql` files (same order as Go), recording applied versions in
@@ -714,10 +715,13 @@ all High/Medium findings are fixed (`docs/reviews/v4-wave-1-round-5-fixes.md`).
 V4-04 strict versioned migration discovery and a
 fresh-PostgreSQL test are added; CI run `53204128134` passed the PostgreSQL job
 (101 tests OK, including the fresh-schema versioned-migration test), while PG
-tests are skipped/unverified in this local VM. V4-04 remains open; remaining
-Wave 2 acceptance gaps (fresh-schema idempotent rerun/object checks, CI success
-artifacts and security run evidence, smoke scripts pinning `0001_init.sql`,
-Python/Go migration parity, and V4-05 ledger links) are recorded in
+tests are skipped/unverified in this local VM. G1 is closed: the fresh-DB test
+now covers the full `0003` table set, `users.mfa_last_step`, exact versions and
+an idempotent second `PostgresStore` rerun; CI run `53207588696` passed the
+PostgreSQL job on head `bfb17f02` (`101 tests`, `OK`). V4-04 remains open;
+remaining Wave 2 acceptance gaps (G2 CI success artifacts and security run
+evidence, G3 smoke scripts pinning `0001_init.sql`, G4 Python/Go migration
+parity, and G5 V4-05 ledger links) are recorded in
 `docs/reviews/v4-wave-2-acceptance-gaps.md`. V4-05 docs/evidence ledger is
 partially updated. Round-3 fixes make changed-source static retest hits fail closed (`STATIC_HIT_REMAINS`)
 and add sandbox timeout/crash regression tests. Round-4 fixes addressed host

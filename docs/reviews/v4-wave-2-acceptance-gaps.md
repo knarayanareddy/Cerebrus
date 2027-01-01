@@ -13,42 +13,42 @@ does not close V4-04 or Wave 2.
   directory or unknown unversioned numeric migration. After the versioned loop,
   it applies the explicit idempotent `0005_audit_gaps_append_only.sql` guard.
   Discovery tests are in `tests/test_pgstore.py::MigrationDiscoveryTests`.
-- **Fresh-database coverage (V4-04 item 2, partial):**
+- **Fresh-database coverage (V4-04 item 2, G1 closed 2027-01-01):**
   `tests/test_pgstore.py::test_fresh_schema_applies_versioned_migrations_and_audit_guard`
   creates a fresh database, constructs `PostgresStore`, and checks versions
-  `0001`..`0004`, tables `planner_goals`, `planner_intents`, `planner_facts`
-  and `users`, `users.mfa_enabled`, `users.mfa_secret`, and the
-  `audit_gaps_immutable` trigger on `documents`.
+  `0001`..`0004`, all `0003` tables (`planner_goals`, `planner_intents`,
+  `planner_facts`, `planner_evidence_links`, `asset_anchors`,
+  `embedding_versions`, `proxy_receipts`, `browser_events`), `users`, the MFA
+  columns `mfa_enabled`, `mfa_secret` and `mfa_last_step`, and the
+  `audit_gaps_immutable` trigger on `documents`. It then discards `_ENSURED`,
+  constructs a second `PostgresStore` on the same fresh database, and rechecks
+  the versions, tables, MFA columns and trigger. CI run `53207588696` on head
+  `bfb17f02` passed the PostgreSQL job `164768781223`: `Ran 101 tests in
+  2.138s`, `OK`.
 - **CI matrix (V4-04 item 3, partial):** CI run `53204128134` passed all 12
   `ci.yml` jobs on code head `3cf0b041` (tree `cbe1b8d4`), including PostgreSQL
   (`101 tests`, `OK`), Compose, Kind, images and Playwright. Local VM tests skip
   PostgreSQL/Podman/runsc/Docker/K8s and remain explicitly unverified locally.
 - **Fix record:** Round-5 fixes and evidence are in
   `docs/reviews/v4-wave-1-round-5-fixes.md`. Remote branch head at the time of
-  this record is `ebbc5792` (documentation deltas after the tested code tree).
+  this update is `bfb17f02` (test change `97fffaf7`; temporary test workflow
+  removed in `bfb17f02`).
 
 ## Concrete gaps before V4-04 can close
 
-### G1 — Fresh-schema idempotent rerun and full object checks
+### G1 — Closed (2027-01-01): Fresh-schema idempotent rerun and full object checks
 
-`test_fresh_schema_applies_versioned_migrations_and_audit_guard`
-(`tests/test_pgstore.py:105`) constructs one fresh store. It does not re-run the
-full `0001`..`0005` chain on that same fresh database and assert unchanged
-`schema_migrations` rows plus the surviving audit trigger. Existing idempotency
-tests only re-apply `0001` and double-apply `0002` in separate scenarios
-(`tests/test_pgstore.py` and `tests/test_job_fence.py`).
+Closed by extending `test_fresh_schema_applies_versioned_migrations_and_audit_guard`
+in `tests/test_pgstore.py`. The test now asserts all `0003` tables,
+`users.mfa_last_step`, exact sorted `schema_migrations` versions, and the audit
+trigger; it then discards `_ENSURED`, constructs a second `PostgresStore` on
+the same fresh database, and repeats the version, table, MFA column and trigger
+checks.
 
-The fresh-schema test also checks only `planner_goals`, `planner_intents`,
-`planner_facts` and `users`; `0003_planner.sql` also creates
-`planner_evidence_links`, `asset_anchors`, `embedding_versions`,
-`proxy_receipts` and `browser_events`, and `0004_identity.sql` also adds
-`users.mfa_last_step`.
-
-**Next action:** extend the fresh-DB test to (a) discard `_ENSURED` and
-construct a second `PostgresStore(fresh_dsn)` (or re-run `_ensure_schema`) and
-assert no error, identical version rows and the trigger still present; (b)
-assert the remaining `0003` tables and `users.mfa_last_step`; then rerun the
-PostgreSQL job in CI and record the run ID.
+**Evidence:** local `python3 -m unittest tests.test_pgstore -v` ran 3 tests,
+`OK (skipped=7)` because this VM has no PostgreSQL server. CI run `53207588696`
+on head `bfb17f02` passed PostgreSQL job `164768781223` (`Ran 101 tests in
+2.138s`, `OK`). Test change is in commit `97fffaf7`. No further G1 work remains.
 
 ### G2 — CI success artifacts are not published
 
