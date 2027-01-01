@@ -1,0 +1,54 @@
+name: Apply global Podman runtime flag fix readable
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - freebuff/186f5358ba4d2835c4843a04
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: freebuff/186f5358ba4d2835c4843a04
+          fetch-depth: 0
+      - name: Apply edits and push
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          sandbox = Path("aegis/sandbox.py")
+          text = sandbox.read_text(encoding="utf-8")
+          old_start = '    cmd = [\n        "podman", "run", "--rm",\n        "--read-only",\n'
+          new_start = '    cmd = ["podman"]\n    if gvisor:\n        # --runtime-flag is a global Podman option and must precede ``run``.\n        cmd.extend(["--runtime-flag", "ignore-cgroups"])\n    cmd.extend([\n        "run", "--rm",\n        "--read-only",\n'
+          assert text.count(old_start) == 1
+          text = text.replace(old_start, new_start)
+          old_end = '    ]\n    if container_name:\n        cmd.extend(["--name", container_name])\n    if gvisor:\n        runtime = str(gvisor_runtime or "runsc")\n        cmd.extend(["--runtime", runtime, "--runtime-flag", "ignore-cgroups"])\n'
+          new_end = '    ])\n    if container_name:\n        cmd.extend(["--name", container_name])\n    if gvisor:\n        runtime = str(gvisor_runtime or "runsc")\n        cmd.extend(["--runtime", runtime])\n'
+          assert text.count(old_end) == 1
+          text = text.replace(old_end, new_end)
+          sandbox.write_text(text, encoding="utf-8")
+
+          test_sandbox = Path("tests/test_sandbox.py")
+          text = test_sandbox.read_text(encoding="utf-8")
+          old = '        self.assertEqual(gvisor[gvisor.index("--runtime-flag") + 1], "ignore-cgroups")\n'
+          new = old + '        self.assertLess(gvisor.index("--runtime-flag"), gvisor.index("run"))\n'
+          assert text.count(old) == 1
+          test_sandbox.write_text(text.replace(old, new), encoding="utf-8")
+
+          test_adv = Path("tests/test_sandbox_adversarial.py")
+          text = test_adv.read_text(encoding="utf-8")
+          old = '        self.assertEqual(args[args.index("--runtime-flag") + 1], "ignore-cgroups")\n'
+          new = old + '        self.assertLess(args.index("--runtime-flag"), args.index("run"))\n'
+          assert text.count(old) == 1
+          test_adv.write_text(text.replace(old, new), encoding="utf-8")
+          PY
+          git diff --check
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add aegis/sandbox.py tests/test_sandbox.py tests/test_sandbox_adversarial.py
+          git commit -m "Pass runtime flag as global Podman option before run"
+          git push origin HEAD:freebuff/186f5358ba4d2835c4843a04
