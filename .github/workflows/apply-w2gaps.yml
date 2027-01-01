@@ -1,0 +1,32 @@
+name: Apply wave 2 gaps docs patch
+on:
+  push:
+    branches:
+      - freebuff/186f5358ba4d2835c4843a04
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apply:
+    if: github.event.head_commit.message == 'Add apply w2gaps workflow'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: freebuff/186f5358ba4d2835c4843a04
+          fetch-depth: 0
+      - name: Apply gaps docs patch and push
+        run: |
+          set -euo pipefail
+          cat .github/w2gaps.b64.00 .github/w2gaps.b64.01 > /tmp/w2gaps.patch.gz
+          echo "6ccfb6361e6189e904a11a5c742261a1942289cb519bc8fccd5758223c7ebe08  /tmp/w2gaps.patch.gz" | sha256sum -c -
+          gunzip -c /tmp/w2gaps.patch.gz > /tmp/w2gaps.patch
+          git apply /tmp/w2gaps.patch
+          git diff --check
+          git rm .github/w2gaps.b64.00 .github/w2gaps.b64.01
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs
+          git diff --cached --quiet && { echo "no changes"; exit 1; }
+          git commit -m "Record Wave 2 acceptance gaps for V4-04"
+          git push origin HEAD:freebuff/186f5358ba4d2835c4843a04
