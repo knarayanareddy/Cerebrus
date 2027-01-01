@@ -63,6 +63,65 @@ UNSHARE_BIN = "unshare"
 HELPER_SETUP_EXIT = 97
 HELPER_SETUP_MARKER = "AEGIS_SANDBOX_SETUP_ERROR:"
 SECCOMP_PROFILE = "aegis-seccomp-v1"
+_CONTAINER_BLOCKED_SYSCALLS = (
+    "acct", "add_key", "bpf", "chroot", "clock_adjtime", "clock_settime",
+    "delete_module", "finit_module", "fsconfig", "fsmount", "fsopen",
+    "fspick", "init_module", "io_uring_enter", "io_uring_register",
+    "io_uring_setup", "kcmp", "kexec_file_load", "kexec_load", "keyctl",
+    "mount", "mount_setattr", "move_mount", "open_by_handle_at", "open_tree",
+    "perf_event_open", "pivot_root", "process_vm_readv", "process_vm_writev",
+    "ptrace", "quotactl", "reboot", "request_key", "setdomainname",
+    "sethostname", "setns", "swapoff", "swapon", "umount2", "unshare",
+    "userfaultfd",
+)
+_CLONE_NAMESPACE_FLAGS = (
+    0x00020000,  # CLONE_NEWNS
+    0x02000000,  # CLONE_NEWCGROUP
+    0x04000000,  # CLONE_NEWUTS
+    0x08000000,  # CLONE_NEWIPC
+    0x10000000,  # CLONE_NEWUSER
+    0x20000000,  # CLONE_NEWPID
+    0x40000000,  # CLONE_NEWNET
+)
+
+
+def _container_seccomp_profile() -> dict[str, Any]:
+    """Return an OCI seccomp profile for rootless container backends.
+
+    Runtime-default seccomp (for example Podman's) still allowed ``unshare``
+    and ``ptrace`` in real CI.  This explicit profile denies escape-relevant
+    syscalls with EPERM, returns ENOSYS for ``clone3`` so libc can fall back
+    to ``clone``, and denies ``clone`` with namespace-creating flags.
+    """
+    rules: list[dict[str, Any]] = [
+        {
+            "names": list(_CONTAINER_BLOCKED_SYSCALLS),
+            "action": "SCMP_ACT_ERRNO",
+            "errnoRet": 1,
+        },
+        {"names": ["clone3"], "action": "SCMP_ACT_ERRNO", "errnoRet": 38},
+    ]
+    for flag in _CLONE_NAMESPACE_FLAGS:
+        rules.append(
+            {
+                "names": ["clone"],
+                "action": "SCMP_ACT_ERRNO",
+                "errnoRet": 1,
+                "args": [
+                    {
+                        "index": 0,
+                        "value": flag,
+                        "valueTwo": flag,
+                        "op": "SCMP_CMP_MASKED_EQ",
+                    }
+                ],
+            }
+        )
+    return {
+        "defaultAction": "SCMP_ACT_ALLOW",
+        "architectures": ["SCMP_ARCH_X86_64", "SCMP_ARCH_AARCH64"],
+        "syscalls": rules,
+    }
 # Trusted local deployment mode.  ``AEGIS_SANDBOX_MODE=production`` (set by the
 # worker image and Kubernetes manifests) forces the namespace sandbox plus the
 # built-in seccomp profile and forbids the insecure rlimit-only fallback.
@@ -1315,6 +1374,7 @@ def build_rootless_command(
     max_cpu_seconds: int = 30,
     max_pids: int = 64,
     container_name: str | None = None,
+    seccomp_profile: str | Path | None = None,
 ) -> list[str]:
     """Build a rootless ``podman run`` command, optionally under gVisor.
 
@@ -1337,6 +1397,9 @@ def build_rootless_command(
         raise ValueError("network must be 'none' or 'loopback'")
     if host_workdir is None:
         raise ValueError("rootless container mode requires a copied host_workdir")
+    if seccomp_profile is None or not Path(seccomp_profile).is_file():
+        raise ValueError("rootless container mode requires an existing seccomp_profile")
+    profile_path = str(Path(seccomp_profile).resolve())
     workdir = Path(host_workdir).resolve()
     mode = "rw" if writable else "ro"
     cmd = [
@@ -1345,6 +1408,7 @@ def build_rootless_command(
         "--network", "none",
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges",
+        "--security-opt", f"seccomp={profile_path}",
         "--pids-limit", str(int(max_pids)),
         "--memory", f"{int(max_memory_mb)}m",
         "--cpus", "1",
@@ -1407,6 +1471,10 @@ def run_rootless_sandboxed(
             "rootless container backend requires podman; refusing to substitute rootful docker",
         )
     container_name = "aegis-sb-" + os.urandom(6).hex()
+    profile_dir = Path(tempfile.mkdtemp(prefix="aegis-seccomp-"))
+    profile_path = profile_dir / "seccomp.json"
+    profile_path.write_text(json.dumps(_container_seccomp_profile()), encoding="utf-8")
+    os.chmod(profile_path, 0o600)
     work_copy, host_workdir = _prepare_container_work_copy(cwd)
     result: SandboxResult | None = None
     cleanup_state = "cleanup_failed"
@@ -1424,6 +1492,7 @@ def run_rootless_sandboxed(
             max_cpu_seconds=max_cpu_seconds,
             max_pids=max_pids,
             container_name=container_name,
+            seccomp_profile=profile_path,
         )
         started = time.monotonic()
         proc = subprocess.Popen(
@@ -1444,11 +1513,12 @@ def run_rootless_sandboxed(
             network=network,
             truncated=truncated,
             cleanup="cleanup_failed",
-            seccomp="gvisor-runtime" if gvisor else "container-runtime-default",
+            seccomp=SECCOMP_PROFILE,
         )
     finally:
         cleanup_state = _cleanup_rootless_container(podman, container_name)
         shutil.rmtree(work_copy, ignore_errors=True)
+        shutil.rmtree(profile_dir, ignore_errors=True)
     if result is not None:
         result.cleanup = cleanup_state
     return result

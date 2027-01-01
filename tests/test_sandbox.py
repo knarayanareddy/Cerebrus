@@ -362,14 +362,17 @@ class SandboxTest(unittest.TestCase):
     def test_rootless_container_command_is_hardened(self) -> None:
         copy_dir = self.tmp / "copy-work"
         copy_dir.mkdir()
+        profile = self.tmp / "seccomp.json"
+        profile.write_text("{\"defaultAction\": \"SCMP_ACT_ALLOW\"}", encoding="utf-8")
         cmd = sandbox.build_rootless_command(
             ["python3", "-c", "print(1)"], image="aegis-worker:test", cwd=self.tmp,
-            network="none", host_workdir=copy_dir,
+            network="none", host_workdir=copy_dir, seccomp_profile=profile,
         )
         self.assertEqual(cmd[:3], ["podman", "run", "--rm"])
         for required in ("--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                          "--pids-limit", "--memory", "--ulimit", "--user", "65534:65534"):
             self.assertIn(required, cmd)
+        self.assertIn(f"seccomp={profile.resolve()}", cmd)
         self.assertNotIn("runsc", cmd)
         self.assertIn("none", cmd)
         self.assertIn(f"{copy_dir.resolve()}:/work:ro", cmd)
@@ -379,24 +382,27 @@ class SandboxTest(unittest.TestCase):
         self.assertTrue(any(arg.startswith("cpu=") for arg in cmd))
         gvisor = sandbox.build_rootless_command(
             ["true"], image="aegis-worker:test", cwd=self.tmp, network="none",
-            host_workdir=copy_dir, gvisor=True,
+            host_workdir=copy_dir, gvisor=True, seccomp_profile=profile,
         )
         self.assertIn("--runtime", gvisor)
         self.assertEqual(gvisor[gvisor.index("--runtime") + 1], "runsc")
         with self.assertRaises(SandboxUnavailable) as ctx:
             sandbox.build_rootless_command(
                 ["true"], image="aegis-worker:test", cwd=self.tmp, network="loopback",
-                host_workdir=copy_dir,
+                host_workdir=copy_dir, seccomp_profile=profile,
             )
         self.assertEqual(ctx.exception.code, "CONTAINER_LOOPBACK_UNSUPPORTED")
         with self.assertRaises(ValueError):
-            sandbox.build_rootless_command(["true"], image="", cwd=self.tmp, host_workdir=copy_dir)
+            sandbox.build_rootless_command(["true"], image="", cwd=self.tmp, host_workdir=copy_dir, seccomp_profile=profile)
         with self.assertRaises(ValueError):
-            sandbox.build_rootless_command(["true"], image="x", cwd=self.tmp, writable=True)
+            sandbox.build_rootless_command(["true"], image="x", cwd=self.tmp, writable=True, seccomp_profile=profile)
         with self.assertRaises(ValueError):
-            sandbox.build_rootless_command(["true"], image="x", cwd=self.tmp)
+            sandbox.build_rootless_command(["true"], image="x", cwd=self.tmp, seccomp_profile=profile)
+        with self.assertRaises(ValueError):
+            sandbox.build_rootless_command(["true"], image="x", cwd=self.tmp, host_workdir=copy_dir)
         rw = sandbox.build_rootless_command(
-            ["true"], image="aegis-worker:test", cwd=self.tmp, writable=True, host_workdir=copy_dir
+            ["true"], image="aegis-worker:test", cwd=self.tmp, writable=True, host_workdir=copy_dir,
+            seccomp_profile=profile,
         )
         self.assertIn(f"{copy_dir.resolve()}:/work:rw", rw)
         self.assertNotIn(f"{self.tmp.resolve()}:/work:rw", rw)

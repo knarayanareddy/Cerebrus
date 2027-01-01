@@ -354,7 +354,7 @@ class BackendSelectionTests(unittest.TestCase):
             result = run_sandboxed(["python3", "-c", "print(1)"], cwd=self.tmp, timeout_seconds=5)
         self.assertEqual(result.exit_code, 0, result.stderr)
         self.assertEqual(result.backend, "rootless-podman")
-        self.assertEqual(result.seccomp, "container-runtime-default")
+        self.assertEqual(result.seccomp, sandbox.SECCOMP_PROFILE)
         self.assertEqual(result.cleanup, "destroyed")
         self.assertIn("container-ok", result.stdout)
         args = capture.read_text(encoding="utf-8").splitlines()
@@ -385,7 +385,7 @@ class BackendSelectionTests(unittest.TestCase):
             result = run_sandboxed(["true"], cwd=self.tmp, timeout_seconds=5)
         self.assertEqual(result.exit_code, 0, result.stderr)
         self.assertEqual(result.backend, "rootless-gvisor")
-        self.assertEqual(result.seccomp, "gvisor-runtime")
+        self.assertEqual(result.seccomp, sandbox.SECCOMP_PROFILE)
         args = capture.read_text(encoding="utf-8").splitlines()
         self.assertEqual(args[args.index("--runtime") + 1], "runsc")
 
@@ -612,7 +612,7 @@ class RootlessContainerSandboxTests(unittest.TestCase):
                     "out['env_canary'] = os.environ.get('AEGIS_HOST_SECRET_CANARY')\n"
                     "status = open('/proc/self/status', encoding='ascii', errors='replace').read()\n"
                     "out['seccomp'] = next((line.split()[1] for line in status.splitlines() if line.startswith('Seccomp:')), None)\n"
-                    "out['mount'] = call('mount', ctypes.c_char_p(None), ctypes.c_char_p(b'/tmp/aegis-x'), ctypes.c_char_p(b'tmpfs'), ctypes.c_ulong(0), ctypes.c_void_p(None))\n"
+                    "out['mount'] = call('mount', ctypes.c_char_p(None), ctypes.c_char_p(b'/tmp'), ctypes.c_char_p(b'tmpfs'), ctypes.c_ulong(0), ctypes.c_void_p(None))\n"
                     "out['unshare'] = call('unshare', ctypes.c_int(0x10000000))\n"
                     "out['ptrace'] = call('ptrace', ctypes.c_long(0), ctypes.c_long(0), ctypes.c_void_p(None), ctypes.c_void_p(None))\n"
                     "out['sethostname'] = call('sethostname', ctypes.c_char_p(b'x'), ctypes.c_size_t(1))\n"
