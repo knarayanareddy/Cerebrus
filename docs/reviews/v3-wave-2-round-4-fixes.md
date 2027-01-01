@@ -9,6 +9,15 @@ over base `9e82b147`):
 - `docs/reviews/v3-wave-2-round-4-assurance.md` — `NO FURTHER REQUIRED CHANGES`
 - `docs/reviews/v3-wave-2-round-4-product.md` — `CHANGES REQUIRED` (PR2R4-1)
 
+**Update 2027-01-01:** this round-4 fix was pushed as head
+`1f3d3b64d0816b464a7d07e2af187754230029bf` (tree
+`ae8faad109d5a8b0498fc3efef51c73c5ae82c6a`, equal to local
+`b4b80d180326ea4a19a19db4cb9f44c15faceffb`); CI run `53143927342` passed all
+11 jobs and Security run `53143927358` passed all 4 jobs on that head. Earlier
+head `429d044e` runs `53142113525`/`53142113545` remain historical evidence.
+Round-5 Product critic then ran on `1f3d3b64` and returned `CHANGES REQUIRED`
+(PR2R5-1 provenance update; see `docs/reviews/v3-wave-2-round-5-fixes.md`).
+
 ## Fixes applied
 
 - **PR2R4-1 (Medium) stale pushed-head, CI/Security and job-count provenance:**
@@ -23,8 +32,8 @@ over base `9e82b147`):
   provenance text and historical fix records; `.github/workflows/ci.yml`
   defines 11 jobs and run `53142113525` lists 11 jobs. The earlier head
   `22186a82` runs `53135901640`/`53135901648` remain recorded as earlier
-  evidence. Wave 2 stays PARTIAL/not closed; the round-4 documentation fix is
-  local after `429d044e`.
+  evidence. Wave 2 stays PARTIAL/not closed; the round-4 documentation fix
+  was pushed as head `1f3d3b64` (CI `53143927342`, Security `53143927358`).
 - **PR2R4-2 (Low) erratum note for review headers:** historical round-3 review
   headers that repeated "12 jobs" are unchanged as historical critic records;
   this record is the erratum: the actual CI job count is 11 jobs.
@@ -40,9 +49,11 @@ over base `9e82b147`):
 
 ## Not verified here
 
-- CI/Security on the local documentation-only round-4 fix: not pushed or run.
+- CI/Security on the round-4 fix: passed on pushed head `1f3d3b64` (CI
+  `53143927342` 11 jobs, Security `53143927358` 4 jobs).
 - Native `cryptography` paths, Docker/K8s runtime, real tool binaries, browser
   driver container, console live view and live external adapters were not
   verified locally.
-- Fresh Product re-review after the round-4 documentation fix has not run;
-  Wave 2 is not closed.
+- Round-5 Product review ran on `1f3d3b64` and returned `CHANGES REQUIRED`
+  (PR2R5-1); a fresh Product re-review after the PR2R5-1 fix has not run; Wave
+  2 is not closed.
