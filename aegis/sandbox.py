@@ -1418,9 +1418,8 @@ def build_rootless_command(
         "--memory", f"{int(max_memory_mb)}m",
         "--cpus", "1",
         "--ulimit", f"cpu={int(max_cpu_seconds)}:{int(max_cpu_seconds)}",
-        # gVisor with --ignore-cgroups drops cgroup limits; enforce memory,
-        # process count and file size as guest rlimits as well.
-        "--ulimit", f"as={int(max_memory_mb) * 1024 * 1024}:{int(max_memory_mb) * 1024 * 1024}",
+        # gVisor with --ignore-cgroups drops cgroup limits; memory limits are
+        # also set inside the container by _gvisor_rlimit_argv.
         "--ulimit", f"nproc={int(max_pids)}:{int(max_pids)}",
         "--ulimit", f"fsize={16 * 1024 * 1024}:{16 * 1024 * 1024}",
         "--user", "65534:65534",
@@ -1440,6 +1439,33 @@ def build_rootless_command(
     cmd.append(image)
     cmd.extend(argv)
     return cmd
+
+
+def _gvisor_rlimit_argv(
+    argv: list[str],
+    *,
+    max_memory_mb: int,
+    max_cpu_seconds: int,
+    max_pids: int,
+) -> list[str]:
+    """Wrap a gVisor command to apply guest rlimits before exec.
+
+    Podman does not accept ``--ulimit as=...`` and gVisor with
+    ``--ignore-cgroups`` drops the cgroup memory limit.  Set RLIMIT_AS (plus
+    CPU, process count and file size) inside the sandbox, then exec the
+    original command unchanged.
+    """
+    memory_bytes = int(max_memory_mb) * 1024 * 1024
+    file_bytes = 16 * 1024 * 1024
+    code = (
+        "import os, resource, sys\n"
+        f"resource.setrlimit(resource.RLIMIT_AS, ({memory_bytes}, {memory_bytes}))\n"
+        f"resource.setrlimit(resource.RLIMIT_CPU, ({int(max_cpu_seconds)}, {int(max_cpu_seconds)}))\n"
+        f"resource.setrlimit(resource.RLIMIT_NPROC, ({int(max_pids)}, {int(max_pids)}))\n"
+        f"resource.setrlimit(resource.RLIMIT_FSIZE, ({file_bytes}, {file_bytes}))\n"
+        "os.execvp(sys.argv[1], sys.argv[1:])\n"
+    )
+    return [sandbox_python(), "-I", "-S", "-B", "-c", code, *argv]
 
 
 def run_rootless_sandboxed(
@@ -1491,8 +1517,16 @@ def run_rootless_sandboxed(
     result: SandboxResult | None = None
     cleanup_state = "cleanup_failed"
     try:
+        command_argv = list(argv)
+        if gvisor:
+            command_argv = _gvisor_rlimit_argv(
+                command_argv,
+                max_memory_mb=int(max_memory_mb),
+                max_cpu_seconds=int(max_cpu_seconds),
+                max_pids=int(max_pids),
+            )
         cmd = build_rootless_command(
-            list(argv),
+            command_argv,
             image=image,
             cwd=cwd,
             env=env,

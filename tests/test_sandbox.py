@@ -380,9 +380,14 @@ class SandboxTest(unittest.TestCase):
         self.assertIn("-e", cmd)
         self.assertIn(f"PATH={sandbox.CONTAINER_PATH}", cmd)
         self.assertTrue(any(arg.startswith("cpu=") for arg in cmd))
-        self.assertTrue(any(arg.startswith("as=") for arg in cmd))
         self.assertTrue(any(arg.startswith("nproc=") for arg in cmd))
         self.assertTrue(any(arg.startswith("fsize=") for arg in cmd))
+        wrapped = sandbox._gvisor_rlimit_argv(
+            ["true"], max_memory_mb=64, max_cpu_seconds=30, max_pids=64
+        )
+        wrapper = wrapped[wrapped.index("-c") + 1]
+        for limit in ("RLIMIT_AS", "RLIMIT_CPU", "RLIMIT_NPROC", "RLIMIT_FSIZE"):
+            self.assertIn(limit, wrapper)
         gvisor = sandbox.build_rootless_command(
             ["true"], image="aegis-worker:test", cwd=self.tmp, network="none",
             host_workdir=copy_dir, gvisor=True, seccomp_profile=profile,
